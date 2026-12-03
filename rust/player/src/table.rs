@@ -16,6 +16,7 @@
 
 use std::time::{Duration, Instant};
 
+use crate::find::{self, FindState, Query};
 use crate::http::{self, Endpoint};
 use crate::json::Value;
 
@@ -57,6 +58,10 @@ pub struct SegTable {
     pub current: Option<usize>,
     /// 翻译目标语言
     pub target_lang: String,
+    /// 查找/替换状态（跟着这张表走，换任务就重置）
+    pub find: FindState,
+    /// 上一帧有输入焦点的行（「只看匹配」时要把它留下）
+    pub focus_row: Option<usize>,
 }
 
 impl SegTable {
@@ -86,6 +91,8 @@ impl SegTable {
             scroll_to: None,
             current: None,
             target_lang: "zh".to_string(),
+            find: FindState::default(),
+            focus_row: None,
         };
         t.apply(&v);
         Ok(t)
@@ -123,6 +130,8 @@ impl SegTable {
             })
             .collect();
         self.total = n;
+        // 整表换过了：查找结果作废（行号可能整个错位）
+        self.find.mark_stale();
     }
 
     /// 拉一次任务详情（转录中字幕后段会陆续出现）
@@ -146,6 +155,64 @@ impl SegTable {
         self.dirty = true;
         self.last_edit = Some(Instant::now());
         self.error = None;
+        // 文本变了，查找结果得重算（高亮位置、命中计数都靠它）
+        self.find.mark_stale();
+    }
+
+    /// 重扫查找结果（条件或内容变了才真扫）
+    pub fn ensure_find(&mut self) {
+        self.find.ensure(&self.rows);
+    }
+
+    /// 跳上/下一处，返回该滚到哪一行
+    pub fn find_step(&mut self, delta: i32) -> Option<usize> {
+        self.ensure_find();
+        self.find.step(delta)
+    }
+
+    /// 替换当前这一处，返回替换了几处（0 或 1）
+    pub fn replace_current(&mut self) -> usize {
+        if !self.editable() {
+            return 0;
+        }
+        self.ensure_find();
+        let Some(hit) = self.find.current().copied() else {
+            return 0;
+        };
+        let rep = self.find.replace.clone();
+        let ok = find::replace_at(&mut self.rows, &hit, &rep);
+        if ok {
+            self.note_edit();
+            // 替换后同一位置可能还有匹配（把 A 换成含 A 的词）：重扫一次，
+            // 让光标停在原处附近，而不是跳回第一处
+            self.ensure_find();
+            1
+        } else {
+            0
+        }
+    }
+
+    /// 全部替换，返回替换了几处
+    pub fn replace_all(&mut self) -> usize {
+        if !self.editable() {
+            return 0;
+        }
+        let q = Query {
+            text: &self.find.query,
+            scope: self.find.scope,
+            case_sensitive: self.find.case_sensitive,
+        };
+        if q.text.is_empty() {
+            return 0;
+        }
+        let rep = self.find.replace.clone();
+        let n = find::replace_all(&mut self.rows, &q, &rep);
+        if n > 0 {
+            self.note_edit();
+            self.find.idx = 0;
+            self.ensure_find();
+        }
+        n
     }
 
     /// 该落盘了吗（停手 800ms 之后）
@@ -271,6 +338,8 @@ mod tests {
             scroll_to: None,
             current: None,
             target_lang: "zh".into(),
+            find: FindState::default(),
+            focus_row: None,
         }
     }
 
@@ -386,8 +455,46 @@ mod tests {
         assert_eq!(t.scroll_to, None);
     }
 
-    /// 真连后端跑一遍「载入 → 落盘 → 再载入」。
-    ///
+    #[test]
+    fn replace_all_marks_dirty_and_rescans() {
+        let mut t = table(vec![row(0.0, 1.0, "嗯，你好"), row(1.0, 2.0, "嗯，再见")]);
+        t.find.query = "嗯，".into();
+        t.find.scope = crate::find::Scope::Source;
+        t.ensure_find();
+        assert_eq!(t.find.hits.len(), 2);
+        assert_eq!(t.replace_all(), 2);
+        assert!(t.dirty, "替换必须触发落盘");
+        assert_eq!(t.rows[0].text, "你好");
+        // 替换完结果要立刻归零，不能还指着已经不存在的命中
+        assert!(t.find.hits.is_empty());
+    }
+
+    #[test]
+    fn replace_is_refused_while_running() {
+        let mut t = table(vec![row(0.0, 1.0, "a")]);
+        t.status = "running".into();
+        t.find.query = "a".into();
+        assert_eq!(t.replace_all(), 0);
+        assert_eq!(t.replace_current(), 0);
+        // 一个字都不能动：转录完后端会用检查点覆盖，但界面不该假装改成功了
+        assert_eq!(t.rows[0].text, "a");
+        assert!(!t.dirty);
+    }
+
+    #[test]
+    fn replacing_one_leaves_other_rows_alone() {
+        let mut t = table(vec![row(0.0, 1.0, "a a"), row(1.0, 2.0, "a")]);
+        t.find.query = "a".into();
+        t.find.replace = "b".into();
+        t.find.scope = crate::find::Scope::Source;
+        t.ensure_find();
+        assert_eq!(t.replace_current(), 1);
+        // 只替换当前这一处（第 0 行第一处），后面两处不动
+        assert_eq!(t.rows[0].text, "b a");
+        assert_eq!(t.rows[1].text, "a");
+    }
+
+    /// 真连后端跑一遍「载入 → 落盘 → 再载入」。    ///
     /// 默认不跑（要后端在跑，而且会写真实任务）。手动验证：
     /// ```text
     /// SUBTRANS_TEST_JOB=<job_id> cargo test -- --ignored live_save_roundtrip

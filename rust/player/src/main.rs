@@ -19,6 +19,7 @@ mod caps;
 mod control;
 mod dialog;
 mod engine;
+mod find;
 mod fonts;
 mod host;
 mod http;
@@ -227,6 +228,8 @@ struct PlayerApp {
     toast: Option<(String, Instant)>,
     /// 窗口在全屏吗
     fullscreen: bool,
+    /// 当前按着哪些修饰键（Ctrl/Alt 的组合不该触发单键快捷键）
+    mods: winit::keyboard::ModifiersState,
     /// 播放列表面板展开
     show_playlist: bool,
     /// 引擎描述
@@ -1107,6 +1110,7 @@ impl PlayerApp {
                 UiAction::TranslateJob(lang) => self.submit_translate(lang),
                 UiAction::SaveToMedia => self.save_subtitle(),
                 UiAction::ReloadTable => self.reload_table(),
+                UiAction::Toast(msg) => self.toast(msg),
             }
         }
 
@@ -1336,8 +1340,16 @@ impl ApplicationHandler for PlayerApp {
                     g.surface.resize(&g.context, w, h);
                 }
             }
+            WindowEvent::ModifiersChanged(m) => {
+                self.mods = m.state();
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state != ElementState::Pressed || event.repeat {
+                    return;
+                }
+                // 带 Ctrl/Alt 的组合留给界面（Ctrl+F 查找等）：
+                // 不然 Ctrl+F 会顺手把全屏也切了
+                if self.mods.control_key() || self.mods.alt_key() {
                     return;
                 }
                 // egui 想要焦点时不抢快捷键（比如正在输入框里打字）
@@ -1734,6 +1746,7 @@ fn main() -> Result<()> {
         pending_drop: Vec::new(),
         toast: None,
         fullscreen: false,
+        mods: winit::keyboard::ModifiersState::empty(),
         show_playlist: false,
         engine_desc: String::new(),
         pending_subtitle: None,
@@ -1787,6 +1800,7 @@ impl PlayerApp {
             pending_drop: Vec::new(),
             toast: None,
             fullscreen: false,
+            mods: winit::keyboard::ModifiersState::empty(),
             show_playlist: false,
             engine_desc: String::new(),
             pending_subtitle: None,

@@ -24,6 +24,7 @@
 
 use egui::{Align, Color32, CornerRadius, Layout, RichText, Stroke};
 
+use crate::find::Scope;
 use crate::table::SegTable;
 use crate::ui_types::{UiAction, UiState};
 
@@ -36,6 +37,10 @@ const TEXT_DIM: Color32 = Color32::from_rgb(150, 155, 165);
 const WARN: Color32 = Color32::from_rgb(240, 190, 110);
 /// 当前播放行的高亮底色
 const ROW_CUR: Color32 = Color32::from_rgb(46, 62, 82);
+/// 查找命中的行（比当前播放行更淡，两者叠在一起时以播放行为准）
+const ROW_HIT: Color32 = Color32::from_rgb(40, 50, 62);
+/// 当前这一处命中所在行的底色
+const ROW_HIT_CUR: Color32 = Color32::from_rgb(38, 58, 78);
 
 /// 底部控制栏高度（外框，点）
 pub const CONTROLS_H: f32 = 96.0;
@@ -431,6 +436,16 @@ pub fn draw(
 /// 只画可见的那些行（`show_rows`）——一部片子几百到上千句，
 /// 全量建控件会让每一帧都在给看不见的行排版。
 fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) {
+    // Ctrl+F 开查找栏并聚焦到输入框（Esc 收起）。
+    // 快捷键放在 egui 里而不是主循环：主循环那套在看输入框时会被让开。
+    let qid = egui::Id::unique("find-query");
+    if ui
+        .ctx()
+        .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+    {
+        tbl.find.open = true;
+        ui.ctx().memory_mut(|m| m.request_focus(qid));
+    }
     // ---- 表头：句数、保存状态、按钮 ----
     ui.horizontal(|ui| {
         ui.label(RichText::new("字幕表").strong().color(Color32::WHITE));
@@ -470,6 +485,17 @@ fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
                 .clicked()
             {
                 actions.push(UiAction::ToggleTable);
+            }
+            // 查找：已展开时再点就收起来
+            if ui
+                .add(egui::Button::new(RichText::new("查找").size(12.0)))
+                .on_hover_text("查找与批量替换 (Ctrl+F)")
+                .clicked()
+            {
+                tbl.find.open = !tbl.find.open;
+                if tbl.find.open {
+                    ui.ctx().memory_mut(|m| m.request_focus(qid));
+                }
             }
             if ui
                 .add(egui::Button::new(RichText::new("存到视频同目录").size(12.0)))
@@ -524,6 +550,11 @@ fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
 
     ui.separator();
 
+    if tbl.find.open {
+        find_bar(ui, tbl, actions);
+        ui.separator();
+    }
+
     // ---- 列宽：表头和行必须用同一套数字，否则窄一点就错位 ----
     let avail = ui.available_width();
     let idx_w = 40.0;
@@ -556,12 +587,36 @@ fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
     }
 
     // ---- 表格本体 ----
+    // 查找结果先跟上当前内容：「只看匹配」要按它决定画哪些行
+    tbl.ensure_find();
+    let visible = tbl.find.visible(tbl.rows.len(), tbl.focus_row);
+    let shown = visible.as_ref().map(|v| v.len()).unwrap_or(tbl.rows.len());
+    // 命中行去重（画底色用）；过滤开启时不刷整片底色，否则跟没过滤一样
+    let mut hit_rows: Vec<usize> = tbl.find.hits.iter().map(|h| h.row).collect();
+    hit_rows.dedup();
+    let cur_hit = tbl.find.current().map(|h| h.row);
+    let row_pos = |row: usize| -> Option<usize> {
+        match &visible {
+            Some(v) => v.binary_search(&row).ok(),
+            None if row < tbl.rows.len() => Some(row),
+            None => None,
+        }
+    };
+
+    let step_y = ROW_H + ui.spacing().item_spacing.y;
+    let view_h = ui.available_height();
     let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
-    // 跟随播放：只换句时给一次目标偏移，平时不动——否则手动滚动会被每帧拽回去
-    if let Some(i) = tbl.scroll_to.take() {
-        let step = ROW_H + ui.spacing().item_spacing.y;
-        let y = (i as f32 * step - ui.available_height() * 0.35).max(0.0);
-        scroll = scroll.vertical_scroll_offset(y);
+    // 找下一处优先于跟随播放：用户刚按的键，得先满足它
+    let jump = tbl
+        .find
+        .scroll_to
+        .take()
+        .or_else(|| tbl.scroll_to.take());
+    if let Some(row) = jump {
+        if let Some(p) = row_pos(row) {
+            let y = (p as f32 * step_y - view_h * 0.35).max(0.0);
+            scroll = scroll.vertical_scroll_offset(y);
+        }
     }
 
     let cur = tbl.current;
@@ -569,16 +624,44 @@ fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
     let job = tbl.job_id.clone();
     let mut edited = false;
     let mut seek: Option<f64> = None;
+    let mut focus_row: Option<usize> = None;
+    let filtering = visible.is_some();
     let rows = &mut tbl.rows;
 
-    scroll.show_rows(ui, ROW_H, rows.len(), |ui, range| {
-        for i in range {
+    scroll.show_rows(ui, ROW_H, shown, |ui, range| {
+        for k in range {
+            let i = match &visible {
+                Some(v) => v[k],
+                None => k,
+            };
             let r = &mut rows[i];
             let is_cur = cur == Some(i);
+            let is_cur_hit = cur_hit == Some(i);
+            let is_hit = !filtering && hit_rows.binary_search(&i).is_ok();
             egui::Frame::new()
-                .fill(if is_cur { ROW_CUR } else { Color32::TRANSPARENT })
+                .fill(if is_cur_hit {
+                    ROW_HIT_CUR
+                } else if is_cur {
+                    ROW_CUR
+                } else if is_hit {
+                    ROW_HIT
+                } else {
+                    Color32::TRANSPARENT
+                })
                 .inner_margin(egui::Margin::ZERO)
                 .show(ui, |ui| {
+                    let row_rect = ui.max_rect();
+                    if is_cur_hit {
+                        // 当前命中：左边一条 3px 蓝边，扫一眼就知道现在在第几处
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_size(
+                                row_rect.left_top(),
+                                egui::vec2(3.0, row_rect.height()),
+                            ),
+                            0.0,
+                            ACCENT,
+                        );
+                    }
                     ui.horizontal(|ui| {
                         ui.add_sized(
                             [idx_w, ROW_H],
@@ -619,6 +702,9 @@ fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
                             if src.changed() {
                                 edited = true;
                             }
+                            if src.has_focus() {
+                                focus_row = Some(i);
+                            }
                             let dst = ui.add_sized(
                                 [dst_w, ROW_H],
                                 egui::TextEdit::singleline(&mut r.translation)
@@ -630,6 +716,9 @@ fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
                             );
                             if dst.changed() {
                                 edited = true;
+                            }
+                            if dst.has_focus() {
+                                focus_row = Some(i);
                             }
                         } else {
                             // 只读态：用 Label，别让人以为能改
@@ -656,11 +745,150 @@ fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
         }
     });
 
+    tbl.focus_row = focus_row;
     if edited {
         tbl.note_edit();
     }
     if let Some(t) = seek {
         actions.push(UiAction::Seek(t));
+    }
+}
+
+/// 查找栏：上面一行条件，下面一行替换。
+///
+/// 计数器放在查找框右边——改一个字就要立刻看到命中数变化，
+/// 所以这里比别处多调一次 `ensure_find()`，不等下一帧。
+fn find_bar(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) {
+    let editable = tbl.editable();
+    let qid = egui::Id::unique("find-query");
+    let mut step = 0i32;
+    let mut do_one = false;
+    let mut do_all = false;
+
+    let mut enter = false;
+    let mut esc = false;
+    ui.horizontal(|ui| {
+        let q = ui.add(
+            egui::TextEdit::singleline(&mut tbl.find.query)
+                .id(qid)
+                .hint_text("查找")
+                .desired_width(180.0),
+        );
+        // 单行输入框按 Enter 会主动交还焦点，所以从响应里取这一下，
+        // 不能等后面再去查 has_focus（那时已经不是它了）
+        if q.lost_focus() {
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                enter = true;
+            } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                esc = true;
+            }
+        }
+        egui::ComboBox::from_id_salt("find_scope")
+            .selected_text(RichText::new(tbl.find.scope.label()).size(12.0))
+            .width(56.0)
+            .show_ui(ui, |ui| {
+                for s in Scope::ALL {
+                    ui.selectable_value(&mut tbl.find.scope, s, s.label());
+                }
+            });
+        ui.checkbox(
+            &mut tbl.find.case_sensitive,
+            RichText::new("区分大小写").size(12.0),
+        );
+        ui.checkbox(
+            &mut tbl.find.only_matching,
+            RichText::new("只看匹配").size(12.0),
+        )
+        .on_hover_text("表格只剩命中行；正在编辑的那行不会消失");
+
+        // 条件刚改过就先重扫一遍，计数才是这一帧的
+        tbl.ensure_find();
+        let has_hits = !tbl.find.hits.is_empty();
+        if ui
+            .add_enabled(has_hits, egui::Button::new("↑").small())
+            .on_hover_text("上一处（Shift+Enter）")
+            .clicked()
+        {
+            step = -1;
+        }
+        if ui
+            .add_enabled(has_hits, egui::Button::new("↓").small())
+            .on_hover_text("下一处（Enter）")
+            .clicked()
+        {
+            step = 1;
+        }
+        let count = tbl.find.count_text();
+        if !count.is_empty() {
+            ui.label(RichText::new(count).color(ACCENT).small());
+        }
+    });
+
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut tbl.find.replace)
+                .hint_text("替换为（留空即删除）")
+                .desired_width(180.0),
+        );
+        let can = editable && !tbl.find.hits.is_empty();
+        if ui
+            .add_enabled(can, egui::Button::new(RichText::new("替换本条").size(12.0)))
+            .on_hover_text("只换当前这一处（就是带蓝边的那行）")
+            .clicked()
+        {
+            do_one = true;
+        }
+        if ui
+            .add_enabled(can, egui::Button::new(RichText::new("全部替换").size(12.0)))
+            .on_hover_text("按当前范围替换所有命中")
+            .clicked()
+        {
+            do_all = true;
+        }
+        if !editable {
+            ui.label(
+                RichText::new("任务执行中，只能看不能改")
+                    .color(WARN)
+                    .small(),
+            );
+        }
+    });
+
+    if esc {
+        tbl.find.open = false;
+        return;
+    }
+
+    // 查找框里按 Enter 走下一处、Shift+Enter 上一处。
+    // 走完把焦点还回输入框，好让人接着按 Enter 一直往下跳。
+    if enter {
+        step = if ui.input(|i| i.modifiers.shift) { -1 } else { 1 };
+        ui.ctx().memory_mut(|m| m.request_focus(qid));
+    }
+
+    if step != 0 {
+        if let Some(row) = tbl.find_step(step) {
+            tbl.find.scroll_to = Some(row);
+        }
+    }
+    if do_one {
+        let n = tbl.replace_current();
+        if let Some(h) = tbl.find.current() {
+            tbl.find.scroll_to = Some(h.row);
+        }
+        actions.push(UiAction::Toast(if n > 0 {
+            "替换 1 处（未保存）".to_string()
+        } else {
+            "这一处已经不存在了，重新查一下".to_string()
+        }));
+    }
+    if do_all {
+        let n = tbl.replace_all();
+        actions.push(UiAction::Toast(if n > 0 {
+            format!("替换 {n} 处（未保存）")
+        } else {
+            "没有可替换的内容".to_string()
+        }));
     }
 }
 
@@ -687,3 +915,188 @@ fn lang_label(code: &str) -> &str {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::table::SegRow;
+
+    fn state(has_table: bool) -> UiState {
+        UiState {
+            media_name: "t.mp4".into(),
+            engine_desc: "测试".into(),
+            subtitle_cues: 0,
+            position: 0.0,
+            duration: 0.0,
+            volume: 100.0,
+            muted: false,
+            paused: true,
+            fullscreen: false,
+            show_playlist: false,
+            current_line: None,
+            playlist: Vec::new(),
+            playlist_subs: Vec::new(),
+            tick_positions: Vec::new(),
+            toast: None,
+            workbench_status: None,
+            workbench_progress: None,
+            workbench_stage: String::new(),
+            has_table,
+            show_table: has_table,
+            video: None,
+        }
+    }
+
+    fn table(rows: Vec<SegRow>) -> SegTable {
+        SegTable {
+            job_id: "j".into(),
+            total: rows.len(),
+            rows,
+            status: "transcribed".into(),
+            dirty: false,
+            last_edit: None,
+            saving: false,
+            saved_at: None,
+            error: None,
+            follow: true,
+            scroll_to: None,
+            current: None,
+            target_lang: "zh".into(),
+            find: Default::default(),
+            focus_row: None,
+        }
+    }
+
+    fn seg(text: &str) -> SegRow {
+        SegRow {
+            start: 0.0,
+            end: 1.0,
+            text: text.into(),
+            translation: String::new(),
+        }
+    }
+
+    /// 无窗口跑几帧：egui 的布局/ID/虚拟滚动问题多半在这一层就炸，
+    /// 不用开真窗口也不需要截图。只断言"不 panic 且动作合理"。
+    fn run(ctx: &egui::Context, st: &UiState, tbl: &mut SegTable) -> Vec<UiAction> {
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1280.0, 800.0),
+        ));
+        let mut acts = Vec::new();
+        let mut out = ctx.run_ui(input, |ui| {
+            let (a, _) = draw(ui, st, Some(tbl));
+            acts = a;
+        });
+        // 没接真渲染器，纹理增量没人消费；不清掉 epaint 会在 drop 时 panic
+        out.textures_delta.clear();
+        acts
+    }
+
+    #[test]
+    fn frames_render_with_and_without_find_bar() {
+        let ctx = egui::Context::default();
+        let st = state(true);
+        let mut tbl = table(vec![seg("嗯，你好"), seg("再见"), seg("嗯，走吧")]);
+
+        // 空表 + 关闭查找栏
+        run(&ctx, &st, &mut tbl);
+        // 打开查找栏、有命中（同时验证计数与高亮分支）
+        tbl.find.open = true;
+        tbl.find.query = "嗯，".into();
+        for _ in 0..2 {
+            run(&ctx, &st, &mut tbl);
+        }
+        assert_eq!(tbl.find.hits.len(), 2);
+        // 只看匹配 + 记着某行有焦点：过滤后的行数会变，但必须能画出来
+        tbl.find.only_matching = true;
+        tbl.focus_row = Some(1);
+        for _ in 0..2 {
+            run(&ctx, &st, &mut tbl);
+        }
+        // focus_row 每帧由真实焦点重算，没人点就归零；这里只确认没被画崩
+        assert_eq!(tbl.find.hits.len(), 2);
+    }
+
+    /// 把一串事件灌进一帧（模拟键盘/输入）
+    fn run_events(
+        ctx: &egui::Context,
+        st: &UiState,
+        tbl: &mut SegTable,
+        events: Vec<egui::Event>,
+    ) -> Vec<UiAction> {
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1280.0, 800.0),
+        ));
+        input.events = events;
+        let mut acts = Vec::new();
+        let mut out = ctx.run_ui(input, |ui| {
+            let (a, _) = draw(ui, st, Some(tbl));
+            acts = a;
+        });
+        out.textures_delta.clear();
+        acts
+    }
+
+    fn press(key: egui::Key, mods: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: mods,
+        }
+    }
+
+    /// 真的走一遍：Ctrl+F 开栏 → 聚焦 → 打字 → 命中变化 → Enter 跳下一处。
+    /// 这条比上面那两帧画出来的测试值钱——它验证的是连线，不是布局。
+    #[test]
+    fn ctrl_f_then_typing_drives_the_find_bar() {
+        let ctx = egui::Context::default();
+        let st = state(true);
+        let mut tbl = table(vec![seg("嗯，你好"), seg("再见"), seg("嗯，走吧")]);
+        let none = egui::Modifiers::NONE;
+
+        // 先稳定一帧，把字体、面板尺寸这些初始化掉
+        run(&ctx, &st, &mut tbl);
+        assert!(!tbl.find.open);
+
+        // Ctrl+F 打开并聚焦。egui-winit 在非 mac 上会把 ctrl 同时映射成
+        // command，这里照着造，否则 matches_logically 不认。
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..egui::Modifiers::NONE
+        };
+        run_events(&ctx, &st, &mut tbl, vec![press(egui::Key::F, ctrl)]);
+        assert!(tbl.find.open, "Ctrl+F 没打开查找栏");
+
+        // 打字进查找框
+        run_events(&ctx, &st, &mut tbl, vec![egui::Event::Text("嗯，".into())]);
+        assert_eq!(tbl.find.query, "嗯，", "文字没进查找框（焦点没落到输入框）");
+        assert_eq!(tbl.find.hits.len(), 2);
+
+        // Enter 下一处
+        run_events(&ctx, &st, &mut tbl, vec![press(egui::Key::Enter, none)]);
+        assert_eq!(tbl.find.idx, 1);
+        // scroll_to 在同一帧就被表格消费掉了，这里查当前命中落在哪一行
+        assert_eq!(tbl.find.current().map(|h| h.row), Some(2));
+
+        // Esc 收起
+        run_events(&ctx, &st, &mut tbl, vec![press(egui::Key::Escape, none)]);
+        assert!(!tbl.find.open, "Esc 没收起查找栏");
+    }
+
+    #[test]
+    fn frames_render_without_table() {
+        let ctx = egui::Context::default();
+        let st = state(false);
+        let mut tbl = table(Vec::new());
+        for _ in 0..2 {
+            run(&ctx, &st, &mut tbl);
+        }
+    }
+}

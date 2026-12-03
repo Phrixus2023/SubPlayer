@@ -63,4 +63,6 @@ pub enum UiAction {
     SaveToMedia,
     /// 丢掉本地改动，重新从后端载入整表
     ReloadTable,
+    /// 弹一条右下角提示（表格里的批量操作没法直接碰 main 的 toast）
+    Toast(String),
 }
