@@ -1,0 +1,291 @@
+# 任务转交清单
+
+> **给接手的一方**：读完这一份就能直接干活，不用翻历史对话。
+> 快照时间：2026-12-03 · 对应提交 `2ed4459`（tag `v0.5.0`）· 分支 `main` · 工作区干净
+> 项目路径：`D:\Work\OpenCodeProject\subtrans`
+
+---
+
+## 一、这是什么
+
+**本地语音转录 + 字幕翻译 + 播放工作台**。全程离线，媒体文件不出本机。
+
+主流程分两步，中间隔着人工校对：
+
+1. **① 语音转录** —— 识别模型用时加载，转录完自动卸载 → 人工确认/修改字幕原文
+2. **② 字幕翻译** —— 点「提交翻译」才跑，翻完自动卸载 → 译文可再编辑
+
+网页工作台的**页面顶部就是播放器**：拖进视频立刻开播，转录跑着的时候字幕实时上屏，翻译完再把译文叠上去——不用导出再丢给 PotPlayer 来回倒腾。
+
+仓库里有**两条并行的播放路线**：
+
+| | 技术栈 | 状态 |
+|---|---|---|
+| 网页工作台 | Python/FastAPI + 原生 JS 单页 + Electron 壳 | **完成**，主力 |
+| Rust 桌面播放器 | Rust + egui + libmpv | **完成到 M8**，跨端路线（Windows → macOS → Android，iOS 放弃） |
+
+---
+
+## 二、跑到哪了
+
+### 网页工作台（主力，已完成）
+
+拖入文件 → 转录 → 校对原文 → 翻译 → 校对译文 → 自动保存双语 ASS 到视频同目录。
+播放器支持拖放、播放列表、进度条带字幕刻度、字幕偏移校正（±2 秒）、点表格时间跳句、
+翻译流式上屏（MSE 逐条收割）、MKV/AVI 自动转 MP4 代理。
+
+### Rust 播放器里程碑
+
+| | 内容 | 关键点 |
+|---|---|---|
+| M0 | 地基 | libmpv 运行时动态加载（libloading），手写 FFI 只碰 `const char*`；引擎藏在 `Engine` trait 后面 |
+| M1 | egui 自建界面 | 画面和 UI 共处一个窗口；进度条带字幕刻度 |
+| M2 | 与工作台联动 | 字幕热重载（`sub-reload`），内容变了就地替换 |
+| M3 | render API + 断点记忆 | 画面画进我们的纹理，外挂 ASS 由 libass 渲染，港片双语样式原样保留 |
+| M4 | 工作台 ↔ 播放器双向联动 | 播放器报位置回后端；网页点某句 → 后端下 seek 指令 → 播放器跳过去 |
+| M5 | 功能声明 + 被 AI 调用 | 一张能力表派生三种出口：`--describe` / `--control stdio` / `--mcp` |
+| M6 | AI 驱动整套工作台 | 工作台侧 9 条命令也接进同一张表，一个 AI 能跑完整条链路 |
+| M7 | VTT 解析器 + 进度条可拖动 | 自写 VTT 解析器；拖动进度条的两个 egui 坑都修了 |
+| M8 | 退出时不再崩 | 析构顺序修复（见第六节） |
+
+### AI 接入的三层模型（**这是这个项目的设计核心，务必理解**）
+
+```
+功能声明  = 说明书      --describe 打印 JSON 能力清单
+JSON 通道 = 插头        --control stdio，一行一条 NDJSON 命令
+MCP      = 接口标准    --mcp，标准 JSON-RPC 2.0（stdio）
+```
+
+- **唯一事实源**：`rust/player/src/caps.rs` 里的 `COMMANDS` 表。改一个动作只改这张表，三种出口自动同步。
+- **24 条命令**：播放器侧 15 条（`describe` `state` `play` `pause` `toggle` `seek` `set_volume`
+  `set_mute` `load_media` `load_subtitle` `reload_subtitle` `list_jobs` `set_workbench_job`
+  `fullscreen` `quit`）+ 工作台侧 9 条（`job_info` `job_segments` `job_translate` `job_export`
+  `job_save` `job_offset` `job_cancel` `job_resume` `seek_to_cue`）。
+- **MCP 宿主放在 Rust 播放器侧**（stdio），**没有**写 Python 侧的 MCP server——零新依赖，符合项目调性。
+  工作台侧能力靠播放器已有的手写 HTTP 客户端打后端。
+- **命令实现全部落在 `Engine` trait 之后**：界面按的键、AI 发的命令、工作台下发的跳句指令走同一条路。
+
+---
+
+## 三、代码地图
+
+### Rust 播放器 `rust/player/src/`
+
+| 文件 | 行数 | 职责 |
+|---|---|---|
+| `caps.rs` | 1039 | **能力表 + 分发**（`COMMANDS` / `manifest()` / `tool_json()` / `run()`）。改命令先看这里 |
+| `main.rs` | 1485 | `PlayerApp` 状态机、`parse_args`、事件循环、`create_gui`、`teardown()` 析构顺序 |
+| `json.rs` | 419 | 手写迷你 JSON（`Value` / `parse` / `to_json`），**解析前剥 BOM** |
+| `engine.rs` | 288 | `Engine` trait + `MpvEngine`。⚠️ 字段声明顺序有讲究，见第六节 |
+| `subs.rs` | 390 | 字幕解析：`parse_ass` / `parse_srt` / `parse_vtt`；`cue_at` / `cue_index_at` |
+| `positions.rs` | 342 | 断点记忆（`%APPDATA%\subtrans\positions.json`） |
+| `workbench.rs` | 311 | 工作台联动（HTTP 用 absolute-form） |
+| `ui.rs` | 284 | egui 界面。**进度条在 ~171 行**，拖动逻辑在那儿 |
+| `http.rs` | 244 | 手写 HTTP 客户端（无 reqwest/tokio），新请求用 origin-form |
+| `mpv/` | 557 | FFI 封装：`mod.rs`（动态加载）、`render.rs`（render API）、`ffi.rs` |
+| `video.rs` | 115 | 画面落点（FBO + 纹理） |
+| `host.rs` | 182 | 老路线的 mpv 子窗口容器（WS_CHILD） |
+| `control.rs` | 320 | stdio 通道：NDJSON + MCP JSON-RPC；后台线程收 stdin，主线程每帧取 |
+| `fonts.rs` | 66 | 运行时找系统中文字体（不入库字体文件） |
+| `ui_types.rs` | 38 | UI 与引擎之间的中间结构 |
+
+### Python 后端 `app/`
+
+| 文件 | 行数 | 职责 |
+|---|---|---|
+| `jobs.py` | 620 | `Job` 模型、转录/翻译状态机、**内存态**（playback / seek_*）、`display_segments()` |
+| `main.py` | 396 | FastAPI 路由：`/api/jobs`、`/state`、`/playback`、`/seek`、`/offset`、`/proxy`、`/translate`、`/export`、`/save`、`/layout`、`/subtitles.ass`、`/api/media/{id}` |
+| `translator.py` | 366 | 翻译侧 llama-server 托管、显存调度 |
+| `asr_ext.py` | 316 | 识别侧 qwen3-asr 托管 |
+| `subtitles.py` | 135 | **字幕排版（港片样式写死在这里）**：译文在上原文在下、字号、描边、贴底、断句 |
+| `pickers.py` | 65 | 模型/引擎路径探测 |
+| `textclean.py` | 48 | 文本清洗 |
+
+其他：`web/index.html`（单页）、`electron/`（桌面壳）、`scripts/`（脚本）、`rust/player/`（Rust 播放器）。
+
+---
+
+## 四、硬约束（**别破坏的**）
+
+这些是项目一路走来定下的规矩，动手前先看清楚：
+
+1. **不引新依赖、不加构建步骤**。Rust 侧尤其克制：HTTP 客户端手写、JSON 解析手写，
+   不用 reqwest / tokio / serde_json。
+2. **Rust 只负责「壳 + 播放」，Python 管线绝不动**。转录/翻译仍然只跑在 Python 侧。
+3. **libmpv 用 LGPL 构建**（`-Dgpl=false`）：mpv 本身可分发，GPL 只要求 app 也开源。
+   选 LGPL 是为了不给整个项目套开源义务。
+4. **libmpv 用手写 FFI + libloading 运行时动态加载**，只碰 `const char*` 接口。
+   官方 Windows 构建是 MinGW 编的，链接它的导入库去配 MSVC Rust 是已知的坑。
+5. **界面前端是 egui 自建**，不是 mpv 自带 OSD，也不复用 HTML。
+6. **Windows 优先 → macOS → Android**；Android 跑不了 Python 管线，工作台与播放器逻辑分家。iOS 放弃。
+7. **不动用户全局 `~/.cargo/config.toml`**；cargo 源覆盖只放项目 `rust/player/.cargo/config.toml`。
+8. **不删用户真实媒体/字幕文件**；`work/` 里 27 个真实任务目录 + `uploads` 绝��改动。
+9. **自动化验证一律静音**（`--mute`）。
+10. **编译必须零警告；单测必须全绿且不能偶发**；单元测试不得污染用户真实 `work/`。
+11. **截图不上传服务器**，只留本地绝对路径。
+12. **界面按钮用中文文字**（「播放」「静音」「全屏」），不用 emoji / 几何符号。
+13. **保留既有换行符**；README.md 是 LF。
+14. **界面偏好：画面里不要悬浮控制条**（M3 原带的已删，详见 README）。
+
+---
+
+## 五、怎么跑、怎么验
+
+### 日常命令
+
+```powershell
+# 后端（守护方式）
+cd D:\Work\OpenCodeProject\subtrans
+.venv\Scripts\python.exe scripts\run_backend.py --detach    # 放到后台托管
+.venv\Scripts\python.exe scripts\run_backend.py --status    # 看状态
+.venv\Scripts\python.exe scripts\run_backend.py --stop      # 停掉（连后端一起）
+# 日志：logs/backend.log（实时逐行，带时间戳；进程死了会记退出码和存活时长）
+
+# Rust 播放器
+cd D:\Work\OpenCodeProject\subtrans\rust\player
+cargo build --release
+.\target\release\subtrans-player.exe <视频> --sub <字幕> [--start 秒] [--mute]
+.\target\release\subtrans-player.exe --describe              # 打印能力清单
+.\target\release\subtrans-player.exe --mcp --mute            # MCP 服务器（stdio）
+
+# 测试基线（当前应当全绿）
+cargo test                              # 56 passed
+cd D:\Work\OpenCodeProject\subtrans
+.venv\Scripts\python.exe scripts\test_units.py   # 94 项全部通过
+```
+
+### MCP 注册（MCode profile）
+
+```
+name        = subtrans-player
+transport   = stdio
+command     = D:\Work\OpenCodeProject\subtrans\rust\player\target\release\subtrans-player.exe
+args        = ["--mcp", "--mute"]
+timeout_ms  = 30000
+```
+
+⚠️ **改完 release 二进制后必须 toggle 一遍**（`mcp_server_update` enabled:false → enabled），
+否则宿主还握着旧二进制不放。
+
+### 验收方法
+
+- **功能声明**：`--describe` 打印 JSON，和 `caps.rs` 的 `COMMANDS` 表对得上
+- **AI 接入**：MCP 的 `tools/list` 条数 == `COMMANDS.len()`（有单测守着）
+- **工作台联动**：播放器报位置 → `GET /api/jobs/{id}/state` 里能看到 `playback.player.online=true`
+- **端到端**：`scripts/test_e2e.py`（需先起服务，跑真实模型）
+
+---
+
+## 六、踩过的坑（**别再踩**）
+
+### Rust 侧
+
+1. **`cargo test` 不更新 `target/debug/subtrans-player.exe`** —— 要跑二进制必须 `cargo build`。
+2. **`cargo build --release` 报 "failed to remove file ... 拒绝访问"** —— 旧播放器进程占着 exe。
+   `Get-Process -Name 'subtrans-player' | ForEach-Object { Stop-Process -Id $_.Id -Force }` 后再编。
+3. **Rust 的析构顺序 = 字段声明顺序**。mpv 要求 `mpv_render_context_free()` 必须先于
+   `mpv_terminate_destroy()`，而 render context 是拿裸函数指针调 DLL 的——DLL 一旦先被卸载，
+   调用就是跳进已释放的内存。M8 就是这个坑：一天崩 17 次（0xC0000409，ucrtbase.dll），
+   残留的「0 线程进程条目」**每一条都是一次真崩溃**，不是正常退出的残渣。
+   现在字段顺序调对了 + 有 `Drop` 兜底 + `teardown()` 固定五步顺序。
+4. **egui 0.38**：`Sense` 没有 `and()` 方法，要拖动用 `Sense::click_and_drag()`；
+   `Response::interact_pointer_pos()` 是**按下时**的位置，拖动要用 `Response::hover_pos()`。
+5. **mpv `flip_y` 传 true 画面会上下颠倒**（mpv 画进 FBO 时 v=0 就是图像顶端，正好和 egui 一致）。
+6. **`libmpv.dll.a` 是 MinGW 导入库**，动态加载用不上，别去链它。
+
+### Python / PowerShell 侧
+
+7. **PowerShell 管道给原生程序写 stdin 会带 UTF-8 BOM**（还可能带两个）→ JSON 解析必须先剥 BOM
+   （`json.rs` 已经剥了）。
+8. **PowerShell 5.1 的 `Select-String` 在这些 UTF-8 中文文件上常常返回空** → 改用 grep 工具。
+9. **写 .ps1 脚本给 PowerShell 5.1 跑**：要么纯 ASCII，要么带 BOM，否则中文直接解析失败。
+10. **后端 stdout 是块缓冲的** —— 进程被硬杀时缓冲区一起没了，日志里什么都看不到，
+    看着像「自己退出了」。这就是后端守护脚本存在的理由。
+
+### 环境 / 工具
+
+11. **`mouse_event` 模拟点击**必须先 `SetForegroundWindow` + `SetWindowPos(TOPMOST)`，否则事件落到别的窗口。
+12. **窗口最小化时 `GetWindowRect` 返回 0×0**，量尺寸前要先 `ShowWindow(9)` 还原。
+13. **后端 HTTP 新请求用 origin-form**（请求行只给路径，Host 头由 http 模块补）；
+    老 `workbench.rs` 用 absolute-form，两者 uvicorn 都收。
+14. **后端 `has_translation` 必须用 `s.get("translation")`**（段是 dict，不是字符串）。
+15. **端口 8765 上看到一大堆 TimeWait 是正常的**——播放器每次 seek 都是一次新的 Range 请求。
+
+---
+
+## 七、遗留工作（按优先级）
+
+### P1 · 后端 / 网页侧（影响日常使用）
+
+- **字幕搜索 + 批量替换**（`web/index.html`）——424 句的表翻起来很痛苦
+- **字幕样式可调** —— 港片样式（字号/描边/贴底/断句）写死在 `app/subtitles.py`，要能改得动它
+- **导出格式扩展** —— 现在只有 ass/srt × source/target/bilingual，可加 VTT / TTML / JSON / Markdown
+
+### P2 · Rust 播放器功能
+
+- **播放列表管理**（现在只是 `L` 键切列表，没有增删排序）、**书签**、**截图**、**变速**、**多字幕轨**
+- **拖放白名单**（`main.rs:884`）现在是硬编码扩展名表，建议改成「交给 mpv 探测」
+- **音频文件拖进来会被忽略**（命令行能播）——拖放路径没处理音频
+
+### P3 · 跨端 / 打包
+
+- **macOS** → **Android**（Android 跑不了 Python 管线，工作台与播放器逻辑要分家）
+- **安装包**（Windows 安装程序 / macOS .dmg / Android .apk）
+- **Electron 壳接入 Rust 播放器入口**（现在是两套独立的播放体验）
+- **后端启动时扫描 `work/` 27 个任务目录**（现在是打开页面时只恢复最近一个未收尾的任务）
+
+### P4 · 工程化
+
+- **项目未推送到任何远端**（只有本地仓库）——建议先 `git remote add` + push
+- **`models/`、`vendor/llama/` 不入库**（体积巨大），换机器要按 README「重新下载模型」一节补齐
+- **`vendor/mpv/libmpv-2.dll` 走 git-lfs**（99MB）
+- **播放器 stderr 日志没有轮转**（后端那边 `run_backend.py` 已经做了 8MB 滚动）
+
+---
+
+## 八、交接时要一起带走的东西
+
+| 东西 | 在哪 | 备注 |
+|---|---|---|
+| 本地 git 仓库 | `D:\Work\OpenCodeProject\subtrans` | **无远端**，换机器要 push 或打包 |
+| 推理模型 | `models/`（`hy-mt3-7b` / `qwen3-asr` / `qwen3-asr-ja`） | 不入库，按 README 重下 |
+| llama.cpp 引擎 | `vendor/llama/` | 不入库，800MB+ CUDA 运行库 |
+| libmpv | `vendor/mpv/libmpv-2.dll` | 走 git-lfs |
+| 断点记忆 | `%APPDATA%\subtrans\positions.json` | **用户数据，别删** |
+| 后端守护 PID | `%APPDATA%\subtrans\backend.pid` | 运行时产生 |
+| MCP 注册 | MCode profile | 换机器/换 profile 要重新注册 |
+| 真实任务 | `work/` 下 27 个目录 | **用户数据，绝不改动** |
+| 界面截图 | 仓库根 `ui-*.png` | 被 gitignore，只在本地；`ui-ai-mcp-player.png` 含成人内容，**别外传** |
+
+### 两个已知的历史遗留
+
+- `%TEMP%\subtrans_clone_test`（约 99MB 克隆副本）删不掉——可恢复删除只允许工作区内目标，别绕过
+- 仓库根的 `ui-ai-mcp-player.png` 含成人内容，未交付也未删除，留在本机即可
+
+---
+
+## 九、接手第一步建议
+
+先挑**一个边界清楚的小任务**端到端跑通（推荐 P1 的「字幕搜索」），用这个熟悉三层结构：
+
+```
+Rust 播放器 (caps.rs 命令表)
+   ↕ 手写 HTTP (http.rs / workbench.rs)
+Python 后端 (app/main.py 路由)
+   ↕
+work/{任务id}/  +  models/ +  vendor/
+```
+
+改命令的顺序永远是：**先 `caps.rs` 加一行** → 自动同步到 `--describe` / `--control stdio` / `--mcp` 三种出口
+→ 再去实现。改完记得 `cargo test` + `scripts/test_units.py` 都绿。
+
+---
+
+## 十、当前运行中的东西（交接时确认还在不在）
+
+| 组件 | 状态 | 备注 |
+|---|---|---|
+| 后端守护 | 在跑 | `python scripts\run_backend.py --status` 可查；日志 `logs/backend.log` |
+| 后端任务 | 26 个 | `/api/jobs` 可列；`work/` 下 27 个目录 |
+| MCP 服务器 | 在跑 | 宿主拉起的 `subtrans-player.exe`（stdio） |
+| llama-server | 在跑（PID 33036） | ASR 侧常驻，父进程已退出（孤儿），正常 |
