@@ -43,7 +43,12 @@ const ROW_HIT: Color32 = Color32::from_rgb(40, 50, 62);
 const ROW_HIT_CUR: Color32 = Color32::from_rgb(38, 58, 78);
 
 /// 底部控制栏高度（外框，点）
-pub const CONTROLS_H: f32 = 96.0;
+///
+/// 构成：上下内边距 8+8 + 按钮行 30 + 行距 3 + 进度条 26 = 75，留 3px 余量。
+/// 原来这里是 96，多出来的是控制栏顶上那行「当前字幕」纯文本——
+/// 画面里 mpv 已经挂了 ASS 字幕，那行是重复的降级显示，已删掉，
+/// 顺带把 18px 高度还给画面。
+pub const CONTROLS_H: f32 = 78.0;
 /// 顶栏高度（外框，点）
 pub const TOPBAR_H: f32 = 30.0;
 
@@ -185,13 +190,6 @@ pub fn draw(
                 .inner_margin(egui::Margin::symmetric(10, 8)),
         )
         .show(ui, |ui| {
-            // 当前字幕行
-            if let Some(line) = &st.current_line {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(line).color(Color32::WHITE).size(15.0));
-                });
-            }
-
             // 播放按钮 + 时间码 + 音量 + 全屏
             ui.horizontal(|ui| {
                 // 播放/暂停（用文字，中文系统字体里没有 ▶/⏸ 这些字形）
@@ -1039,7 +1037,6 @@ mod tests {
             paused: true,
             fullscreen: false,
             show_playlist: false,
-            current_line: None,
             playlist: Vec::new(),
             playlist_subs: Vec::new(),
             tick_positions: Vec::new(),

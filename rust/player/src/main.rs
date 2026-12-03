@@ -1010,10 +1010,6 @@ impl PlayerApp {
             ),
             None => (0.0, 0.0, 100.0, false, true),
         };
-        let current_line = self
-            .subtitles
-            .cue_at(position)
-            .map(|c| c.text.replace('\n', "  "));
         // 工作台模式显示源文件名；独立模式显示本地文件名
         let media_name = if self.workbench.is_some() {
             if self.wb_source.is_empty() {
@@ -1100,7 +1096,6 @@ impl PlayerApp {
             paused,
             fullscreen: self.fullscreen,
             show_playlist: self.show_playlist,
-            current_line,
             playlist,
             playlist_subs,
             tick_positions,

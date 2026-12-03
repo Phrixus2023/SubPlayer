@@ -18,8 +18,6 @@ pub struct UiState {
     pub paused: bool,
     pub fullscreen: bool,
     pub show_playlist: bool,
-    /// 当前字幕行（没有字幕时为空）
-    pub current_line: Option<String>,
     /// 播放列表：文件名 + 是否当前
     pub playlist: Vec<(String, bool)>,
     /// 播放列表每一项的字幕文件名

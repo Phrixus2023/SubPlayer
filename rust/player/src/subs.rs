@@ -58,20 +58,13 @@ impl Subtitles {
     }
 
     /// 某一时刻正在显示的句子
+    ///
+    /// 控制栏原来用它画一行「当前字幕」纯文本，那行已经删了（画面里 mpv
+    /// 挂的 ASS 字幕才是真的，控制栏再印一遍是重复）。要文本就用
+    /// `cue_index_at` 拿序号再取 `cues[i].text`——别为显示再留一份状态。
+    #[allow(dead_code)]
     pub fn cue_at(&self, t: f64) -> Option<&Cue> {
-        // 二分找：cues 已按 start 排序
-        let idx = self
-            .cues
-            .partition_point(|c| c.start <= t);
-        if idx == 0 {
-            return None;
-        }
-        let c = &self.cues[idx - 1];
-        if t <= c.end {
-            Some(c)
-        } else {
-            None
-        }
+        self.cue_index_at(t).map(|i| &self.cues[i])
     }
 }
 
