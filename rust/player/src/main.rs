@@ -1187,10 +1187,58 @@ impl ApplicationHandler for PlayerApp {
     fn exiting(&mut self, _elwt: &ActiveEventLoop) {
         // 退出前把当前位置存下来（下次好续播）
         self.save_position_now();
-        self.player.take();
+        self.teardown();
+    }
+}
+
+/// 按顺序把资源拆干净。
+///
+/// 顺序是硬要求，不能随便调换：
+/// 1. mpv 的 render context —— mpv 文档要求它先于 mpv 核心销毁；
+///    它又是拿裸函数指针调 DLL 的，DLL 一旦先被卸载，
+///    这个调用就是跳进已经释放的内存，进程当场崩掉。
+/// 2. 我们自己的 GL 对象（FBO）—— 要趁 GL 上下文还 current 的时候删。
+/// 3. mpv 核心 —— 之后 libmpv.dll 才被卸载。
+/// 4. glutin 的 surface 和 GL 上下文 —— 都要在窗口还活着的时候销毁。
+/// 5. 窗口 —— 最后。
+///
+/// 调多少次都安全：每一步都是 take，第二次就是空转。
+impl PlayerApp {
+    fn teardown(&mut self) {
+        if self.window.is_none() && self.player.is_none() && self.gui.is_none() {
+            return;
+        }
+        eprintln!("退出清理：开始");
+
+        // 1. mpv 的 render context（GL 上下文还 current，DLL 还加载着）
+        if let Some(p) = self.player.as_mut() {
+            p.shutdown_render();
+        }
+
+        // 2. 我们自己的 GL 对象
         if let Some(g) = self.gui.as_mut() {
+            g.video.destroy(&g._gl, &mut g.egui_glow.painter);
             g.egui_glow.destroy();
         }
+
+        // 3. mpv 核心（render context 已经释放，这时候销毁才安全）
+        self.player.take();
+
+        // 4. surface 和 GL 上下文（窗口还在）
+        drop(self.gui.take());
+        self.video_host.take();
+
+        // 5. 窗口
+        self.window.take();
+        eprintln!("退出清理：完成");
+    }
+}
+
+/// 兜底：不管怎么退出（正常关窗、事件循环报错、被外部 kill），
+/// 资源都按正确的顺序拆一遍。
+impl Drop for PlayerApp {
+    fn drop(&mut self) {
+        self.teardown();
     }
 }
 
@@ -1520,5 +1568,18 @@ mod tests {
         let mut app = PlayerApp::test_app();
         caps::run(&mut app, "quit", &json::Value::object()).unwrap();
         assert!(app.exit_requested);
+    }
+
+    #[test]
+    fn teardown_is_idempotent() {
+        // 退出流程会被调两次（exiting() 一次、析构一次），
+        // 而且必须能在没有引擎、没有窗口的空壳上跑——
+        // 这里崩过一次，症状是退出时段的 0xC0000409。
+        let mut app = PlayerApp::test_app();
+        app.teardown();
+        app.teardown();
+        assert!(app.window.is_none());
+        assert!(app.player.is_none());
+        assert!(app.gui.is_none());
     }
 }

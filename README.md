@@ -28,6 +28,21 @@ cd D:\Work\OpenCodeProject\subtrans
 
 浏览器会自动打开 http://127.0.0.1:8765 。网页版没有拖入能力（浏览器安全限制），只能点「选择视频 / 音频文件」弹系统对话框。
 
+**后端守护（长期挂着跑的场合推荐）**：后端进程偶尔会被外部硬杀——不是崩溃
+（Windows 事件日志里查不到崩溃记录，stderr 里也没有 uvicorn 的关停信息），
+而 stdout 是块缓冲的，进程被杀时缓冲区跟着一起没了，所以日志里一片空白，
+看着就像「自己退出了」。`scripts/run_backend.py` 专门治这个：
+
+```powershell
+python scripts\run_backend.py --detach    # 放到后台托管
+python scripts\run_backend.py --status    # 看当前状态
+python scripts\run_backend.py --stop      # 停掉（连后端一起）
+```
+
+它把后端拉成**无控制台、无窗口**的后台进程，输出**实时逐行**写进 `logs/backend.log`
+（每行带时间戳）；进程退出时记下**退出码和存活时长**，然后自动重新拉起；
+连续快速失败 3 次就停下来报错，不刷屏。只用标准库，不引新依赖。
+
 ## 使用流程
 
 1. 把视频/音频拖进窗口（桌面版，立即开始转录；一次拖多个会自动排队），或点「选择视频 / 音频文件」后点「开始转录」
@@ -181,6 +196,41 @@ libmpv 的 DLL 放在 `vendor/mpv/`，程序按 `SUBT_MPV_DLL` → exe 目录 �
 - `job_segments` 默认只给 20 句：AI 的上下文有限，424 句一次塞进去会撑爆
 - `seek_to_cue` 走的是**媒体时间轴**：句子起点 + 字幕偏移，和网页端、播放器内部完全一致
 - 后端报错会把 FastAPI 的 `detail` 原样带回来（「任务不存在」这类提示才有用）
+
+### M7（已完成）：VTT 解析器 + 进度条可拖动
+
+- **VTT 解析器**：自己写的（`src/subs.rs`），点分隔毫秒、小时可省略、
+  NOTE/STYLE/REGION 块跳过、行内标签 `<v 名字>` 剥掉；
+  `Subtitles::load` 按扩展名分流（ass/ssa → ASS，vtt/webvtt → VTT，其余 → SRT）
+- **进度条能拖了**：原来只能点一下跳过去，按住拖不动。两个根因都修了——
+  egui 的 `Sense::click()` 只接点击不接拖动（改用 `Sense::click_and_drag()`），
+  以及 `interact_pointer_pos()` 拿到的是**按下时**的位置（拖动改用 `hover_pos()`）
+
+### M8（已完成）：退出时不再崩
+
+之前每次退出播放器都会崩一次：Windows 事件日志里一天记着十几条
+`subtrans-player.exe` 的 Application Error，异常码 `0xC0000409`（ucrtbase.dll）。
+残留的「0 线程僵尸进程」不是正常退出的残渣，**每一次都是一次真崩溃**——
+而且它会占着 exe，`cargo build --release` 会因此报「拒绝访问」。
+
+根因是**析构顺序错了**：
+
+- mpv 要求 `mpv_render_context_free()` 必须先于 `mpv_terminate_destroy()`；
+- 而 render context 是拿**裸函数指针**调 DLL 的，DLL 一旦先被 `FreeLibrary` 卸载，
+  这个调用就是跳进已经释放的内存
+- Rust 按**字段声明顺序**析构，`MpvEngine` 里 `mpv` 声明在前、`render` 在后，
+  于是先销毁 mpv 核心（连带卸载 DLL），再释放 render context —— 正好反了
+
+修法（`src/engine.rs` + `src/main.rs`）：
+
+- `MpvEngine` 字段顺序调整，`render` 声明在 `mpv` 前面；再加一道 `Drop` 兜底
+  （`Drop::drop` 在字段析构之前跑，所以那时 mpv 核心和 DLL 都还活着）
+- 退出流程写成显式的 `teardown()`，顺序固定为
+  **mpv render context → 我们的 FBO → mpv 核心 → glutin surface 与 GL 上下文 → 窗口**，
+  每一步都趁该在的上下文还活着时做；`exiting()` 和 `Drop for PlayerApp` 都会调它（幂等）
+
+实测：退出码从 `3221226505`（0xC0000409）变成 `0`，退出耗时 6.3 秒 → 0.5 秒，
+Windows 事件日志里不再新增崩溃记录；播放中退出、点 X 关窗、`--mcp` 收到 EOF 三条路径都干净。
 
 ## 识别引擎
 

@@ -63,11 +63,16 @@ pub trait Engine {
 }
 
 /// libmpv 实现。
+///
+/// 字段声明顺序有讲究：Rust 按声明顺序析构字段，
+/// 而 mpv 要求 `mpv_render_context_free()` 先于 `mpv_terminate_destroy()`，
+/// 后者又先于 libmpv.dll 被卸载。所以 render context 必须声明在 mpv 核心前面。
+/// （另外还有一道 `Drop` 兜底，见文件末尾。）
 pub struct MpvEngine {
+    /// render API 模式的渲染上下文（先于 mpv 核心销毁）
+    render: Option<mpv::render::RenderContext>,
     mpv: Mpv,
     events: Vec<EngineEvent>,
-    /// render API 模式的渲染上下文
-    render: Option<mpv::render::RenderContext>,
 }
 
 impl MpvEngine {
@@ -140,9 +145,9 @@ impl MpvEngine {
         )?;
 
         Ok(MpvEngine {
+            render: Some(render),
             mpv,
             events: Vec::new(),
-            render: Some(render),
         })
     }
 
@@ -163,10 +168,32 @@ impl MpvEngine {
         }
         mpv.initialize()?;
         Ok(MpvEngine {
+            render: None,
             mpv,
             events: Vec::new(),
-            render: None,
         })
+    }
+
+    /// 释放 render context（必须在 mpv 核心销毁之前）。
+    ///
+    /// mpv 的硬性要求：`mpv_render_context_free()` 要先于 `mpv_terminate_destroy()`。
+    /// 更要命的是它是通过裸函数指针调 DLL 的——DLL 一旦先被卸载，
+    /// 这个调用就是跳进已经释放的内存，进程当场崩掉
+    /// （实测退出时崩在 ucrtbase.dll，异常码 0xC0000409）。
+    pub fn shutdown_render(&mut self) {
+        if let Some(r) = self.render.take() {
+            drop(r);
+        }
+    }
+}
+
+/// 析构顺序的兜底：render context 必须先于 mpv 核心销毁。
+///
+/// `Drop::drop` 在字段析构之前跑，所以这里释放 render context 时，
+/// mpv 核心和 libmpv.dll 都还活着——顺序是对的。
+impl Drop for MpvEngine {
+    fn drop(&mut self) {
+        self.shutdown_render();
     }
 }
 
