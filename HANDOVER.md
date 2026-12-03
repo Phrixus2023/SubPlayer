@@ -1,7 +1,7 @@
 # 任务转交清单
 
 > **给接手的一方**：读完这一份就能直接干活，不用翻历史对话。
-> 快照时间：2026-12-04 · 对应提交 `2ed4459`（tag `v0.5.0`）· 分支 `main` · M18–M20 改动尚未提交
+> 快照时间：2026-12-04 · 分支 `main` · M18–M20 已提交于 `73d280a` · M21 播放性能优化尚未提交
 > 项目路径：`D:\Work\OpenCodeProject\subtrans`
 
 ---
@@ -61,6 +61,8 @@
 | M18 | 音视频拖放与本地状态隔离 | 拖放支持九种音频；本地媒体/字幕成功打开后退出旧工作台绑定，旧轮询/seek/字幕表不再覆盖本地播放；切换前先保存未落盘编辑，保存或打开失败则保留原任务。重复挂载同一任务幂等，不重拉表格冲掉编辑 |
 | M19 | 播放速度控制 | 底部速度下拉 0.5–2.0×；`[`/`]` 按档位调整、`0` 回 1×；任意有限值可由 AI `set_speed` 设置，越界钳制、NaN/Infinity 拒绝；速度写 `prefs.txt`，切文件与引擎初始化后重新同步。`state` 返回 `speed` |
 | M20 | 播放列表增删排序 | `playlist.rs` 独立队列模型；原生文件框支持多选并入队（不打断播放），每项可上移/下移/移除，拖放立即播放首个新文件并按路径去重。当前项随移动跟随、删除其前置项自动修正索引；删当前项只取消高亮，不停止播放、不删磁盘文件。AI 新增 `playlist/add/remove/move`，`state` 增加 `playlist_index/count`。队列仅本次运行保留 |
+| M21 | 播放卡顿治理 | 实测原 FBO 路径 UI 15fps、持续丢帧；mpv `render()` 等待与 swap vsync 串行使帧间隔恶化。改为新帧才渲染、FBO 重建/seek 强制重画、帧截止时间从帧首计算、按显示器 30–120Hz 调度并启用 vsync；`block_for_target_time=false`。默认改用 mpv 直接渲染（`--render-api` 保留实验路径），同段 720p/24fps 测试片从持续丢帧降为 0，`hwdec=d3d11va`。`SUBT_PLAYER_PERF=1` 每 5 秒输出 UI fps/drop/avsync/hwdec。注意：直接渲染的子 HWND 不能被 egui 悬浮覆盖，现有控件均为停靠面板 |
+| M22 | 点击/seek 卡顿治理 | 实测两个 UI 线程阻塞源：后端未监听时样式 HTTP 同步等待约 2.1s；seek 繁忙时每帧 5 次 mpv `get_property` 中 `props` 曾达 959ms。样式读写改后台线程 + channel 回传（编辑期间丢弃旧读取、保存串行）；mpv 用 `time-pos/duration/volume/mute/pause/speed` 属性事件维护缓存，UI/AI state 不再每帧同步查询；无窗口模式也泵事件。进度条区分预览/最终定位，预览 120ms 节流 + keyframes，松手 exact 且不丢最后目标；子窗口可见性仅变化时调用。连续 5 次 seek 后无长帧、0 丢帧。待办：工作台轮询/播放上报仍为同步 HTTP，绑定任务且后端异常时需同样异步化 |
 
 ### AI 接入的三层模型（**这是这个项目的设计核心，务必理解**）
 
@@ -169,7 +171,7 @@ cargo build --release
 .\target\release\subtrans-player.exe --mcp --mute            # MCP 服务器（stdio）
 
 # 测试基线（2026-12-04：当前应当全绿）
-cargo test                              # 133 passed, 2 ignored（需本机后端/显式启用）
+cargo test                              # 134 passed, 2 ignored（需本机后端/显式启用）
 cd D:\Work\OpenCodeProject\subtrans
 .venv\Scripts\python.exe scripts\test_units.py   # 210 项全部通过
 ```
@@ -297,6 +299,8 @@ timeout_ms  = 30000
   不悄悄回落成 ASS——AI 要 VTT 却拿到 ASS 是最难查的那种错）
 - **播放列表持久化 / 自动连播 / 拖拽排序**：M20 已支持添加、移除、上移下移和当前项索引维护，
   但队列不落盘、不会自动播下一首，也还不是鼠标拖拽排序；**书签**、**截图**、**多字幕轨**
+- **视频上的悬浮 HUD / 全屏自动隐藏控件**：M21 默认直接渲染后视频是子 HWND，不能被 egui 纹理覆盖；
+  若要做悬浮控件，需先解决窗口层级，或修复 `--render-api` 在本机的丢帧/硬解互操作问题
 - ~~**变速**~~ **已完成（M19）**：0.5–2.0×，界面/快捷键/AI 命令与偏好持久化均已接通
 - **拖放白名单**（`main.rs:884`）现在是硬编码扩展名表，建议改成「交给 mpv 探测」
 - ~~**音频文件拖进来会被忽略**~~ **已完成（2026-12-04）**：拖放分类补上

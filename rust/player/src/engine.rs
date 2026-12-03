@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 use anyhow::{anyhow, Result};
+use std::ffi::{c_int, CStr};
 use std::path::Path;
 
 use crate::mpv::{self, Mpv};
@@ -42,6 +43,11 @@ pub trait Engine {
     fn set_pause(&mut self, paused: bool) -> Result<()>;
     fn is_paused(&self) -> bool;
     fn seek(&mut self, secs: f64) -> Result<()>;
+    /// 拖动预览时可用关键帧快速定位；默认实现与普通 seek 相同。
+    fn seek_with_mode(&mut self, secs: f64, preview: bool) -> Result<()> {
+        let _ = preview;
+        self.seek(secs)
+    }
     /// 当前位置（秒）
     fn position(&self) -> f64;
     /// 总时长（秒）
@@ -57,8 +63,9 @@ pub trait Engine {
     fn load_subtitle(&mut self, path: &Path) -> Result<()>;
     /// 热重载外挂字幕：字幕内容变了就地替换，不打断播放
     fn reload_subtitle(&mut self, path: &Path) -> Result<()>;
-    /// 把当前帧画进 FBO（render API 模式用）
-    fn render_into(&mut self, fbo: &mpv::render::MpvOpenGlFbo);
+    /// 把当前帧画进 FBO（render API 模式用）。
+    /// `force` 用于首帧和目标尺寸变化；否则仅在 mpv 有新帧时渲染。
+    fn render_into(&mut self, fbo: &mpv::render::MpvOpenGlFbo, force: bool) -> bool;
     /// 有没有视频轨。
     ///
     /// `None` = 还看不出来（文件没加载完、`track-list` 还没出来），
@@ -68,6 +75,10 @@ pub trait Engine {
     fn poll(&mut self) -> Vec<EngineEvent>;
     /// 引擎的描述信息（版本等），给界面显示用
     fn describe(&self) -> String;
+    /// 可选的性能诊断摘要（丢帧、音画同步等）
+    fn performance_stats(&self) -> String {
+        String::new()
+    }
 }
 
 /// libmpv 实现。
@@ -81,6 +92,14 @@ pub struct MpvEngine {
     render: Option<mpv::render::RenderContext>,
     mpv: Mpv,
     events: Vec<EngineEvent>,
+    /// 由 mpv 属性事件维护的缓存。UI 每帧只读这些值，
+    /// 避免 seek/解码繁忙时同步 get_property 卡住主线程近一秒。
+    position: f64,
+    duration: f64,
+    volume: f64,
+    muted: bool,
+    paused: bool,
+    speed: f64,
 }
 
 impl MpvEngine {
@@ -106,10 +125,30 @@ impl MpvEngine {
             let _ = mpv.set_option("log-file", &p);
         }
         mpv.initialize()?;
+        Self::with_observers(mpv, None)
+    }
+
+    fn with_observers(
+        mpv: Mpv,
+        render: Option<mpv::render::RenderContext>,
+    ) -> Result<MpvEngine> {
+        // 初始通知会填充缓存；即使个别属性暂不可用，也有安全默认值。
+        mpv.observe_double("time-pos")?;
+        mpv.observe_double("duration")?;
+        mpv.observe_double("volume")?;
+        mpv.observe_flag("mute")?;
+        mpv.observe_flag("pause")?;
+        mpv.observe_double("speed")?;
         Ok(MpvEngine {
             mpv,
             events: Vec::new(),
-            render: None,
+            render,
+            position: 0.0,
+            duration: 0.0,
+            volume: 100.0,
+            muted: false,
+            paused: true,
+            speed: 1.0,
         })
     }
 
@@ -127,6 +166,8 @@ impl MpvEngine {
     ) -> Result<MpvEngine> {
         let mpv = Mpv::load(dll)?;
         mpv.set_option("config", "no")?;
+        // 实验性 FBO 路径继续用 auto-safe；默认直接渲染路径在 new() 里
+        // 使用 auto-safe，本机可正常选择 d3d11va。
         mpv.set_option("hwdec", "auto-safe")?;
         mpv.set_option("keep-open", "yes")?;
         mpv.set_option("osd-level", "0")?;
@@ -152,11 +193,7 @@ impl MpvEngine {
             proc_ctx,
         )?;
 
-        Ok(MpvEngine {
-            render: Some(render),
-            mpv,
-            events: Vec::new(),
-        })
+        Self::with_observers(mpv, Some(render))
     }
 
     /// 无界面模式：不开窗口，也不出声。
@@ -175,11 +212,7 @@ impl MpvEngine {
             let _ = mpv.set_option("log-file", &p);
         }
         mpv.initialize()?;
-        Ok(MpvEngine {
-            render: None,
-            mpv,
-            events: Vec::new(),
-        })
+        Self::with_observers(mpv, None)
     }
 
     /// 释放 render context（必须在 mpv 核心销毁之前）。
@@ -209,6 +242,9 @@ impl Engine for MpvEngine {
     fn open(&mut self, path: &Path) -> Result<()> {
         let p = path.to_string_lossy().to_string();
         self.mpv.command(&["loadfile", &p, "replace"])?;
+        if let Some(render) = &self.render {
+            render.mark_pending();
+        }
         Ok(())
     }
 
@@ -216,6 +252,9 @@ impl Engine for MpvEngine {
         // mpv 自己会发 HTTP Range 请求，后端 FileResponse 支持 206，
         // 所以拖进度条精确跳转也没问题。
         self.mpv.command(&["loadfile", url, "replace"])?;
+        if let Some(render) = &self.render {
+            render.mark_pending();
+        }
         Ok(())
     }
 
@@ -228,47 +267,72 @@ impl Engine for MpvEngine {
     }
 
     fn set_pause(&mut self, paused: bool) -> Result<()> {
-        self.mpv.set_flag("pause", paused)
+        self.mpv.set_flag("pause", paused)?;
+        self.paused = paused;
+        Ok(())
     }
 
     fn is_paused(&self) -> bool {
-        self.mpv.get_flag("pause").unwrap_or(true)
+        self.paused
     }
 
     fn seek(&mut self, secs: f64) -> Result<()> {
-        self.mpv.command(&["seek", &format!("{secs}"), "absolute"])
+        self.seek_with_mode(secs, false)
+    }
+
+    fn seek_with_mode(&mut self, secs: f64, preview: bool) -> Result<()> {
+        // 拖动预览用关键帧，避免每 120ms 都从最近关键帧精确解码整个 GOP；
+        // 松手/普通点击仍用 exact，保证字幕时间和画面定位准确。
+        let flags = if preview {
+            "absolute+keyframes"
+        } else {
+            "absolute+exact"
+        };
+        self.mpv
+            .command(&["seek", &format!("{secs}"), flags])?;
+        // 新位置的帧可能还没触发 update；强制画一次，避免拖动后纹理停在旧画面。
+        if let Some(render) = &self.render {
+            render.mark_pending();
+        }
+        Ok(())
     }
 
     fn position(&self) -> f64 {
-        self.mpv.get_double("time-pos").unwrap_or(0.0)
+        self.position
     }
 
     fn duration(&self) -> f64 {
-        self.mpv.get_double("duration").unwrap_or(0.0)
+        self.duration
     }
 
     fn set_volume(&mut self, v: f64) -> Result<()> {
-        self.mpv.set_double("volume", v)
+        self.mpv.set_double("volume", v)?;
+        self.volume = v;
+        Ok(())
     }
 
     fn volume(&self) -> f64 {
-        self.mpv.get_double("volume").unwrap_or(100.0)
+        self.volume
     }
 
     fn set_mute(&mut self, muted: bool) -> Result<()> {
-        self.mpv.set_flag("mute", muted)
+        self.mpv.set_flag("mute", muted)?;
+        self.muted = muted;
+        Ok(())
     }
 
     fn is_muted(&self) -> bool {
-        self.mpv.get_flag("mute").unwrap_or(false)
+        self.muted
     }
 
     fn set_speed(&mut self, speed: f64) -> Result<()> {
-        self.mpv.set_double("speed", speed)
+        self.mpv.set_double("speed", speed)?;
+        self.speed = speed;
+        Ok(())
     }
 
     fn speed(&self) -> f64 {
-        self.mpv.get_double("speed").unwrap_or(1.0)
+        self.speed
     }
 
     fn load_subtitle(&mut self, path: &Path) -> Result<()> {
@@ -303,19 +367,29 @@ impl Engine for MpvEngine {
     /// 把当前帧画进 FBO。
     ///
     /// 只有 render API 模式才有画面可画；老路子画面在 mpv 自己的窗口里。
-    fn render_into(&mut self, fbo: &mpv::render::MpvOpenGlFbo) {
+    /// 返回本次是否真的执行了 GPU 渲染。
+    fn render_into(&mut self, fbo: &mpv::render::MpvOpenGlFbo, force: bool) -> bool {
         let Some(render) = self.render.as_ref() else {
-            return;
+            return false;
         };
-        // mpv 文档要求：每次更新回调之后都要调一次 update
+        // mpv 文档要求：每次更新回调之后都要调一次 update。
+        // 即使这次没有新帧也要调用，否则回调状态会一直积着。
         render.update();
-        // 每帧都画，不要只画「新帧」：
-        // 窗口大小变了要重建 FBO，重建后 mpv 手里没有新帧，
-        // 不主动画一次的话新 FBO 会一直是黑的。
+        if force {
+            render.mark_pending();
+        }
+        if !render.take_pending() {
+            return false;
+        }
         let api = self.mpv.render_api();
+        // 不让 mpv 在 render() 里阻塞等待目标显示时刻。
+        // 我们的 UI 随后还要 egui paint + swap_buffers（可能再等一次 vsync）；
+        // 两段等待串起来会让 24fps 视频的实际循环变成约 15–17fps，
+        // mpv 因 render 调用不及时而连续丢帧。画面节奏交给窗口的垂直同步。
         // 不用 mpv 的 flip_y：实测 mpv 画进 FBO 时 v=0 就是图像顶端，
         // 正好和 egui 的贴图方向一致；再翻一次反而倒了
-        render.render(api.render_context_render, *fbo, true, false);
+        render.render(api.render_context_render, *fbo, false, false);
+        true
     }
 
     /// 扫一遍 `track-list` 看有没有视频轨。
@@ -353,7 +427,41 @@ impl Engine for MpvEngine {
         use mpv::ffi::*;
         while let Some(ev) = self.mpv.poll_event() {
             match ev.event_id {
-                MPV_EVENT_FILE_LOADED => self.events.push(EngineEvent::FileLoaded),
+                MPV_EVENT_PROPERTY_CHANGE if !ev.data.is_null() => {
+                    let prop = unsafe { &*(ev.data as *const MpvEventProperty) };
+                    if prop.name.is_null() {
+                        continue;
+                    }
+                    let name = unsafe { CStr::from_ptr(prop.name) }.to_string_lossy();
+                    unsafe {
+                        match name.as_ref() {
+                            "time-pos" if prop.format == MPV_FORMAT_DOUBLE && !prop.data.is_null() => {
+                                self.position = *(prop.data as *const f64);
+                            }
+                            "duration" if prop.format == MPV_FORMAT_DOUBLE && !prop.data.is_null() => {
+                                self.duration = *(prop.data as *const f64);
+                            }
+                            "volume" if prop.format == MPV_FORMAT_DOUBLE && !prop.data.is_null() => {
+                                self.volume = *(prop.data as *const f64);
+                            }
+                            "speed" if prop.format == MPV_FORMAT_DOUBLE && !prop.data.is_null() => {
+                                self.speed = *(prop.data as *const f64);
+                            }
+                            "mute" if prop.format == MPV_FORMAT_FLAG && !prop.data.is_null() => {
+                                self.muted = *(prop.data as *const c_int) != 0;
+                            }
+                            "pause" if prop.format == MPV_FORMAT_FLAG && !prop.data.is_null() => {
+                                self.paused = *(prop.data as *const c_int) != 0;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                MPV_EVENT_FILE_LOADED => {
+                    self.position = 0.0;
+                    self.duration = 0.0;
+                    self.events.push(EngineEvent::FileLoaded);
+                }
                 MPV_EVENT_END_FILE => self.events.push(EngineEvent::EndFile),
                 MPV_EVENT_IDLE => self.events.push(EngineEvent::Idle),
                 MPV_EVENT_LOG_MESSAGE => {
@@ -369,6 +477,25 @@ impl Engine for MpvEngine {
             }
         }
         std::mem::take(&mut self.events)
+    }
+
+    fn performance_stats(&self) -> String {
+        let get = |name: &str| {
+            self.mpv
+                .get_string(name)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "-".to_string())
+        };
+        format!(
+            " | mpv drop={} vo-drop={} mistimed={} avdiff={} decoding={} hwdec={}",
+            get("frame-drop-count"),
+            get("vo-delayed-frame-count"),
+            get("mistimed-frame-count"),
+            get("avsync"),
+            get("video-speed-correction"),
+            get("hwdec-current")
+        )
     }
 
     fn describe(&self) -> String {

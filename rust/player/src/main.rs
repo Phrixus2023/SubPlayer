@@ -39,7 +39,7 @@ mod workbench;
 
 use anyhow::{anyhow, Result};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use engine::{Engine, EngineEvent, MpvEngine};
@@ -254,7 +254,9 @@ fn parse_args() -> Result<Option<Args>> {
     let mut start: Option<f64> = None;
     let mut workbench: Option<String> = None;
     let mut workbench_url = "127.0.0.1:8765".to_string();
-    let mut video_mode = VideoMode::RenderApi;
+    // 默认使用 mpv 直接渲染：本机实测 d3d11va 零丢帧。
+    // render-api 的 FBO 路径会回读/软解，持续丢帧，仅保留为兼容/实验选项。
+    let mut video_mode = VideoMode::Legacy;
     let mut describe = false;
     let mut control: Option<control::Mode> = None;
     let mut no_window = false;
@@ -264,7 +266,9 @@ fn parse_args() -> Result<Option<Args>> {
             "-h" | "--help" => return Ok(None),
             "--mute" => mute = true,
             "--pause" => pause = true,
+            // 兼容旧参数：现在默认就是 Legacy；--render-api 显式选择实验路径。
             "--legacy-video" => video_mode = VideoMode::Legacy,
+            "--render-api" => video_mode = VideoMode::RenderApi,
             "--describe" => describe = true,
             "--no-window" => no_window = true,
             "--mcp" => control = Some(control::Mode::Mcp),
@@ -343,6 +347,12 @@ enum VideoMode {
     RenderApi,
 }
 
+/// 后台样式请求的结果。
+enum StyleResult {
+    Loaded(Result<style::SubStyle, String>),
+    Saved(Result<style::SubStyle, String>),
+}
+
 /// 整个应用状态
 struct PlayerApp {
     window: Option<Window>,
@@ -403,6 +413,11 @@ struct PlayerApp {
     style_loaded: bool,
     /// 上次尝试拉样式的时间（失败后隔 5 秒再试，别每帧打后端）
     last_style_try: Instant,
+    /// 后台样式读取/保存结果；网络请求绝不能阻塞 UI 线程。
+    style_rx: mpsc::Receiver<StyleResult>,
+    style_tx: mpsc::Sender<StyleResult>,
+    style_load_in_flight: bool,
+    style_save_in_flight: bool,
     /// 媒体已经加载完成（sub-add 必须等这个）
     media_loaded: bool,
     /// 断点记忆：各片子的播放位置
@@ -415,6 +430,19 @@ struct PlayerApp {
     last_position_save: Instant,
     /// 上次发出 seek 的时间（拖动时用来节流）
     last_seek_at: Option<Instant>,
+    /// 最近一次已发出的目标，避免同一点击/重复事件反复 seek
+    last_seek_target: Option<f64>,
+    /// 节流期间最新的拖动目标，后续帧补上
+    pending_seek_target: Option<f64>,
+    /// seek / 切媒体后即使 mpv 尚未回调新帧，也强制往 FBO 画一次
+    force_video_redraw: bool,
+    /// 上一帧开始时间，用于把绘制耗时排除在定时间隔之外
+    frame_started: Instant,
+    /// 实际重绘间隔（由显示器刷新率决定，夹在 30–120Hz）
+    frame_interval: Duration,
+    /// 性能诊断：上一次输出统计的时间和帧数
+    perf_stats_at: Instant,
+    perf_frames: u32,
     /// 画面怎么显示
     video_mode: VideoMode,
     /// 当前媒体有没有视频轨（纯音频时视频区改成字幕舞台）
@@ -523,6 +551,15 @@ impl PlayerApp {
                 eprintln!("同步播放速度失败：{e:#}");
             }
         }
+    }
+
+    fn update_frame_pacing(&mut self) {
+        let mhz = self
+            .window
+            .as_ref()
+            .and_then(|w| w.current_monitor())
+            .and_then(|m| m.refresh_rate_millihertz());
+        self.frame_interval = frame_interval_for_refresh(mhz);
     }
 
     fn handle_key(&mut self, key: Key) {
@@ -821,29 +858,117 @@ impl PlayerApp {
         self.playlist.move_by(index, direction).is_some()
     }
 
+    /// 统一的进度跳转入口。
+    ///
+    /// - 普通点击/字幕定位：精确跳转，但同位置重复事件不重发；
+    /// - 拖动预览：120ms 节流，被跳过的最新目标留到后面补；
+    /// - 拖动结束：无视冷却，精确落到最终位置。
+    fn seek_to(&mut self, target: f64, preview: bool, final_seek: bool) {
+        if !target.is_finite() || target < 0.0 {
+            return;
+        }
+        if final_seek {
+            self.pending_seek_target = None;
+        } else if let Some(last) = self.last_seek_target {
+            if (last - target).abs() < 0.05 {
+                self.pending_seek_target = None;
+                return;
+            }
+        }
+
+        let now = Instant::now();
+        if preview && !final_seek {
+            let throttled = self
+                .last_seek_at
+                .map(|at| now.duration_since(at) < Duration::from_millis(120))
+                .unwrap_or(false);
+            if throttled {
+                self.pending_seek_target = Some(target);
+                return;
+            }
+        }
+
+        let Some(p) = self.player.as_mut() else {
+            return;
+        };
+        if !preview && !final_seek && (p.position() - target).abs() < 0.25 {
+            return;
+        }
+        if perf_logging_enabled() {
+            eprintln!(
+                "[perf] seek target={target:.3}s preview={preview} final={final_seek}"
+            );
+        }
+        let started = Instant::now();
+        let result = p.seek_with_mode(target, preview && !final_seek);
+        perf_phase(if final_seek { "seek_final" } else { "seek" }, started, 4);
+        if let Err(e) = result {
+            eprintln!("seek 失败：{e:#}");
+            return;
+        }
+        self.last_seek_at = Some(now);
+        self.last_seek_target = Some(target);
+        self.pending_seek_target = None;
+    }
+
     /// 右下角弹个提示，3 秒后自动消失
     fn toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now()));
     }
 
-    /// 从后端拉一次字幕样式（后端没起就安静地失败，下次再试）
+    /// 后台拉取字幕样式。连接失败可能等待两秒多，绝不能占用 UI 线程。
     fn fetch_style(&mut self) {
+        if self.style_load_in_flight {
+            return;
+        }
+        self.style_load_in_flight = true;
         let ep = self.backend.clone();
-        match style::SubStyle::load(&ep) {
-            Ok(s) => {
-                self.sub_style = s;
-                self.style_loaded = true;
-            }
-            Err(e) => {
-                if self.style_loaded {
-                    eprintln!("取字幕样式失败：{e}");
+        let tx = self.style_tx.clone();
+        std::thread::spawn(move || {
+            let result = style::SubStyle::load(&ep);
+            let _ = tx.send(StyleResult::Loaded(result));
+        });
+    }
+
+    /// 收集后台样式结果。读取结果若遇到用户正在编辑，直接丢弃，避免旧值覆盖。
+    fn poll_style_results(&mut self) {
+        while let Ok(result) = self.style_rx.try_recv() {
+            match result {
+                StyleResult::Loaded(Ok(s)) => {
+                    self.style_load_in_flight = false;
+                    if self.style_edit_at.is_none() && !self.style_save_in_flight {
+                        self.sub_style = s;
+                        self.style_loaded = true;
+                    }
+                }
+                StyleResult::Loaded(Err(e)) => {
+                    self.style_load_in_flight = false;
+                    if self.style_loaded {
+                        eprintln!("取字幕样式失败：{e}");
+                    }
+                }
+                StyleResult::Saved(Ok(s)) => {
+                    self.style_save_in_flight = false;
+                    // 保存期间又改了：不能用旧响应覆盖界面上的新值，
+                    // 下一轮 flush_style 会把最新值再存一次。
+                    if self.style_edit_at.is_none() {
+                        self.sub_style = s;
+                    }
+                    self.style_loaded = true;
+                }
+                StyleResult::Saved(Err(e)) => {
+                    self.style_save_in_flight = false;
+                    self.toast(format!("字幕样式保存失败：{e}"));
                 }
             }
         }
     }
 
-    /// 样式改完停手 400ms 后推回后端（拖动时每帧都会改，不能每帧发请求）
+    /// 样式改完停手 400ms 后在后台推回后端；保存中不再并发发第二份。
     fn flush_style(&mut self) {
+        if self.style_save_in_flight {
+            return;
+        }
         let Some(t) = self.style_edit_at else {
             return;
         };
@@ -851,15 +976,14 @@ impl PlayerApp {
             return;
         }
         self.style_edit_at = None;
+        self.style_save_in_flight = true;
         let ep = self.backend.clone();
-        match style::SubStyle::save(&ep, &self.sub_style) {
-            Ok(s) => {
-                // 后端可能钳过数值：以它为准
-                self.sub_style = s;
-                self.style_loaded = true;
-            }
-            Err(e) => self.toast(format!("字幕样式保存失败：{e}")),
-        }
+        let style = self.sub_style.clone();
+        let tx = self.style_tx.clone();
+        std::thread::spawn(move || {
+            let result = style::SubStyle::save(&ep, &style);
+            let _ = tx.send(StyleResult::Saved(result));
+        });
     }
 
     /// 整句平移 ±0.1 秒（键盘和表格里的按钮都走这儿）
@@ -1308,7 +1432,9 @@ impl PlayerApp {
             return None;
         }
 
-        // 尺寸变了要重建 FBO（纹理 id 保持不变，egui 那边不用改）
+        // 尺寸变了要重建 FBO（纹理 id 保持不变，egui 那边不用改）。
+        // 重建后的 FBO 内容是未定义的，必须强制 mpv 重画一次。
+        let size_before = gui.video.size();
         if gui
             .video
             .ensure_size(&gui._gl, &mut gui.egui_glow.painter, w, h)
@@ -1316,12 +1442,14 @@ impl PlayerApp {
         {
             return None;
         }
+        let force = size_before != (w, h) || self.force_video_redraw;
 
-        // 让 mpv 把当前帧画进 FBO
+        // 让 mpv 只在有新帧时把画面画进 FBO；暂停/静止时不重复做 GPU 转换。
         let fbo = gui.video.fbo();
         if let Some(p) = self.player.as_mut() {
-            p.render_into(&fbo);
+            p.render_into(&fbo, force);
         }
+        self.force_video_redraw = false;
 
         let Some(texture_id) = gui.video.texture_id() else {
             return None;
@@ -1383,6 +1511,7 @@ impl PlayerApp {
         }
 
         // 收集状态
+        let t = Instant::now();
         let (position, duration, volume, muted, paused) = match self.player.as_mut() {
             Some(p) => (
                 p.position(),
@@ -1393,6 +1522,7 @@ impl PlayerApp {
             ),
             None => (0.0, 0.0, 100.0, false, true),
         };
+        perf_phase("props", t, 8);
         // 工作台模式显示源文件名；独立模式显示本地文件名
         let media_name = if self.workbench.is_some() {
             if self.wb_source.is_empty() {
@@ -1520,6 +1650,7 @@ impl PlayerApp {
 
         // 画 UI，拿到交互动作和视频区矩形
         // egui_glow.run 负责：取原始输入 -> 跑 UI -> 收集绘制指令
+        let t = Instant::now();
         let mut actions: Vec<UiAction> = Vec::new();
         let mut video_rect_pts = egui::Rect::NOTHING;
         {
@@ -1534,7 +1665,10 @@ impl PlayerApp {
             });
         }
 
+        perf_phase("egui_layout", t, 12);
+
         // 处理交互
+        let t = Instant::now();
         for act in actions {
             match act {
                 UiAction::TogglePlay => {
@@ -1542,25 +1676,9 @@ impl PlayerApp {
                         let _ = p.set_pause(!p.is_paused());
                     }
                 }
-                UiAction::Seek(t) => {
-                    // 拖动时每一帧都会送来一个目标位置。
-                    // 两条约束，别把后端打爆（网络流式播放时每次 seek 都是一次 Range 请求）：
-                    // - 离当前位置太近的直接忽略
-                    // - 两次 seek 至少隔 100 毫秒
-                    let now = Instant::now();
-                    let throttled = self
-                        .last_seek_at
-                        .map(|t| now.duration_since(t) < Duration::from_millis(100))
-                        .unwrap_or(false);
-                    if !throttled {
-                        if let Some(p) = self.player.as_mut() {
-                            if (p.position() - t).abs() >= 0.25 {
-                                let _ = p.seek(t);
-                                self.last_seek_at = Some(now);
-                            }
-                        }
-                    }
-                }
+                UiAction::Seek(t) => self.seek_to(t, false, false),
+                UiAction::SeekPreview(t) => self.seek_to(t, true, false),
+                UiAction::SeekFinal(t) => self.seek_to(t, true, true),
                 UiAction::SetVolume(v) => {
                     if let Some(p) = self.player.as_mut() {
                         let _ = p.set_volume(v);
@@ -1618,7 +1736,10 @@ impl PlayerApp {
             }
         }
 
+        perf_phase("actions", t, 12);
+
         // 视频区矩形换算成客户区物理像素，挪 mpv 的子窗口（老路子）
+        let t = Instant::now();
         let ppp = self
             .gui
             .as_ref()
@@ -1633,7 +1754,7 @@ impl PlayerApp {
         // 下限保护：尺寸非法时别去动 mpv 的子窗口。
         // （展开/收起播放列表时矩形会瞬间变小，mpv 拿到 0 或负尺寸会出问题）
         if self.video_mode == VideoMode::Legacy && rect.w >= 16 && rect.h >= 16 {
-            if let Some(host) = self.video_host.as_ref() {
+            if let Some(host) = self.video_host.as_mut() {
                 if rect != self.gui.as_ref().unwrap().video_rect {
                     host.set_rect(rect);
                     self.gui.as_mut().unwrap().video_rect = rect;
@@ -1649,14 +1770,20 @@ impl PlayerApp {
             gui.video_rect_pts = video_rect_pts;
         }
 
+        perf_phase("host_rect", t, 12);
+
         // 画到屏幕上
         let window = self.window.as_ref().unwrap();
         let gui = self.gui.as_mut().unwrap();
+        let t = Instant::now();
         gui.egui_glow.paint(window);
+        perf_phase("egui_paint", t, 12);
+        let t = Instant::now();
         {
             use glutin::surface::GlSurface;
             let _ = gui.surface.swap_buffers(&gui.context);
         }
+        perf_phase("swap_buffers", t, 12);
     }
 }
 
@@ -1846,6 +1973,13 @@ impl ApplicationHandler for PlayerApp {
         self.engine_desc = player.describe();
         // stdout 上只能有协议内容，日志一律走 stderr
         eprintln!("{}", self.engine_desc);
+        eprintln!(
+            "视频输出：{}",
+            match self.video_mode {
+                VideoMode::Legacy => "mpv 直接渲染（低丢帧）",
+                VideoMode::RenderApi => "OpenGL FBO（实验）",
+            }
+        );
 
         // 先加载一次命令行给的媒体
         self.player = Some(player);
@@ -1858,6 +1992,7 @@ impl ApplicationHandler for PlayerApp {
         }
 
         self.sync_speed_to_engine();
+        self.update_frame_pacing();
 
         if self.mute {
             if let Some(p) = self.player.as_mut() {
@@ -1872,6 +2007,9 @@ impl ApplicationHandler for PlayerApp {
     }
 
     fn window_event(&mut self, elwt: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_)) {
+            self.update_frame_pacing();
+        }
         // egui 的输入先吃一遍；它说需要重绘就记下来
         let mut needs_repaint = false;
         if let Some(g) = self.gui.as_mut() {
@@ -1941,6 +2079,17 @@ impl ApplicationHandler for PlayerApp {
     }
 
     fn about_to_wait(&mut self, elwt: &ActiveEventLoop) {
+        // 上一帧从开始到这次回调的实际间隔，能抓住被平均 fps 掩盖的单次卡顿。
+        let previous_frame = self.frame_started.elapsed();
+        if perf_logging_enabled() && previous_frame >= Duration::from_millis(50) {
+            eprintln!("[perf] slow frame interval: {}ms", previous_frame.as_millis());
+        }
+        // 从这里到下一次 about_to_wait 是一整帧。先记开始时间，
+        // 末尾按「开始时间 + 一个显示间隔」调度，避免把绘制/垂直同步耗时
+        // 额外加到固定 sleep 上（否则 60Hz + 33ms 会变成约 50ms 一帧）。
+        self.frame_started = Instant::now();
+        self.poll_style_results();
+
         // ---- 外部命令（AI 接入）----
         self.drain_control();
         if self.exit_requested {
@@ -1954,17 +2103,35 @@ impl ApplicationHandler for PlayerApp {
             self.handle_dropped(&files);
         }
 
+        // 补上拖动节流期间保留的最新目标；松手事件会走 final 分支直接定位。
+        if let Some(target) = self.pending_seek_target {
+            let due = self
+                .last_seek_at
+                .map(|at| at.elapsed() >= Duration::from_millis(120))
+                .unwrap_or(true);
+            if due {
+                self.pending_seek_target = None;
+                self.seek_to(target, true, false);
+            }
+        }
+
         // ---- 工作台轮询：字幕热重载 + 状态更新 ----
+        let t = Instant::now();
         self.poll_workbench();
+        perf_phase("workbench", t, 8);
 
         // ---- 断点记忆：定期存一下当前位置 ----
+        let t = Instant::now();
         self.save_position();
+        perf_phase("position", t, 8);
 
         // ---- 取 mpv 事件 ----
+        let t = Instant::now();
         let events = match self.player.as_mut() {
             Some(p) => p.poll(),
             None => Vec::new(),
         };
+        perf_phase("mpv_events", t, 8);
         for ev in events {
             match ev {
                 EngineEvent::FileLoaded => {
@@ -2010,11 +2177,24 @@ impl ApplicationHandler for PlayerApp {
             }
         }
 
+        // 无窗口 AI 模式没有 draw_ui，但仍要持续推进 mpv 事件循环，
+        // 否则属性缓存和 FileLoaded 处理都不会更新。
+        if self.no_window {
+            elwt.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(20),
+            ));
+            return;
+        }
+
         // ---- 画 UI ----
+        let t = Instant::now();
         self.draw_ui();
+        perf_phase("draw_ui", t, 12);
 
         // ---- 字幕表：停手 800ms 后落盘 ----
+        let t = Instant::now();
         self.flush_table_edits();
+        perf_phase("table_save", t, 12);
 
         // ---- 字幕样式：停手 400ms 后推回后端 ----
         // 顺便补一次懒加载：启动时后端可能还没起来
@@ -2022,7 +2202,9 @@ impl ApplicationHandler for PlayerApp {
             self.last_style_try = Instant::now();
             self.fetch_style();
         }
+        let t = Instant::now();
         self.flush_style();
+        perf_phase("style_http", t, 12);
 
         // ---- 状态行 ----
         // 顺便一秒探一次「有没有画面」：纯音频可能在 FileLoaded 之后才
@@ -2042,14 +2224,39 @@ impl ApplicationHandler for PlayerApp {
                     self.last_line = line.clone();
                     eprintln!("{line}");
                 }
-                probe = p.video_stream();
+                // 已确认有画面后不必每秒读 track-list；切媒体时会重置状态并重新探测。
+                if !self.has_video {
+                    probe = p.video_stream();
+                }
             }
         }
         self.note_video_stream(probe);
 
-        elwt.set_control_flow(ControlFlow::WaitUntil(
-            Instant::now() + Duration::from_millis(33),
-        ));
+        self.perf_frames = self.perf_frames.saturating_add(1);
+        if perf_logging_enabled() && self.perf_stats_at.elapsed() >= Duration::from_secs(5) {
+            let secs = self.perf_stats_at.elapsed().as_secs_f64().max(0.001);
+            let ui_fps = self.perf_frames as f64 / secs;
+            let mpv_stats = self
+                .player
+                .as_ref()
+                .map(|p| p.performance_stats())
+                .unwrap_or_default();
+            eprintln!("[perf] UI {ui_fps:.1} fps, target {:?}{mpv_stats}", self.frame_interval);
+            self.perf_stats_at = Instant::now();
+            self.perf_frames = 0;
+        }
+
+        // 绘制本身可能花掉数毫秒，垂直同步还可能等一个刷新周期；
+        // 截止时间从帧首算，而不是从交换缓冲之后再 sleep。
+        let next = self.frame_started + self.frame_interval;
+        let now = Instant::now();
+        let next = if next <= now {
+            // 这一帧已经超时：让出至少 1ms，避免在慢机器上完全独占事件循环。
+            now + Duration::from_millis(1)
+        } else {
+            next
+        };
+        elwt.set_control_flow(ControlFlow::WaitUntil(next));
     }
 
     fn exiting(&mut self, _elwt: &ActiveEventLoop) {
@@ -2171,6 +2378,12 @@ fn create_gui(elwt: &ActiveEventLoop, window: &Window) -> Result<Gui> {
     let surface = unsafe { loader.display.create_window_surface(&config, &surface_attrs)? };
     eprintln!("GL: surface 已创建");
     let current = not_current.make_current(&surface)?;
+    // 垂直同步：避免 UI/mpv 在显示器刷新之间重复交换缓冲造成撕裂和排队。
+    // 驱动若强制关闭，不影响程序运行。
+    use glutin::surface::{GlSurface, SwapInterval};
+    if let Err(e) = surface.set_swap_interval(&current, SwapInterval::Wait(std::num::NonZeroU32::MIN)) {
+        eprintln!("警告：无法启用垂直同步：{e}");
+    }
     eprintln!("GL: 上下文已绑定");
 
     // 安全：函数指针来自 glutin 加载的 opengl32.dll，进程存活期间一直有效
@@ -2215,8 +2428,30 @@ fn create_gui(elwt: &ActiveEventLoop, window: &Window) -> Result<Gui> {
     })
 }
 
+/// 按显示器刷新率安排 UI 帧。取 30–120Hz：
+/// 低于 30Hz 会让进度/字幕高亮明显发涩；高于 120Hz 对校对界面收益很小，
+/// 却会增加 CPU 和输入法/表格的负担。
+fn frame_interval_for_refresh(millihertz: Option<u32>) -> Duration {
+    let mhz = millihertz.unwrap_or(60_000).clamp(30_000, 120_000);
+    Duration::from_nanos(1_000_000_000_000 / u64::from(mhz))
+}
+
+fn perf_logging_enabled() -> bool {
+    std::env::var("SUBT_PLAYER_PERF").as_deref() == Ok("1")
+}
+
+/// 慢路径诊断：只在开启 SUBT_PLAYER_PERF 且单阶段超过阈值时输出。
+fn perf_phase(name: &str, started: Instant, threshold_ms: u128) {
+    if perf_logging_enabled() {
+        let ms = started.elapsed().as_millis();
+        if ms >= threshold_ms {
+            eprintln!("[perf] slow {name}: {ms}ms");
+        }
+    }
+}
+
 /// 把秒数格式化成 时:分:秒
-pub fn hms(sec: f64) -> String {
+fn hms(sec: f64) -> String {
     if !sec.is_finite() || sec < 0.0 {
         return "00:00".to_string();
     }
@@ -2368,6 +2603,7 @@ fn run() -> Result<()> {
     let event_loop = EventLoop::new()?;
     let prefs = Prefs::load_default();
     let speed = preferred_speed(&prefs);
+    let (style_tx, style_rx) = mpsc::channel();
     let mut app = PlayerApp {
         window: None,
         player: None,
@@ -2410,12 +2646,23 @@ fn run() -> Result<()> {
         style_edit_at: None,
         style_loaded: false,
         last_style_try: Instant::now() - Duration::from_secs(10),
+        style_rx,
+        style_tx,
+        style_load_in_flight: false,
+        style_save_in_flight: false,
         media_loaded: false,
         positions: Positions::load_default(),
         prefs,
         position_key: String::new(),
         last_position_save: Instant::now(),
         last_seek_at: None,
+        last_seek_target: None,
+        pending_seek_target: None,
+        force_video_redraw: true,
+        frame_started: Instant::now(),
+        frame_interval: Duration::from_millis(16),
+        perf_stats_at: Instant::now(),
+        perf_frames: 0,
         video_mode: args.video_mode,
         has_video: true,
         audio_misses: 0,
@@ -2437,6 +2684,7 @@ fn run() -> Result<()> {
 impl PlayerApp {
     /// 造一个不带引擎的播放器：测命令分发用，不碰 mpv
     fn test_app() -> PlayerApp {
+        let (style_tx, style_rx) = mpsc::channel();
         PlayerApp {
             window: None,
             player: None,
@@ -2472,12 +2720,23 @@ impl PlayerApp {
             style_edit_at: None,
             style_loaded: false,
             last_style_try: Instant::now() - Duration::from_secs(10),
+            style_rx,
+            style_tx,
+            style_load_in_flight: false,
+            style_save_in_flight: false,
             media_loaded: false,
             positions: Positions::default(),
             prefs: Prefs::default(),
             position_key: String::new(),
             last_position_save: Instant::now(),
             last_seek_at: None,
+            last_seek_target: None,
+            pending_seek_target: None,
+            force_video_redraw: true,
+            frame_started: Instant::now(),
+            frame_interval: Duration::from_millis(16),
+            perf_stats_at: Instant::now(),
+            perf_frames: 0,
             video_mode: VideoMode::RenderApi,
             has_video: true,
             audio_misses: 0,
@@ -2573,6 +2832,20 @@ mod tests {
         assert_eq!(classify_media(Path::new("a.srt")), MediaKind::Subtitle);
         assert_eq!(classify_media(Path::new("a.txt")), MediaKind::Other);
         assert_eq!(classify_media(Path::new("noext")), MediaKind::Other);
+    }
+
+    #[test]
+    fn frame_pacing_tracks_display_refresh_with_bounds() {
+        let at = |mhz| frame_interval_for_refresh(Some(mhz)).as_nanos();
+        assert!((at(60_000) as i128 - 16_666_666).abs() <= 1);
+        assert!((at(90_000) as i128 - 11_111_111).abs() <= 1);
+        assert_eq!(at(144_000), at(120_000), "上限 120Hz");
+        assert_eq!(at(240_000), at(120_000), "上限 120Hz");
+        assert_eq!(at(15_000), at(30_000), "下限 30Hz");
+        assert_eq!(
+            frame_interval_for_refresh(None),
+            frame_interval_for_refresh(Some(60_000))
+        );
     }
 
     #[test]

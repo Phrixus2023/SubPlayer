@@ -64,8 +64,12 @@ pub struct UiState {
 /// UI 上要响应的事件
 pub enum UiAction {
     TogglePlay,
-    /// 跳到某个绝对位置（秒）
+    /// 跳到某个绝对位置（秒）；普通点击/字幕行定位
     Seek(f64),
+    /// 正在拖动进度条：允许节流和关键帧快速定位
+    SeekPreview(f64),
+    /// 拖动结束：无条件精确落到最终位置
+    SeekFinal(f64),
     SetVolume(f64),
     ToggleMute,
     /// 直接选择播放速度（倍）

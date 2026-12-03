@@ -127,6 +127,7 @@ struct WNDCLASSEXW {
 /// 一个 Win32 子窗口容器。Drop 时自动销毁。
 pub struct VideoHost {
     hwnd: HWND,
+    visible: bool,
 }
 
 /// 容器在父窗口客户区里的位置和大小（物理像素）
@@ -180,7 +181,7 @@ impl VideoHost {
             if hwnd.is_null() {
                 return None;
             }
-            Some(VideoHost { hwnd })
+            Some(VideoHost { hwnd, visible: true })
         }
     }
 
@@ -208,10 +209,14 @@ impl VideoHost {
     /// 纯音频时用得上：mpv 在这个子窗口里画不出任何东西，但它照样盖着
     /// 主窗口的一块——egui 想让字幕占那块地方，就得把它藏起来。
     /// 显示用 SW_SHOWNA（不激活），免得每帧把焦点抢回来。
-    pub fn show(&self, visible: bool) {
+    pub fn show(&mut self, visible: bool) {
+        if self.visible == visible {
+            return;
+        }
         unsafe {
             ShowWindow(self.hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
         }
+        self.visible = visible;
     }
 }
 

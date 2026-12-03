@@ -743,16 +743,26 @@ fn progress_bar(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>) {
     }
     painter.circle_filled(knob, knob_r, Color32::WHITE);
 
-    let pointer = if response.dragged() {
+    let pointer = if response.dragged() || response.drag_stopped() {
         response.hover_pos().or_else(|| response.interact_pointer_pos())
     } else {
         response.interact_pointer_pos()
     };
-    if response.dragged() || response.clicked() {
-        if let Some(pos) = pointer {
-            let f = ((pos.x - rail.left()) / rail.width()).clamp(0.0, 1.0);
-            actions.push(UiAction::Seek(f as f64 * dur));
+    if let Some(pos) = pointer {
+        let f = ((pos.x - rail.left()) / rail.width()).clamp(0.0, 1.0);
+        let target = f as f64 * dur;
+        if response.dragged() {
+            actions.push(UiAction::SeekPreview(target));
+        } else if response.drag_stopped() {
+            // 松手帧的 hover_pos 通常就是最终位置；必须补最后一次，
+            // 否则节流可能让画面停在倒数第二个预览点。
+            actions.push(UiAction::SeekFinal(target));
+        } else if response.clicked() {
+            actions.push(UiAction::Seek(target));
         }
+    } else if response.drag_stopped() {
+        // 极端情况下松手时没有指针坐标：至少按当前位置结束拖动状态。
+        actions.push(UiAction::SeekFinal(st.position.clamp(0.0, dur)));
     }
 }
 

@@ -166,8 +166,8 @@ libmpv 的 DLL 放在 `vendor/mpv/`，程序按 `SUBT_MPV_DLL` → exe 目录 �
 
 ### M3（已完成）：render API + 断点记忆
 
-画面用 mpv render API 画进我们的纹理（而不是独立子窗口），外挂 ASS 由 libass 直接渲染进画面，
-港片双语样式（译文在上、原文在下）原样保留。
+外挂 ASS 由 libass 直接渲染进画面，港片双语样式（译文在上、原文在下）原样保留。
+M21 起默认使用更流畅的 mpv 直接渲染；render API 纹理路径保留为实验选项 `--render-api`。
 
 断点记在 `%APPDATA%\subtrans\positions.json`：看满 5 秒才记、距片尾不足 10 秒不记、30 天过期、看完了删断点。
 

@@ -48,6 +48,14 @@ pub struct MpvEvent {
     pub data: *mut c_void,
 }
 
+/// `mpv_event_property`：只在处理事件期间有效。
+#[repr(C)]
+pub struct MpvEventProperty {
+    pub name: *const c_char,
+    pub format: c_int,
+    pub data: *mut c_void,
+}
+
 // 函数指针类型：签名必须与 client.h 完全一致
 pub type CreateFn = unsafe extern "C" fn() -> MpvHandle;
 pub type InitializeFn = unsafe extern "C" fn(MpvHandle) -> c_int;
@@ -56,6 +64,8 @@ pub type SetOptionStringFn = unsafe extern "C" fn(MpvHandle, *const c_char, *con
 pub type CommandFn = unsafe extern "C" fn(MpvHandle, *const *const c_char) -> c_int;
 pub type CommandStringFn = unsafe extern "C" fn(MpvHandle, *const c_char) -> c_int;
 pub type GetPropertyFn = unsafe extern "C" fn(MpvHandle, *const c_char, c_int, *mut c_void) -> c_int;
+pub type ObservePropertyFn =
+    unsafe extern "C" fn(MpvHandle, u64, *const c_char, c_int) -> c_int;
 pub type SetPropertyFn = unsafe extern "C" fn(MpvHandle, *const c_char, c_int, *const c_void) -> c_int;
 pub type GetPropertyStringFn = unsafe extern "C" fn(MpvHandle, *const c_char) -> *mut c_char;
 pub type FreeFn = unsafe extern "C" fn(*mut c_void);

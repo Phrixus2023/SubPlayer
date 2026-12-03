@@ -174,6 +174,11 @@ impl RenderContext {
         self.frame_pending.swap(false, Ordering::Relaxed)
     }
 
+    /// 强制下一次 render：用于首帧、FBO 重建或 seek 后尺寸不变但画面失效的情况。
+    pub fn mark_pending(&self) {
+        self.frame_pending.store(true, Ordering::Relaxed);
+    }
+
     /// 把当前帧画进 FBO。
     ///
     /// `fbo` 是我们自己建的帧缓冲，`w`/`h` 是它的尺寸。

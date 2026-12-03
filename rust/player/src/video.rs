@@ -37,6 +37,10 @@ impl VideoSurface {
         self.texture_id
     }
 
+    pub fn size(&self) -> (u32, u32) {
+        (self.w, self.h)
+    }
+
     /// 给 mpv 用的 FBO 描述
     pub fn fbo(&self) -> MpvOpenGlFbo {
         MpvOpenGlFbo {

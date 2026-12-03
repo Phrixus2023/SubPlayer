@@ -33,6 +33,7 @@ pub struct MpvApi {
     pub command: CommandFn,
     pub command_string: CommandStringFn,
     pub get_property: GetPropertyFn,
+    pub observe_property: ObservePropertyFn,
     pub set_property: SetPropertyFn,
     pub get_property_string: GetPropertyStringFn,
     pub free: FreeFn,
@@ -70,6 +71,9 @@ impl MpvApi {
             get_property: *lib
                 .get(b"mpv_get_property\0")
                 .context("缺少符号 mpv_get_property")?,
+            observe_property: *lib
+                .get(b"mpv_observe_property\0")
+                .context("缺少符号 mpv_observe_property")?,
             set_property: *lib
                 .get(b"mpv_set_property\0")
                 .context("缺少符号 mpv_set_property")?,
@@ -170,6 +174,19 @@ impl Mpv {
         ptrs.push(std::ptr::null());
         let rc = unsafe { (self.api.command)(self.ctx, ptrs.as_ptr()) };
         self.check(rc, &format!("执行命令 {args:?}"))
+    }
+
+    /// 订阅属性变化。之后 `poll_event` 会收到带值的 PROPERTY_CHANGE 事件。
+    pub fn observe_double(&self, name: &str) -> Result<()> {
+        let n = CString::new(name)?;
+        let rc = unsafe { (self.api.observe_property)(self.ctx, 0, n.as_ptr(), MPV_FORMAT_DOUBLE) };
+        self.check(rc, &format!("订阅属性 {name}"))
+    }
+
+    pub fn observe_flag(&self, name: &str) -> Result<()> {
+        let n = CString::new(name)?;
+        let rc = unsafe { (self.api.observe_property)(self.ctx, 0, n.as_ptr(), MPV_FORMAT_FLAG) };
+        self.check(rc, &format!("订阅属性 {name}"))
     }
 
     pub fn get_double(&self, name: &str) -> Result<f64> {
