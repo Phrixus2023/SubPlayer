@@ -8,11 +8,14 @@ from logging.handlers import RotatingFileHandler
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from . import jobs as jobs_mod
 from .jobs import cue_index_at, near_index_at
-from .subtitles import apply_offset, build_ass, build_srt, layout_segments
+from .subtitles import (
+    apply_offset, build_ass, build_srt, get_style, layout_segments,
+    load_style_file, reset_style, save_style_file, style_rev, update_style,
+)
 from .translator import LANG_NAMES, get_server
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -22,6 +25,10 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 LOG_DIR = os.path.join(ROOT, "logs")
 os.makedirs(LOG_DIR, exist_ok=True)
+
+# 字幕样式落盘：改一次收一次，重启后还是用户挑的那套
+STYLE_FILE = os.path.join(ROOT, "work", "subtitle_style.json")
+load_style_file(STYLE_FILE)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -353,11 +360,60 @@ def media(job_id: str):
 
 @app.get("/api/jobs/{job_id}/layout")
 def job_layout(job_id: str, mode: str = "bilingual"):
-    """播放器字幕层用的排版结果（与导出的 ASS 同一套断句）。"""
+    """播放器字幕层用的排版结果（与导出的 ASS 同一套断句）。
+
+    样式也一起带回去：网页播放器的字号/描边/贴底全从这儿取，
+    不再自己写一份常量，改了样式两端一起变。
+    """
     job = _get_job_or_404(job_id)
     mode = mode if mode in ("source", "target", "bilingual") else "bilingual"
     segs = job.display_segments()
-    return {"segments": layout_segments(segs, mode=mode) if segs else []}
+    return {
+        "segments": layout_segments(segs, mode=mode) if segs else [],
+        "style": get_style(),
+        "style_rev": style_rev(),
+    }
+
+
+class StyleReq(BaseModel):
+    """PUT /api/subtitle-style：只传要改的项，数值会被钳到合法范围。
+
+    未知字段直接 422：样式项写错了要当场知道，不能被悄悄丢掉。
+    """
+    model_config = ConfigDict(extra="forbid")
+
+    font: str | None = None
+    fs_main: float | None = None
+    fs_sub: float | None = None
+    outline_main: float | None = None
+    outline_sub: float | None = None
+    shadow_main: float | None = None
+    shadow_sub: float | None = None
+    margin_v: float | None = None
+    margin_lr: float | None = None
+    wrap_cjk: float | None = None
+    wrap_latin: float | None = None
+    reset: bool = False
+
+
+@app.get("/api/subtitle-style")
+def subtitle_style():
+    """当前字幕样式。网页播放器和任何外部界面都用这一份。"""
+    return {"style": get_style(), "style_rev": style_rev()}
+
+
+@app.put("/api/subtitle-style")
+def set_subtitle_style(req: StyleReq):
+    """改字幕样式并落盘；ASS 流会跟着变（ETag 带样式版本号）。"""
+    patch = {k: v for k, v in req.model_dump(exclude_none=True).items()
+             if k not in ("reset",)}
+    try:
+        st = reset_style() if req.reset else update_style(patch)
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
+    save_style_file(STYLE_FILE)
+    log.info("字幕样式更新 rev=%s %s", style_rev(), st)
+    return {"style": st, "style_rev": style_rev()}
 
 
 @app.get("/api/jobs/{job_id}/subtitles.ass")
@@ -374,8 +430,9 @@ def job_subtitles_ass(job_id: str, request: Request, mode: str = "bilingual"):
         raise HTTPException(409, "还没有字幕内容")
     # 外部播放器不知道「偏移」这回事，时间轴在这里就校正好
     content = build_ass(apply_offset(segs, job.sub_offset), mode=mode)
-    # ETag 用字幕条数 + 状态 + 偏移：这些变了内容基本就变了
-    etag = f'W/"{job_id}-{len(segs)}-{job.status}-{job.sub_offset:.3f}"'
+    # ETag 用字幕条数 + 状态 + 偏移 + 样式版本：
+    # 只改字号不改文本时 ETag 也得变，不然播放器一直回 304，样式改不动
+    etag = f'W/"{job_id}-{len(segs)}-{job.status}-{job.sub_offset:.3f}-s{style_rev()}"'
     if request.headers.get("if-none-match") == etag:
         return Response(status_code=304, headers={"ETag": etag})
     return Response(

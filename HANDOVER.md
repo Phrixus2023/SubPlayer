@@ -52,6 +52,7 @@
 | M9 | 原生工作台入口 | 顶栏「新建转录…」→ 原生文件框（comdlg32 FFI）→ `job_start` 命令 → `POST /api/local`；顶栏底边画转录进度线。拖放仍只做本地播放。无参数启动即开空窗口 |
 | M10 | 字幕表（替换网页的核心一块） | 底部抽屉式表格：`show_rows` 虚拟滚动、原文/译文就地编辑、点时间跳句、当前句跟随高亮、停手 800ms 防抖落盘（`POST /api/jobs/{id}/segments`，带 total 乐观锁） |
 | M11 | 字幕表里查找 / 批量替换 | `find.rs` 只有字面量匹配（不引 crate，不写正则引擎）；Ctrl+F 开栏、Enter/Shift+Enter 跳、只看匹配（正在编辑的行不消失）、替换本条/全部替换。命中行淡蓝底、当前处左侧 3px 蓝边 |
+| M12 | 字幕样式一份真源 | 样式从 `app/subtitles.py:STYLE_DEFAULTS` 单点定义，`GET/PUT /api/subtitle-style` 下发并落盘 `work/subtitle_style.json`；网页播放器去掉自写常量，改为从接口取（样式面板可调主/副行字号、描边、贴底）；ASS 的 ETag 带样式版本号，改完样式 Rust 播放器 2 秒内热重载 |
 
 ### AI 接入的三层模型（**这是这个项目的设计核心，务必理解**）
 
@@ -99,10 +100,10 @@ MCP      = 接口标准    --mcp，标准 JSON-RPC 2.0（stdio）
 | 文件 | 行数 | 职责 |
 |---|---|---|
 | `jobs.py` | 620 | `Job` 模型、转录/翻译状态机、**内存态**（playback / seek_*）、`display_segments()` |
-| `main.py` | 396 | FastAPI 路由：`/api/jobs`、`/state`、`/playback`、`/seek`、`/offset`、`/proxy`、`/translate`、`/export`、`/save`、`/layout`、`/subtitles.ass`、`/api/media/{id}` |
+| `main.py` | 594 | FastAPI 路由：`/api/jobs`、`/state`、`/playback`、`/seek`、`/offset`、`/proxy`、`/translate`、`/export`、`/save`、`/layout`、`/subtitles.ass`、`/api/subtitle-style`、`/api/media/{id}` |
 | `translator.py` | 366 | 翻译侧 llama-server 托管、显存调度 |
 | `asr_ext.py` | 316 | 识别侧 qwen3-asr 托管 |
-| `subtitles.py` | 135 | **字幕排版（港片样式写死在这里）**：译文在上原文在下、字号、描边、贴底、断句 |
+| `subtitles.py` | 310 | **字幕排版 + 样式真源**：`STYLE_DEFAULTS` 一处定义字号/描边/贴底/断句，ASS 导出、网页叠加层、Rust 播放器共用；译文在上原文在下 |
 | `pickers.py` | 65 | 模型/引擎路径探测 |
 | `textclean.py` | 48 | 文本清洗 |
 
@@ -245,7 +246,10 @@ timeout_ms  = 30000
   纯匹配逻辑（`findCompile` / `findCount` / `findReplace`）在 `index.html` 里用
   `==FIND-PURE-START==` 标记圈出，`scripts/test_units.py` 会截出来交给 node 跑 16 项断言。
   **注意**：这套交互现在只在网页版里，还没移植到 Rust 字幕表（见 P2）。
-- **字幕样式可调** —— 港片样式（字号/描边/贴底/断句）写死在 `app/subtitles.py`，要能改得动它
+- ~~**字幕样式可调**~~ **已完成（M12，后端+网页）**：样式只在 `subtitles.STYLE_DEFAULTS`
+  定义一次，`GET/PUT /api/subtitle-style` 下发、存 `work/subtitle_style.json`；网页播放器
+  「样式」按钮里可调主/副行字号、描边、贴底，拖动即时上屏、停手 350ms 落盘；ASS 的 ETag
+  带样式版本号，所以 Rust 播放器不用改代码就能跟着变。**Rust 播放器还没有原生滑杆**（P2）。
 - **导出格式扩展** —— 现在只有 ass/srt × source/target/bilingual，可加 VTT / TTML / JSON / Markdown
 
 ### P2 · Rust 播放器功能
@@ -254,7 +258,8 @@ timeout_ms  = 30000
   区分大小写、↑↓、只看匹配、替换本条/全部替换。**没有正则**——本项目不引第三方 crate，
   自己写正则引擎的边界 bug 比功能价值高，真要用例再说
 - **字幕表：整句偏移微调**（按行 ±0.1s，现在只有整体 `job_offset`）
-- **字幕样式可调**（同一套参数要从后端下发，播放器和导出共用，见第六节第 10 条）
+- **字幕样式原生滑杆**：后端已经下发（M12），剩下在 egui 顶栏加一组 slider 调
+  `PUT /api/subtitle-style`，不用开网页也能改；顺带给 AI 加一条 `subtitle_style` 命令
 - **播放列表管理**（现在只是 `L` 键切列表，没有增删排序）、**书签**、**截图**、**变速**、**多字幕轨**
 - **拖放白名单**（`main.rs:884`）现在是硬编码扩展名表，建议改成「交给 mpv 探测」
 - **音频文件拖进来会被忽略**（命令行能播）——拖放路径没处理音频

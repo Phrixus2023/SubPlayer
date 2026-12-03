@@ -3,11 +3,14 @@
 双语顺序统一为「译文在上、原文在下」，中文用户看到的就是中文在上、外语在下。
 
 ASS 走港片路线：字号小、描边细、贴底边，尽量不占画面。
-播放器里的字幕叠加层用同一套参数（字号 36/30、描边 1.8/1.5、贴底 30，按 1080p 基准缩放），
-断句则直接复用 layout_segments()，保证「屏幕上看到的」和「导出的 ASS」一致。
+**所有样式参数只在 STYLE_DEFAULTS 里定义一次**：ASS 导出、网页播放器的
+字幕叠加层（GET /api/subtitle-style）、Rust 播放器（拉 ASS 流）都从这儿取，
+断句则统一复用 layout_segments()，保证「屏幕上看到的」和「导出的 ASS」一致。
 """
 from __future__ import annotations
 
+import json
+import os
 import re
 
 CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
@@ -25,6 +28,125 @@ ASS_MARGIN_V = 30         # 距底边，贴近但不顶到边
 ASS_MARGIN_LR = 80
 ASS_WRAP_CJK = 30         # 中文行宽（字），尽量一行说完
 ASS_WRAP_LATIN = 70       # 西文行宽（字符），一行为主，避免凑成三行
+
+# ---- 唯一的样式真源 ----
+# 网页播放器从 /api/subtitle-style 拿这一份；ASS 导出和 Rust 播放器
+# （拉 /subtitles.ass）也用它。改这里就是改全套，不会两边不一致。
+STYLE_DEFAULTS = {
+    "font": ASS_FONT,
+    "fs_main": ASS_FS_MAIN,
+    "fs_sub": ASS_FS_SUB,
+    "outline_main": ASS_OUTLINE_MAIN,
+    "outline_sub": ASS_OUTLINE_SUB,
+    "shadow_main": ASS_SHADOW_MAIN,
+    "shadow_sub": ASS_SHADOW_SUB,
+    "margin_v": ASS_MARGIN_V,
+    "margin_lr": ASS_MARGIN_LR,
+    "wrap_cjk": ASS_WRAP_CJK,
+    "wrap_latin": ASS_WRAP_LATIN,
+}
+
+# 可调的数值项：范围 + 是否取整。滑块拖到头也不会拖出离谱的值。
+STYLE_BOUNDS = {
+    "fs_main": (20, 72, True),
+    "fs_sub": (16, 72, True),
+    "outline_main": (0, 8, False),
+    "outline_sub": (0, 8, False),
+    "shadow_main": (0, 8, False),
+    "shadow_sub": (0, 8, False),
+    "margin_v": (0, 200, True),
+    "margin_lr": (0, 400, True),
+    "wrap_cjk": (10, 120, True),
+    "wrap_latin": (20, 200, True),
+}
+
+_style = dict(STYLE_DEFAULTS)
+_style_rev = 1
+
+
+def get_style() -> dict:
+    """当前生效的样式（副本，改它不会影响模块状态）。"""
+    return dict(_style)
+
+
+def style_rev() -> int:
+    """样式版本号：每次真的改了才 +1，用来给 ASS 的 ETag 添料。
+
+    播放器靠它判断「内容没变」——只改字号不改文本时，ETag 必须变，
+    否则网页改完样式，Rust 播放器那边一直回 304，画面永远不更新。
+    """
+    return _style_rev
+
+
+def update_style(patch: dict) -> dict:
+    """按 patch 改样式：数值钳到合法范围内，未知键报错。
+
+    钳而不是抛：滑块/手输都可能擦边，让它们老实停在边界上比弹错误友好。
+    """
+    global _style, _style_rev
+    st = dict(_style)
+    for key, val in (patch or {}).items():
+        if key == "font":
+            if not isinstance(val, str):
+                raise ValueError("font 必须是字符串")
+            val = val.strip()
+            if not 1 <= len(val) <= 64:
+                raise ValueError("font 长度需在 1~64 之间")
+            st["font"] = val
+            continue
+        if key not in STYLE_BOUNDS:
+            raise ValueError(f"未知的样式项：{key}")
+        lo, hi, as_int = STYLE_BOUNDS[key]
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(f"{key} 必须是数字")
+        num = float(val)
+        if num != num:  # NaN
+            raise ValueError(f"{key} 不能是 NaN")
+        num = min(max(num, lo), hi)
+        st[key] = int(round(num)) if as_int else round(num, 2)
+    if st != _style:
+        _style = st
+        _style_rev += 1
+    return dict(_style)
+
+
+def reset_style() -> dict:
+    """恢复默认样式（界面上「恢复默认」按钮用）。"""
+    global _style, _style_rev
+    if _style != STYLE_DEFAULTS:
+        _style = dict(STYLE_DEFAULTS)
+        _style_rev += 1
+    return dict(_style)
+
+
+def load_style_file(path: str) -> bool:
+    """从 JSON 文件读回上次保存的样式；文件不在或内容不对就保持默认。"""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    try:
+        update_style({k: v for k, v in data.items() if k in STYLE_DEFAULTS})
+    except ValueError:
+        return False
+    return True
+
+
+def save_style_file(path: str) -> bool:
+    """把当前样式写到 JSON 文件；写不了也不该让接口挂掉。"""
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(get_style(), f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
+
 
 
 def srt_time(sec: float) -> str:
@@ -136,12 +258,13 @@ def build_srt(segments: list[dict], mode: str = "bilingual") -> str:
 def _wrap_by_script(text: str) -> str:
     """按语种选行宽折行（中日韩 30 字 / 西文 70 字，最多两行）。
 
-    ASS 和 SRT 共用同一套行宽规则，保证两种格式导出的断句一致。
+    ASS 和 SRT 共用同一套行宽规则，保证两种格式导出的断句一致；
+    行宽取自当前样式，改了样式导出也跟着变。
     """
     text = text.strip()
     if not text:
         return text
-    limit = ASS_WRAP_CJK if CJK_RE.search(text) else ASS_WRAP_LATIN
+    limit = _style["wrap_cjk"] if CJK_RE.search(text) else _style["wrap_latin"]
     return wrap_text(text, limit)
 
 
@@ -157,7 +280,9 @@ def _ass_text(main: str, sub: str) -> str:
     return _ass_wrap(main) + "\\N{\\rSub}" + _ass_wrap(sub)
 
 
-def build_ass(segments: list[dict], mode: str = "bilingual", font: str = ASS_FONT) -> str:
+def build_ass(segments: list[dict], mode: str = "bilingual", font: str | None = None) -> str:
+    st = _style
+    font = font or st["font"]
     header = f"""[Script Info]
 Title: subtrans
 ScriptType: v4.00+
@@ -168,8 +293,8 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Main,{font},{ASS_FS_MAIN},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0.3,0,1,{ASS_OUTLINE_MAIN},{ASS_SHADOW_MAIN},2,{ASS_MARGIN_LR},{ASS_MARGIN_LR},{ASS_MARGIN_V},1
-Style: Sub,{font},{ASS_FS_SUB},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0.3,0,1,{ASS_OUTLINE_SUB},{ASS_SHADOW_SUB},2,{ASS_MARGIN_LR},{ASS_MARGIN_LR},{ASS_MARGIN_V},1
+Style: Main,{font},{st['fs_main']},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0.3,0,1,{st['outline_main']},{st['shadow_main']},2,{st['margin_lr']},{st['margin_lr']},{st['margin_v']},1
+Style: Sub,{font},{st['fs_sub']},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0.3,0,1,{st['outline_sub']},{st['shadow_sub']},2,{st['margin_lr']},{st['margin_lr']},{st['margin_v']},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text

@@ -9,7 +9,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.subtitles import (ass_time, build_ass, build_srt, srt_time, wrap_text)  # noqa: E402
+from app.subtitles import (  # noqa: E402
+    STYLE_DEFAULTS, ass_time, build_ass, build_srt, get_style, reset_style,
+    srt_time, update_style, wrap_text,
+)
+
+# 本机存过自定义样式时，测试要的是默认值那套断言：先复位（只改进程内存，不落盘）
+reset_style()
 from app.translator import _parse_numbered  # noqa: E402
 from app.asr_ext import distribute_on_speech, split_text  # noqa: E402
 from app.textclean import collapse_repeats, is_filler_noise, split_long_line  # noqa: E402
@@ -51,6 +57,26 @@ ass = build_ass([{"start": 1.0, "end": 2.0, "text": "{x}Hi", "translation": "你
 ok("ASS 译文在上", "Dialogue: 0,0:00:01.00,0:00:02.00,Main,,0,0,0,,你好\\N{\\rSub}(x)Hi" in ass, ass)
 ok("ASS 花括号消毒", "{x}" not in ass and "(x)" in ass)
 ok("ASS 港片字号", "Style: Main,Microsoft YaHei,36," in ass and "Style: Sub,Microsoft YaHei,30," in ass)
+
+# ---- 字幕样式：唯一真源，改了导出和播放器一起变 ----
+ok("样式默认值", get_style() == STYLE_DEFAULTS, get_style())
+_style_copy = get_style()
+_style_copy["fs_main"] = 99
+ok("get_style 返回副本", get_style()["fs_main"] == 36)
+update_style({"fs_main": 44, "margin_v": 55})
+ok("ASS 用当前样式",
+   "Style: Main,Microsoft YaHei,44," in build_ass(segs, mode="target")
+   and ",80,80,55,1" in build_ass(segs, mode="target"))
+ok("样式数值钳到范围内", update_style({"fs_main": 999})["fs_main"] == 72)
+ok("负数钳到下限", update_style({"outline_main": -3})["outline_main"] == 0)
+_raised = False
+try:
+    update_style({"bogus": 1})
+except ValueError:
+    _raised = True
+ok("未知样式项报错", _raised)
+reset_style()
+ok("恢复默认样式", get_style() == STYLE_DEFAULTS, get_style())
 
 # ---- 折行 ----
 ok("折行 CJK 窄行宽", len(wrap_text("一" * 40).splitlines()) == 2)
@@ -313,6 +339,34 @@ try:
         _pb3 = _c.get("/api/jobs/wbtest/playback").json()
         ok("回执记下了已执行的指令", _pb3["seek_ack_at"] == _at["at"], _pb3)
         ok("指令带下达时刻", _at["at"] > 0, _at)
+
+        # ---- 字幕样式：一份真源，导出 / 网页 / Rust 播放器共用 ----
+        import app.main as _main  # noqa: E402
+        _real_style_file = _main.STYLE_FILE
+        _main.STYLE_FILE = os.path.join(_d, "subtitle_style.json")
+        try:
+            _st0 = _c.get("/api/subtitle-style").json()
+            ok("样式端点给默认值", _st0["style"] == STYLE_DEFAULTS and _st0["style_rev"] >= 1, _st0)
+            _put = _c.put("/api/subtitle-style",
+                          json={"fs_main": 48, "margin_v": 60}).json()
+            ok("样式可改", _put["style"]["fs_main"] == 48 and _put["style"]["margin_v"] == 60, _put)
+            ok("样式版本号递增", _put["style_rev"] > _st0["style_rev"], (_st0, _put))
+            ok("样式落盘", os.path.exists(_main.STYLE_FILE))
+            _r4 = _c.get("/api/jobs/wbtest/subtitles.ass")
+            ok("ASS 用新字号", "Style: Main,Microsoft YaHei,48," in _r4.text, _r4.text[:400])
+            ok("样式变了 ETag 也变", _r4.headers.get("etag") != _r3.headers.get("etag"))
+            _lay = _c.get("/api/jobs/wbtest/layout").json()
+            ok("layout 带回样式", _lay["style"]["fs_main"] == 48 and len(_lay["segments"]) == 1, _lay)
+            _bad = _c.put("/api/subtitle-style", json={"nope": 1})
+            ok("未知样式项回 422", _bad.status_code == 422, _bad.status_code)
+            _clamp = _c.put("/api/subtitle-style", json={"fs_main": 999}).json()
+            ok("越界字号被钳住", _clamp["style"]["fs_main"] == 72, _clamp)
+            _num = _c.put("/api/subtitle-style", json={"fs_sub": "big"})
+            ok("非数字字号回 422", _num.status_code == 422, _num.status_code)
+        finally:
+            _c.put("/api/subtitle-style", json={"reset": True})
+            _main.STYLE_FILE = _real_style_file
+            ok("样式可恢复默认", get_style() == STYLE_DEFAULTS, get_style())
 finally:
     _jm._jobs.pop("wbtest", None)
     _jm._jobs.pop("wbempty", None)
@@ -463,18 +517,28 @@ import subprocess as _sub  # noqa: E402
 import tempfile as _tmp  # noqa: E402
 
 
-def _find_js_source() -> str | None:
+def _js_block(tag: str, exports: str) -> str | None:
+    """从 web/index.html 里截出一段纯逻辑，附上导出语句交给 node。"""
     p = Path(__file__).resolve().parent.parent / "web" / "index.html"
-    m = _re.search(r"// ==FIND-PURE-START==(.*?)// ==FIND-PURE-END==",
+    m = _re.search(rf"// =={tag}-START==(.*?)// =={tag}-END==",
                    p.read_text(encoding="utf-8"), _re.S)
     if not m:
         return None
-    return m.group(1) + "\nmodule.exports = { findEscape, findCompile, findCount, findReplace };\n"
+    return m.group(1) + "\nmodule.exports = { " + exports + " };\n"
+
+
+def _find_js_source() -> str | None:
+    return _js_block("FIND-PURE", "findEscape, findCompile, findCount, findReplace")
+
+
+def _style_js_source() -> str | None:
+    return _js_block("STYLE-PURE", "plSubPx")
 
 
 _FIND_DRIVER = r'''
 const fs = require("fs");
 const L = require(process.argv[2]);
+const St = require(process.argv[3]);
 const out = [];
 function eq(a, b, what) {
   if (a !== b) {
@@ -482,10 +546,44 @@ function eq(a, b, what) {
   }
   return true;
 }
+function near(a, b, what) {
+  if (!(Math.abs(a - b) < 1e-6)) {
+    throw new Error((what ? what + "：" : "") + "期望 " + b + " 实得 " + a);
+  }
+  return true;
+}
 function t(name, fn) {
   try { fn(); out.push({ name, pass: true, detail: "" }); }
   catch (e) { out.push({ name, pass: false, detail: e.message }); }
 }
+
+// ---- 字幕样式：字号/描边/贴底全是算出来的，不该再有第二份常量 ----
+t("字幕像素按 1080p 基准缩放", () => {
+  const p = St.plSubPx({ fs_main: 36, fs_sub: 30, margin_v: 30, outline_main: 1.8, outline_sub: 1.5 }, 0.5, false);
+  near(p.main, 18, "main");
+  near(p.sub, 15, "sub");
+  near(p.pad, 15, "pad");
+  near(p.outlineMain, 0.9, "outline");
+  return true;
+});
+t("大字幕是 1.35 倍", () => {
+  near(St.plSubPx({ fs_main: 40 }, 1, true).main, 54);
+  return true;
+});
+t("缺字段时回落到港片默认值", () => {
+  const p = St.plSubPx({}, 1, false);
+  near(p.main, 36);
+  near(p.sub, 30);
+  near(p.pad, 30);
+  return true;
+});
+t("脏值不把布局搞成 NaN", () => {
+  const p = St.plSubPx({ fs_main: "48", fs_sub: null, margin_v: NaN }, 0.5, false);
+  near(p.main, 18);
+  near(p.sub, 15);
+  near(p.pad, 15);
+  return true;
+});
 
 t("字面量查询里的 . 不当作通配符", () => {
   const re = L.findCompile("a.b", {});
@@ -555,22 +653,25 @@ t("忽略大小写替换命中大小写变体", () => {
   return true;
 });
 
-fs.writeFileSync(process.argv[3], JSON.stringify(out));
+fs.writeFileSync(process.argv[4], JSON.stringify(out));
 '''
 
 _node = _shutil.which("node")
 _src = _find_js_source()
-if not _src:
-    raise AssertionError("web/index.html 里找不到 FIND-PURE 标记，前端查找逻辑失去了测试覆盖")
+_style_src = _style_js_source()
+if not _src or not _style_src:
+    raise AssertionError("web/index.html 里找不到 FIND-PURE / STYLE-PURE 标记，前端纯逻辑失去了测试覆盖")
 if not _node:
-    print("  --  跳过前端查找逻辑测试（本机没有 node）")
+    print("  --  跳过前端纯逻辑测试（本机没有 node）")
 else:
     _dir = Path(_tmp.mkdtemp())
     try:
         (_dir / "findlib.js").write_text(_src, encoding="utf-8")
+        (_dir / "stylelib.js").write_text(_style_src, encoding="utf-8")
         (_dir / "driver.js").write_text(_FIND_DRIVER, encoding="utf-8")
         _sub.run([_node, str(_dir / "driver.js"), str(_dir / "findlib.js"),
-                  str(_dir / "out.json")], check=True, capture_output=True)
+                  str(_dir / "stylelib.js"), str(_dir / "out.json")],
+                 check=True, capture_output=True)
         for _c in _json.loads((_dir / "out.json").read_text(encoding="utf-8")):
             ok("前端 " + str(_c["name"]), bool(_c["pass"]), str(_c.get("detail") or ""))
     finally:

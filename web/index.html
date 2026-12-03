@@ -116,6 +116,10 @@ td.src textarea{color:#cfd5e0}
 .pl-empty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#5b6472;font-size:13px}
 .pl-empty[hidden]{display:none}
 .pl-controls{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-top:10px}
+.pl-style{display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin-top:8px;padding:8px 10px;
+  border-radius:8px;background:#12151c;border:1px solid #232833;font-size:12px;color:var(--muted)}
+.pl-style label{display:flex;align-items:center;gap:6px}
+.pl-style input[type=range]{width:96px}
 .pl-time{font-family:Consolas,monospace;font-size:12.5px;color:var(--muted)}
 .pl-bar{position:relative;flex:1;min-width:200px;height:16px;cursor:pointer;display:flex;align-items:center}
 .pl-bar .pl-track{position:absolute;left:0;right:0;height:5px;background:#20242e;border-radius:5px;overflow:hidden}
@@ -155,6 +159,7 @@ td.t:hover{color:var(--accent)}
       <div class="player-actions">
         <label class="switch"><input id="plSubs" type="checkbox" checked /> 字幕</label>
         <label class="switch"><input id="plBig" type="checkbox" /> 大字幕</label>
+        <button id="plStyleBtn" class="minibtn">样式</button>
         <button id="plMute" class="minibtn">静音</button>
         <button id="plFs" class="minibtn">全屏</button>
       </div>
@@ -181,6 +186,15 @@ td.t:hover{color:var(--accent)}
       </label>
       <button id="plProxy" class="minibtn" hidden>转成 MP4 播放</button>
       <span class="pl-hint" id="plHint"></span>
+    </div>
+    <!-- 字幕样式：参数存在后端，网页 / Rust 播放器 / 导出的 ASS 共用一套 -->
+    <div class="pl-style" id="plStyle" hidden>
+      <label>主行字号 <input id="stFs" type="range" min="20" max="72" step="1" /><span id="stFsVal">36</span></label>
+      <label>副行字号 <input id="stSubFs" type="range" min="16" max="72" step="1" /><span id="stSubFsVal">30</span></label>
+      <label>描边 <input id="stOutline" type="range" min="0" max="4" step="0.1" /><span id="stOutlineVal">1.8</span></label>
+      <label>贴底 <input id="stMargin" type="range" min="0" max="120" step="2" /><span id="stMarginVal">30</span></label>
+      <button id="stReset" class="minibtn">恢复默认</button>
+      <span class="pl-hint" id="stHint"></span>
     </div>
     <div class="meta" style="margin-top:6px">
       快捷键：空格 播放/暂停 · ← → 跳 5 秒 · ↑ ↓ 上下句 · 点表格里的时间可跳到该句
@@ -745,6 +759,23 @@ function findReplace(text, re, rep, asRegex) {
 }
 // ==FIND-PURE-END==
 
+// 字幕样式 → 像素值。纯函数：不读 DOM、不读全局，方便单测。
+// 基准是 1080p，k = 实际画面高度 / 1080；big 是「大字幕」开关的倍率。
+// ==STYLE-PURE-START==
+function plSubPx(style, k, big) {
+  const s = style || {};
+  const num = (v, d) => (typeof v === "number" && isFinite(v) ? v : d);
+  const m = big ? 1.35 : 1;
+  return {
+    main: num(s.fs_main, 36) * k * m,
+    sub: num(s.fs_sub, 30) * k * m,
+    pad: num(s.margin_v, 30) * k,
+    outlineMain: num(s.outline_main, 1.8) * k,
+    outlineSub: num(s.outline_sub, 1.5) * k,
+  };
+}
+// ==STYLE-PURE-END==
+
 const F = { hits: [], idx: -1, re: null, only: false };
 
 function findOpts() {
@@ -958,6 +989,7 @@ const P = {
   subs: true, big: false, active: -1, dragging: false, rowEl: null,
   layoutTimer: null, saveTimer: null, proxyTimer: null,
   linkTimer: null, extOn: false, hl: -1,
+  style: null, styleRev: 0, styleTimer: null,
 };
 
 function plHms(sec) {
@@ -1017,6 +1049,13 @@ function plSyncLayout() {
   fetch(`/api/jobs/${jobId}/layout?mode=bilingual`).then(readJson).then(r => {
     if (P.jobId !== jobId) return;
     P.layout = r.segments || [];
+    // 正在拖滑块时别用服务端的旧值把滑块弹回去（等 PUT 回来再对齐）
+    if (r.style && !P.styleTimer) {
+      P.style = r.style;
+      P.styleRev = r.style_rev || 0;
+      plStyleSyncInputs();
+      plOverlayLayout();
+    }
     P.active = -1;          // 强制下一帧重画字幕
     plDrawTicks();
   }).catch(() => { });
@@ -1095,7 +1134,8 @@ function plOverlayLayout() {
     el.style.left = "0px"; el.style.top = "0px";
     el.style.width = boxW + "px"; el.style.height = boxH + "px";
   }
-  const big = P.big ? 1.35 : 1;
+  const st = plStyle();
+  el.style.fontFamily = `"${st.font || "Microsoft YaHei"}","Segoe UI",system-ui,sans-serif`;
   if (audioOnly) {
     el.style.paddingBottom = "10px";
     $("subsMain").style.fontSize = "20px";
@@ -1103,11 +1143,61 @@ function plOverlayLayout() {
     $("subsMain").style.textShadow = plShadow(1.2);
     $("subsSub").style.textShadow = plShadow(1);
   } else {
-    el.style.paddingBottom = (30 * k) + "px";
-    $("subsMain").style.fontSize = (36 * k * big) + "px";
-    $("subsSub").style.fontSize = (30 * k * big) + "px";
-    $("subsMain").style.textShadow = plShadow(1.8 * k);
-    $("subsSub").style.textShadow = plShadow(1.5 * k);
+    const px = plSubPx(st, k, P.big);
+    el.style.paddingBottom = px.pad + "px";
+    $("subsMain").style.fontSize = px.main + "px";
+    $("subsSub").style.fontSize = px.sub + "px";
+    $("subsMain").style.textShadow = plShadow(px.outlineMain);
+    $("subsSub").style.textShadow = plShadow(px.outlineSub);
+  }
+}
+
+// 当前生效的字幕样式：后端下发的那份为准，还没拿到时用与后端一致的默认值
+const PL_STYLE_DEFAULT = {
+  font: "Microsoft YaHei", fs_main: 36, fs_sub: 30,
+  outline_main: 1.8, outline_sub: 1.5, margin_v: 30,
+};
+function plStyle() { return P.style || PL_STYLE_DEFAULT; }
+
+// 把样式回填到滑块上（拿到后端值 / 恢复默认后都要刷一次）
+function plStyleSyncInputs() {
+  const s = plStyle();
+  $("stFs").value = s.fs_main;
+  $("stSubFs").value = s.fs_sub;
+  $("stOutline").value = s.outline_main;
+  $("stMargin").value = s.margin_v;
+  $("stFsVal").textContent = s.fs_main;
+  $("stSubFsVal").textContent = s.fs_sub;
+  $("stOutlineVal").textContent = Number(s.outline_main).toFixed(1);
+  $("stMarginVal").textContent = s.margin_v;
+}
+
+// 本地先变（拖动即时生效），停手 350ms 再落盘到后端
+function plStylePatch(patch) {
+  P.style = Object.assign({}, plStyle(), patch);
+  plStyleSyncInputs();
+  plOverlayLayout();
+  P.active = -1;
+  clearTimeout(P.styleTimer);
+  P.styleTimer = setTimeout(plPushStyle, 350);
+}
+
+async function plPushStyle() {
+  P.styleTimer = null;
+  try {
+    const r = await fetch("/api/subtitle-style", {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(plStyle()),
+    }).then(readJson);
+    if (!r.style) throw new Error(r.detail || "服务端不接受这组样式");
+    P.style = r.style;
+    P.styleRev = r.style_rev || 0;
+    plStyleSyncInputs();
+    plOverlayLayout();
+    $("stHint").textContent = "已保存，导出的 ASS 同步生效";
+    setTimeout(() => { if ($("stHint")) $("stHint").textContent = ""; }, 2500);
+  } catch (e) {
+    $("stHint").textContent = "保存失败：" + e.message;
   }
 }
 
@@ -1293,6 +1383,29 @@ $("plBig").addEventListener("change", (e) => {
   localStorage.setItem("st_bigsub", P.big ? "1" : "0");
   plOverlayLayout();
 });
+// 字幕样式面板：参数存后端，网页 / Rust 播放器 / 导出 ASS 共用同一份
+$("plStyleBtn").addEventListener("click", () => {
+  const box = $("plStyle");
+  box.hidden = !box.hidden;
+  if (!box.hidden) plStyleSyncInputs();
+});
+$("stFs").addEventListener("input", (e) => plStylePatch({ fs_main: Number(e.target.value) }));
+$("stSubFs").addEventListener("input", (e) => plStylePatch({ fs_sub: Number(e.target.value) }));
+$("stOutline").addEventListener("input", (e) => plStylePatch({ outline_main: Number(e.target.value) }));
+$("stMargin").addEventListener("input", (e) => plStylePatch({ margin_v: Number(e.target.value) }));
+$("stReset").addEventListener("click", async () => {
+  try {
+    const r = await fetch("/api/subtitle-style", {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reset: true }),
+    }).then(readJson);
+    if (r.style) { P.style = r.style; P.styleRev = r.style_rev || 0; }
+    plStyleSyncInputs();
+    plOverlayLayout();
+    P.active = -1;
+    toast("字幕样式已恢复默认");
+  } catch (e) { toast("恢复默认失败：" + e.message); }
+});
 
 $("plOffset").addEventListener("input", () => {
   P.offset = parseFloat($("plOffset").value) || 0;
@@ -1404,6 +1517,14 @@ P.subs = localStorage.getItem("st_subs") !== "0";
 P.big = localStorage.getItem("st_bigsub") === "1";
 $("plSubs").checked = P.subs;
 $("plBig").checked = P.big;
+// 样式在还没有任务时也能先取一次：拖进文件后第一帧字幕就用对字号
+fetch("/api/subtitle-style").then(readJson).then(r => {
+  if (!r.style) return;
+  P.style = r.style;
+  P.styleRev = r.style_rev || 0;
+  plStyleSyncInputs();
+  plOverlayLayout();
+}).catch(() => { });
 refreshStatus();
 restoreLatest();
 setInterval(refreshStatus, 15000);
