@@ -12,7 +12,7 @@ uvicorn 的 "Shutting down"。而 stdout 是块缓冲的，进程被杀时缓冲
 
 这个脚本做三件事：
 
-1. 把后端拉成**无控制台、无窗口**的后台进程（DETACHED_PROCESS），
+1. 把后端拉成**无控制台、无窗口**的后台进程（`pythonw.exe` + `CREATE_NO_WINDOW`），
    不会被「顺手关掉控制台窗口」这类操作带走；
 2. 它的 stdout/stderr **实时逐行**落到 logs/backend.log，每行带时间戳；
    进程退出时记录**退出码和存活时长**——以后再死，原因就写在日志里；
@@ -65,6 +65,32 @@ def venv_python() -> Path:
     return p if p.exists() else Path(sys.executable)
 
 
+def quiet_python() -> Path:
+    """跑后台进程专用：**不带控制台**的解释器。
+
+    为什么不能用 `Scripts\\python.exe`：uv 建的 venv 里，`python.exe` 是个
+    跳板（trampoline），它自己会再 CreateProcess 一层真实解释器，而那一层
+    **会新建一个控制台窗口**——即使父进程用的是 DETACHED_PROCESS。
+
+    实测（同一个 DETACHED 参数，看子进程的 `GetConsoleWindow()`）：
+
+    | 启动用哪个                       | 控制台窗口        |
+    |----------------------------------|-------------------|
+    | `.venv\\Scripts\\python.exe`       | 有（hwnd 非 0）   |
+    | venv 背后的真实解释器            | 无（hwnd = 0）    |
+    | `.venv\\Scripts\\pythonw.exe`      | 无（hwnd = 0）    |
+
+    所以后台进程一律走 `pythonw.exe`：它本身就是 GUI 子系统、不分配控制台，
+    同时还在 venv 里，依赖一个不少。之前那个「关掉黑窗口→后端死→守护进程
+    又拉起一个新的黑窗口」的循环，根因就在这里。
+    """
+    if IS_WINDOWS:
+        p = ROOT / ".venv" / "Scripts" / "pythonw.exe"
+        if p.exists():
+            return p
+    return venv_python()
+
+
 def data_dir() -> Path:
     """用户数据目录（和播放器的断点文件放一起）。"""
     if IS_WINDOWS:
@@ -93,8 +119,9 @@ def log(msg: str) -> None:
     except OSError:
         pass
     try:
-        print(line, flush=True)
-    except OSError:
+        if sys.stdout is not None:  # pythonw 下 sys.stdout 可能是 None
+            print(line, flush=True)
+    except (OSError, ValueError):
         pass
 
 
@@ -141,11 +168,19 @@ _EXIT_HINTS = {
 
 
 def explain_code(rc: int) -> str:
-    """把退出码翻译成人话。"""
+    """把退出码翻译成人话。
+
+    Windows 上 `Popen.returncode` 给的是**无符号** 32 位（0xC000013A →
+    3221225786），而 NTSTATUS 习惯按有符号写（-1073741510）。不归一化的话
+    表里永远查不到，日志就只剩一串看不懂的数字——之前「后端被杀」查不出
+    原因，一半是被这个坑住的。
+    """
+    if IS_WINDOWS and rc >= 0x80000000:
+        rc -= 0x100000000
     if rc in _EXIT_HINTS:
         return _EXIT_HINTS[rc]
     if rc < 0:
-        return f"被信号 {(-rc)} 终止"
+        return f"退出码 0x{rc & 0xFFFFFFFF:08X}（{rc}，被信号/系统终止）"
     return f"退出码 {rc}"
 
 
@@ -156,6 +191,40 @@ def port_open(host: str, port: int, timeout: float = 0.5) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.settimeout(timeout)
         return s.connect_ex((host, port)) == 0
+
+
+def pid_listening(port: int, host: str = "127.0.0.1") -> int | None:
+    """谁占着这个端口（Windows 上问 netstat，不引第三方库）。
+
+    用途：守护进程被硬杀、但 uvicorn 还活着的时候，端口仍然通，
+    光看 PID 文件会以为「没在跑」，于是永远重启不了、也停不掉。
+    """
+    if not IS_WINDOWS:
+        return None
+    try:
+        out = subprocess.run(
+            ["netstat", "-ano", "-p", "TCP"],
+            capture_output=True, text=True, errors="replace", timeout=8,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    want = f"{host}:{port}"
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 5 or parts[0].upper() != "TCP":
+            continue
+        # 本地地址形如 127.0.0.1:8765 / [::1]:8765
+        if not parts[1].endswith(":" + str(port)):
+            continue
+        if not (want in parts[1] or parts[1].startswith("0.0.0.0")):
+            continue
+        if parts[3].upper() != "LISTENING":
+            continue
+        try:
+            return int(parts[4])
+        except ValueError:
+            return None
+    return None
 
 
 def pid_alive(pid: int) -> bool:
@@ -202,16 +271,18 @@ class Backend:
     # -- 子进程 ----------------------------------------------------
     def spawn(self) -> subprocess.Popen:
         cmd = [
-            str(venv_python()), "-m", "uvicorn", "app.main:app",
+            str(quiet_python()), "-m", "uvicorn", "app.main:app",
             "--host", self.host, "--port", str(self.port),
         ]
         env = dict(os.environ, PYTHONUNBUFFERED="1")
         flags = 0
         kwargs: dict = {}
         if IS_WINDOWS:
-            # DETACHED_PROCESS：没有控制台、不会被关窗口带走
+            # CREATE_NO_WINDOW：给一个**隐藏**的控制台（不是继承我们自己的），
+            #   所以关掉任何窗口都带不走它；万一 quiet_python 退回跳板版
+            #   python.exe，这里也能兜住它新建的那个控制台，不会冒窗。
             # CREATE_NEW_PROCESS_GROUP：自己成组，别被 Ctrl+C 误伤
-            flags = 0x00000008 | 0x00000200
+            flags = 0x20000000 | 0x00000200
         else:
             kwargs["start_new_session"] = True
         return subprocess.Popen(
@@ -334,11 +405,13 @@ def cmd_detach(args: argparse.Namespace) -> int:
         print(f"{args.host}:{args.port} 已经在跑了，不用再起一个")
         return 0
 
-    cmd = [str(venv_python()), str(Path(__file__).resolve()), "--watch",
+    cmd = [str(quiet_python()), str(Path(__file__).resolve()), "--watch",
            "--host", args.host, "--port", str(args.port)]
     kwargs: dict = {}
     if IS_WINDOWS:
-        kwargs["creationflags"] = 0x00000008 | 0x00000200  # DETACHED | NEW_PROCESS_GROUP
+        # CREATE_NO_WINDOW | NEW_PROCESS_GROUP：给守护进程一个隐藏控制台，
+        # 双击/关窗口都不会把它带走（见 quiet_python 的实测表）
+        kwargs["creationflags"] = 0x20000000 | 0x00000200
     else:
         kwargs["start_new_session"] = True
     with open(os.devnull, "rb") as devnull:
@@ -357,28 +430,41 @@ def cmd_detach(args: argparse.Namespace) -> int:
     return 1
 
 
-def cmd_stop(_args: argparse.Namespace) -> int:
-    if not PID_FILE.exists():
-        print("没有守护进程在跑")
-        return 0
-    try:
-        pid = int(PID_FILE.read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
-        print("PID 文件坏了，删掉它就行")
-        return 1
-    if not pid_alive(pid):
-        print(f"守护进程 {pid} 已经不在了")
+def cmd_stop(args: argparse.Namespace) -> int:
+    pid = None
+    if PID_FILE.exists():
         try:
-            PID_FILE.unlink()
-        except OSError:
-            pass
-        return 0
-    print(f"停掉守护进程 {pid}（连它带的后端一起）")
-    kill_tree(pid)
+            pid = int(PID_FILE.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            print("PID 文件坏了，按端口找后端")
+    if pid is not None:
+        if pid_alive(pid):
+            print(f"停掉守护进程 {pid}（连它带的后端一起）")
+            kill_tree(pid)
+        else:
+            print(f"守护进程 {pid} 已经不在了")
+    else:
+        print("没有守护进程记录")
     try:
         PID_FILE.unlink()
     except OSError:
         pass
+
+    # 守护进程被硬杀、uvicorn 还活着时会这样：PID 文件没了但端口仍然通。
+    # 只按 PID 文件停就会留下一只占着端口的进程，之后既起不来也停不掉。
+    if port_open(args.host, args.port):
+        port_pid = pid_listening(args.port, args.host)
+        if port_pid is not None and pid_alive(port_pid):
+            print(f"后端还在跑（pid={port_pid}），一起停掉")
+            kill_tree(port_pid)
+            for _ in range(20):
+                if not port_open(args.host, args.port):
+                    break
+                time.sleep(0.5)
+        if port_open(args.host, args.port):
+            print(f"端口 {args.port} 仍被占用，可能不是本项目的进程，请手动确认")
+            return 1
+    print(f"后端已停，{args.host}:{args.port} 已释放")
     return 0
 
 
@@ -391,7 +477,11 @@ def cmd_status(args: argparse.Namespace) -> int:
             pid = None
     alive = pid is not None and pid_alive(pid)
     print(f"守护进程：{'在跑 pid=' + str(pid) if alive else '没在跑'}")
-    print(f"后端端口 {args.host}:{args.port}：{'通' if port_open(args.host, args.port) else '不通'}")
+    open_ = port_open(args.host, args.port)
+    owner = pid_listening(args.port, args.host) if open_ else None
+    print(f"后端端口 {args.host}:{args.port}：{'通' + (f'（pid={owner}）' if owner else '') if open_ else '不通'}")
+    if open_ and not alive:
+        print("  注意：守护进程不在，但端口还通——uvicorn 成了孤儿，用 --stop 收掉")
     print(f"日志：{LOG_FILE}")
     return 0
 

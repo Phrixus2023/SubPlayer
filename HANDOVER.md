@@ -147,8 +147,9 @@ MCP      = 接口标准    --mcp，标准 JSON-RPC 2.0（stdio）
 cd D:\Work\OpenCodeProject\subtrans
 .venv\Scripts\python.exe scripts\run_backend.py --detach    # 放到后台托管
 .venv\Scripts\python.exe scripts\run_backend.py --status    # 看状态
-.venv\Scripts\python.exe scripts\run_backend.py --stop      # 停掉（连后端一起）
+.venv\Scripts\python.exe scripts\run_backend.py --stop      # 停掉（连后端一起，含孤儿）
 # 日志：logs/backend.log（实时逐行，带时间戳；进程死了会记退出码和存活时长）
+# 后台进程走 pythonw：用 python.exe 会因为 venv 跳板重建控制台，见第六节第 11 条
 
 # Rust 播放器
 cd D:\Work\OpenCodeProject\subtrans\rust\player
@@ -228,6 +229,15 @@ timeout_ms  = 30000
 9. **写 .ps1 脚本给 PowerShell 5.1 跑**：要么纯 ASCII，要么带 BOM，否则中文直接解析失败。
 10. **后端 stdout 是块缓冲的** —— 进程被硬杀时缓冲区一起没了，日志里什么都看不到，
     看着像「自己退出了」。这就是后端守护脚本存在的理由。
+11. **后台进程别用 `.venv\Scripts\python.exe`**。uv 建的 venv 里它是跳板，会再拉一层
+    真实解释器，而那一层**会新建控制台窗口**——即使父进程用了 `DETACHED_PROCESS`。
+    症状就是「关掉一个黑窗→后端死→守护进程立刻拉起→又冒一个黑窗」，看着像幽灵重启。
+    实测（`GetConsoleWindow()`）：venv `python.exe` 有窗口、真实解释器无、venv
+    `pythonw.exe` 无。所以一律 `quiet_python()` → `pythonw.exe` + `CREATE_NO_WINDOW`。
+12. **`Popen.returncode` 在 Windows 是无符号的**：0xC000013A 给的是 3221225786，
+    而习惯上写成 -1073741510。查表前要归一化，否则日志只剩一串数字，等于没写。
+13. **守护进程被硬杀时 uvicorn 会成为孤儿**（PID 文件已删、端口还通），之后既起不来
+    也停不掉。`--stop` 现在会按端口把孤儿一起收掉，`--status` 也会提示。
 
 ### 环境 / 工具
 

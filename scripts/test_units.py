@@ -674,6 +674,26 @@ fs.writeFileSync(process.argv[4], JSON.stringify(out));
 '''
 
 _node = _shutil.which("node")
+
+# ---- 后端守护：后台进程必须真无窗口（否则关掉黑窗→后端死→又冒一个） ----
+import importlib.util as _ilu  # noqa: E402
+
+_rb_spec = _ilu.spec_from_file_location(
+    "run_backend", Path(__file__).resolve().parent / "run_backend.py")
+_rb = _ilu.module_from_spec(_rb_spec)
+_rb_spec.loader.exec_module(_rb)
+
+_qp = _rb.quiet_python()
+ok("守护进程用的是 venv 里的解释器", _qp.exists(), str(_qp))
+if _rb.IS_WINDOWS:
+    ok("后台进程走 pythonw（不会自己开控制台）", _qp.name.lower() == "pythonw.exe", _qp.name)
+ok("后台进程不用带控制台的 python.exe", _qp.name.lower() != "python.exe", _qp.name)
+# Popen 在 Windows 给的是无符号 32 位；0xC000013A 得能翻译成人话
+ok("退出码 3221225786 能读懂", "Ctrl+C" in _rb.explain_code(3221225786),
+   _rb.explain_code(3221225786))
+ok("有符号写法也一样", "Ctrl+C" in _rb.explain_code(-1073741510))
+ok("正常退出码不误判", _rb.explain_code(0) == "正常退出", _rb.explain_code(0))
+
 _src = _find_js_source()
 _style_src = _style_js_source()
 if not _src or not _style_src:
