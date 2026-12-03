@@ -5,6 +5,7 @@ import logging
 import os
 import time
 from logging.handlers import RotatingFileHandler
+from typing import Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, Response
@@ -13,9 +14,9 @@ from pydantic import BaseModel, ConfigDict
 from . import jobs as jobs_mod
 from .jobs import cue_index_at, near_index_at
 from .subtitles import (
-    apply_offset, build_ass, build_srt, get_style, layout_segments,
-    load_style_file, reset_style, save_style_file, segments_sig, style_rev,
-    update_style,
+    FORMAT_META, apply_offset, build_ass, build_subtitle, get_style,
+    layout_segments, load_style_file, reset_style, save_style_file,
+    segments_sig, style_rev, update_style,
 )
 from .translator import LANG_NAMES, get_server
 
@@ -112,7 +113,9 @@ class TranslateReq(BaseModel):
 
 class SubtitleReq(BaseModel):
     kind: str = "bilingual"        # source | target | bilingual
-    fmt: str = "ass"               # srt | ass
+    # 可选值见 subtitles.FORMAT_META（ass/srt/vtt/ttml/json/md）。
+    # 用 Literal 而不是自由字符串：写错格式给 422，比静默回落成 ASS 好排查
+    fmt: Literal["ass", "srt", "vtt", "ttml", "json", "md"] = "ass"
     segments: list[SegmentIn] | None = None
 
 
@@ -155,19 +158,14 @@ def _get_job_or_404(job_id: str):
 
 def _subtitle_response(job, segments: list[dict], kind: str, fmt: str) -> Response:
     kind = kind if kind in ("source", "target", "bilingual") else "bilingual"
-    if fmt == "ass":
-        content = build_ass(segments, mode=kind)
-        media = "text/x-ssa; charset=utf-8"
-        ext = "ass"
-    else:
-        content = build_srt(segments, mode=kind)
-        media = "application/x-subrip; charset=utf-8"
-        ext = "srt"
+    fmt = fmt if fmt in FORMAT_META else "ass"
+    ext, media, bom = FORMAT_META[fmt]
+    content = build_subtitle(segments, mode=kind, fmt=fmt)
     stem = os.path.splitext(job.source_name)[0]
     suffix = {"source": ".src", "target": ".tgt", "bilingual": ".zh"}[kind]
     filename = f"{stem}{suffix}.{ext}"
     return Response(
-        content=content.encode("utf-8-sig"),
+        content=content.encode("utf-8-sig" if bom else "utf-8"),
         media_type=media,
         headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
     )

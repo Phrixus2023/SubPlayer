@@ -10,8 +10,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.subtitles import (  # noqa: E402
-    STYLE_DEFAULTS, ass_time, build_ass, build_srt, get_style, reset_style,
-    srt_time, update_style, wrap_text,
+    EXPORT_FORMATS, FORMAT_META, STYLE_DEFAULTS, ass_time, build_ass,
+    build_json, build_markdown, build_srt, build_subtitle, build_ttml,
+    build_vtt, get_style, reset_style, srt_time, update_style, vtt_time,
+    wrap_text,
 )
 
 # 本机存过自定义样式时，测试要的是默认值那套断言：先复位（只改进程内存，不落盘）
@@ -29,6 +31,15 @@ def ok(name: str, cond: bool, detail: str = "") -> None:
         raise AssertionError(f"{name}: {detail}")
     PASS += 1
     print(f"  ok  {name}")
+
+
+def _raises(fn) -> bool:
+    """跑一下，有没有抛异常（要断言「该报错的地方真的报错」）。"""
+    try:
+        fn()
+    except Exception:  # noqa: BLE001
+        return True
+    return False
 
 
 # ---- 时间格式 ----
@@ -57,6 +68,70 @@ ass = build_ass([{"start": 1.0, "end": 2.0, "text": "{x}Hi", "translation": "你
 ok("ASS 译文在上", "Dialogue: 0,0:00:01.00,0:00:02.00,Main,,0,0,0,,你好\\N{\\rSub}(x)Hi" in ass, ass)
 ok("ASS 花括号消毒", "{x}" not in ass and "(x)" in ass)
 ok("ASS 港片字号", "Style: Main,Microsoft YaHei,36," in ass and "Style: Sub,Microsoft YaHei,30," in ass)
+
+# ---- VTT：浏览器 <track> 直读，时间用点号 ----
+ok("vtt_time 用点号毫秒", vtt_time(3661.5) == "01:01:01.500")
+vtt = build_vtt(segs, mode="bilingual")
+ok("VTT 头", vtt.startswith("WEBVTT\n\n"), vtt)
+ok("VTT 时间轴", "00:00:01.000 --> 00:00:02.000" in vtt, vtt)
+ok("VTT 双语顺序", "你好\nHello" in vtt, vtt)
+# 文本里的 --> 会把 cue 截断，行内空行会拆成两个 cue
+vtt_bad = build_vtt([{"start": 0, "end": 1, "text": "a --> b\n\nc", "translation": ""}])
+# 前 3 行是 WEBVTT 头 + 空行 + 时间轴，正文从第 4 行开始
+body = "\n".join(vtt_bad.split("\n")[3:])
+ok("VTT 挡掉正文里的 -->", "-->" not in body, vtt_bad)
+ok("VTT 不留空行", "\n\n" not in body.strip("\n"), vtt_bad)
+ok("VTT 不消毒花括号", "{" in build_vtt([{"start": 0, "end": 1, "text": "{x}", "translation": ""}]))
+
+# ---- TTML：最小骨架 + XML 转义 ----
+ttml = build_ttml([{"start": 1.0, "end": 2.5, "text": "a<b>&c", "translation": "你好"}],
+                  mode="bilingual", lang="ja")
+ok("TTML 根元素", 'xmlns="http://www.w3.org/ns/ttml"' in ttml and 'xml:lang="ja"' in ttml, ttml)
+ok("TTML 时间与双语",
+   'begin="00:00:01.000" end="00:00:02.500">你好<br/>a&lt;b&gt;&amp;c</p>' in ttml, ttml)
+ok("TTML 不留未转义的尖括号", "<b>" not in ttml)
+
+# ---- JSON：给程序用，原文本不折行不消毒 ----
+js = build_json([{"start": 1.0004, "end": 2.5, "text": "a{b}", "translation": "你好"}], mode="bilingual")
+import json as _json  # noqa: E402
+
+doc = _json.loads(js)
+ok("JSON 结构", doc["version"] == 1 and doc["mode"] == "bilingual" and len(doc["segments"]) == 1)
+ok("JSON 时间取三位小数", doc["segments"][0]["start"] == 1.0)
+ok("JSON 保留原始花括号", doc["segments"][0]["text"] == "a{b}")
+ok("JSON 原文模式不带译文字段", "translation" not in _json.loads(build_json(segs, mode="source"))["segments"][0])
+ok("JSON 译文模式不带原文字段", "text" not in _json.loads(build_json(segs, mode="target"))["segments"][0])
+
+# ---- Markdown：审校表格 ----
+md = build_markdown([{"start": 1.0, "end": 2.0, "text": "a|b", "translation": "你好"}])
+ok("MD 表头", md.startswith("| # | 时间 | 原文 | 译文 |"), md)
+ok("MD 竖线转义", "a\\|b" in md, md)
+ok("MD 时间列", "00:00:01.000 – 00:00:02.000" in md, md)
+ok("MD 原文模式只有一列正文",
+   build_markdown(segs, mode="source").splitlines()[0] == "| # | 时间 | 原文 |")
+
+# ---- 格式总表：扩展名/MIME/BOM 只有一处定义 ----
+ok("格式清单", set(EXPORT_FORMATS) == {"ass", "srt", "vtt", "ttml", "json", "md"})
+ok("BOM 只给 ASS/SRT", [f for f in EXPORT_FORMATS if FORMAT_META[f][2]] == ["ass", "srt"])
+ok("build_subtitle 走对应格式", build_subtitle(segs, "bilingual", "vtt").startswith("WEBVTT"))
+ok("build_subtitle 认不出的格式要报错", _raises(lambda: build_subtitle(segs, "bilingual", "docx")))
+
+# ---- 下载接口：扩展名 / MIME / BOM 全按 FORMAT_META 走 ----
+from app import main as _main  # noqa: E402
+
+
+class _FakeJob:
+    source_name = "demo.mp4"
+
+
+for _fmt in EXPORT_FORMATS:
+    _r = _main._subtitle_response(_FakeJob(), segs, "bilingual", _fmt)
+    _ext, _mime, _bom = FORMAT_META[_fmt]
+    ok(f"下载 {_fmt}：扩展名", _r.headers["content-disposition"].endswith(f"demo.zh.{_ext}"),
+       _r.headers["content-disposition"])
+    ok(f"下载 {_fmt}：MIME", _r.media_type == _mime, _r.media_type)
+    ok(f"下载 {_fmt}：BOM {'有' if _bom else '无'}",
+       (_r.body[:3] == b"\xef\xbb\xbf") == _bom)
 
 # ---- 字幕样式：唯一真源，改了导出和播放器一起变 ----
 ok("样式默认值", get_style() == STYLE_DEFAULTS, get_style())

@@ -1,4 +1,4 @@
-"""字幕格式化：SRT / ASS 输出 + 播放器排版。
+"""字幕格式化：ASS / SRT / VTT / TTML / JSON / Markdown 输出 + 播放器排版。
 
 双语顺序统一为「译文在上、原文在下」，中文用户看到的就是中文在上、外语在下。
 
@@ -6,6 +6,14 @@ ASS 走港片路线：字号小、描边细、贴底边，尽量不占画面。
 **所有样式参数只在 STYLE_DEFAULTS 里定义一次**：ASS 导出、网页播放器的
 字幕叠加层（GET /api/subtitle-style）、Rust 播放器（拉 ASS 流）都从这儿取，
 断句则统一复用 layout_segments()，保证「屏幕上看到的」和「导出的 ASS」一致。
+
+六种格式的分工（别凭喜好加，各有各的用处）：
+- ASS：带样式，播放器/压制用；
+- SRT：兼容性兜底，什么都能读；
+- VTT：网页 `<track>` 直读，浏览器内嵌字幕唯一选项；
+- TTML：广播电视/流媒体（IMSC）交换用；
+- JSON：给脚本和下游程序，**保留原始文本不折行**；
+- Markdown：给人看、给人改，表格形式对照审校。
 """
 from __future__ import annotations
 
@@ -196,15 +204,22 @@ def wrap_body(body: str, limit: int | None = None) -> str:
     return "\n".join(wrap_text(line, limit) for line in body.split("\n"))
 
 
-def layout_segment(seg: dict, mode: str = "bilingual") -> dict:
+def layout_segment(seg: dict, mode: str = "bilingual", brace_escape: bool = True) -> dict:
     """把一条字幕排成「主行 + 副行」。
 
     双语顺序统一为译文在上、原文在下；断句走同一套行宽规则。
     ASS 生成、SRT 生成、播放器渲染都从这里取结果——排版纪律只定义一次，
     不会出现「导出的 ASS 是一种折行、播放器里是另一种」。
+
+    brace_escape 只管 ASS：`{` `}` 在 ASS 里是覆盖标签的定界符，必须换掉，
+    否则一句台词能把整份字幕的样式改掉。VTT/TTML 这些格式里花括号是普通
+    字符，跟着换会把用户的原文改错，所以它们传 False。
     """
-    src = (seg.get("text") or "").strip().replace("{", "(").replace("}", ")")
-    tgt = (seg.get("translation") or "").strip().replace("{", "(").replace("}", ")")
+    src = (seg.get("text") or "").strip()
+    tgt = (seg.get("translation") or "").strip()
+    if brace_escape:
+        src = src.replace("{", "(").replace("}", ")")
+        tgt = tgt.replace("{", "(").replace("}", ")")
     if mode == "target":
         main, sub = _wrap_by_script(tgt or src), ""
     elif mode == "bilingual" and tgt:
@@ -276,6 +291,144 @@ def build_srt(segments: list[dict], mode: str = "bilingual") -> str:
     return "\n".join(out)
 
 
+def vtt_time(sec: float) -> str:
+    """WebVTT 的时间戳：毫秒用点号，和 SRT 的逗号不一样（浏览器只吃这个）。"""
+    if sec < 0:
+        sec = 0
+    ms = int(round(sec * 1000))
+    h, ms = divmod(ms, 3600_000)
+    m, ms = divmod(ms, 60_000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d}.{ms:03d}"
+
+
+ttml_time = vtt_time
+
+
+def _vtt_escape(text: str) -> str:
+    """VTT 文本体的转义。
+
+    除了 `&` `<` `>` 这三个实体，还要挡掉两种能把文件搞坏的东西：
+    行内的 `-->`（会被当成新的时间轴）和空行（会把一个 cue 断成两个）。
+    先把 `>` 换成 `&gt;`，`-->` 就自然消失了，不用单独处理。
+    """
+    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return re.sub(r"\n\s*\n+", "\n", text)
+
+
+def _xml_escape(text: str) -> str:
+    return (
+        text.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+        .replace("'", "&apos;")
+    )
+
+
+def build_vtt(segments: list[dict], mode: str = "bilingual") -> str:
+    """WebVTT：浏览器 `<track src="x.vtt">` 直接吃，网页内嵌字幕的唯一选择。
+
+    双语和 SRT 一致（译文在上、原文在下），同一 cue 里换行。
+    不写 cue 编号：编号只是给人调试用的，省略掉下游播放器也不会挑食。
+    """
+    out = ["WEBVTT", ""]
+    for seg in segments:
+        lay = layout_segment(seg, mode, brace_escape=False)
+        body = lay["main"] + ("\n" + lay["sub"] if lay["sub"] else "")
+        out.append(f"{vtt_time(lay['start'])} --> {vtt_time(lay['end'])}")
+        out.append(_vtt_escape(body))
+        out.append("")
+    return "\n".join(out)
+
+
+def build_ttml(segments: list[dict], mode: str = "bilingual", lang: str = "") -> str:
+    """TTML（IMSC 风格）：广电/流媒体交换格式。
+
+    只出最小骨架——`<p>` + `<br/>`，不带 styling/region。样式各家平台
+    自己定，硬塞一套 region 反而会被判成不合规。
+    """
+    lang_attr = f' xml:lang="{_xml_escape(lang)}"' if lang else ""
+    lines = []
+    for seg in segments:
+        lay = layout_segment(seg, mode, brace_escape=False)
+        body = _xml_escape(lay["main"])
+        if lay["sub"]:
+            body += "<br/>" + _xml_escape(lay["sub"])
+        lines.append(
+            f'      <p begin="{ttml_time(lay["start"])}" '
+            f'end="{ttml_time(lay["end"])}">{body}</p>'
+        )
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        f'<tt xmlns="http://www.w3.org/ns/ttml"{lang_attr}>\n'
+        "  <body>\n"
+        "    <div>\n" + "\n".join(lines) + "\n"
+        "    </div>\n"
+        "  </body>\n"
+        "</tt>\n"
+    )
+
+
+def build_json(segments: list[dict], mode: str = "bilingual") -> str:
+    """给程序用的 JSON：**原始文本，不折行、不消毒**。
+
+    电影字幕的换行是为了在屏幕上好看，对下游是纯噪音；脚本要的是
+    「一句一条，时间精确到毫秒」。按 mode 决定带哪些字段，结构保持稳定。
+    """
+    want_text = mode in ("source", "bilingual")
+    want_tr = mode in ("target", "bilingual")
+    items = []
+    for i, seg in enumerate(segments, 1):
+        item = {
+            "index": i,
+            "start": round(float(seg.get("start") or 0.0), 3),
+            "end": round(float(seg.get("end") or 0.0), 3),
+        }
+        if want_text:
+            item["text"] = seg.get("text") or ""
+        if want_tr:
+            item["translation"] = seg.get("translation") or ""
+        items.append(item)
+    return json.dumps(
+        {"version": 1, "mode": mode, "segments": items},
+        ensure_ascii=False,
+        indent=2,
+    ) + "\n"
+
+
+def _md_cell(text: str) -> str:
+    """表格单元格：转义 HTML/竖线，换行在 Markdown 表格里只能用 <br>。
+
+    先转义再拼 `<br>`，否则自己加的那个标签也会被转掉。
+    """
+    t = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return t.replace("|", "\\|").replace("\n", "<br>").strip()
+
+
+def build_markdown(segments: list[dict], mode: str = "bilingual") -> str:
+    """Markdown 表格：给人对照审校用（导出、贴進 issue、交给译者改）。"""
+    cols = ["#", "时间"]
+    if mode in ("source", "bilingual"):
+        cols.append("原文")
+    if mode in ("target", "bilingual"):
+        cols.append("译文")
+    rows = [
+        "| " + " | ".join(cols) + " |",
+        "|" + "|".join(" --- " for _ in cols) + "|",
+    ]
+    for i, seg in enumerate(segments, 1):
+        start = float(seg.get("start") or 0.0)
+        end = float(seg.get("end") or 0.0)
+        cells = [str(i), f"{vtt_time(start)} – {vtt_time(end)}"]
+        if mode in ("source", "bilingual"):
+            cells.append(_md_cell(seg.get("text") or ""))
+        if mode in ("target", "bilingual"):
+            cells.append(_md_cell(seg.get("translation") or ""))
+        rows.append("| " + " | ".join(cells) + " |")
+    return "\n".join(rows) + "\n"
+
+
 def _wrap_by_script(text: str) -> str:
     """按语种选行宽折行（中日韩 30 字 / 西文 70 字，最多两行）。
 
@@ -329,3 +482,40 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             f"Dialogue: 0,{ass_time(lay['start'])},{ass_time(lay['end'])},Main,,0,0,0,,{body}"
         )
     return header + "\n".join(lines) + "\n"
+
+
+# ---------- 导出格式总表 ----------
+#
+# 扩展名 / MIME / 是否带 BOM 只在这里写一次：下载接口和「存到视频同目录」
+# 都查这张表，免得两边各写一遍、加格式时漏掉一处。
+#
+# BOM 只给 ASS 和 SRT：Windows 上的老播放器（PotPlayer 等）靠 BOM 判 UTF-8，
+# 少了会显示成乱码。VTT / TTML / JSON / Markdown 反过来——BOM 会让
+# 浏览器的 `<track>` 和 JSON 解析器把开头几个字节当成内容。
+FORMAT_META: dict[str, tuple[str, str, bool]] = {
+    "ass": ("ass", "text/x-ssa; charset=utf-8", True),
+    "srt": ("srt", "application/x-subrip; charset=utf-8", True),
+    "vtt": ("vtt", "text/vtt; charset=utf-8", False),
+    "ttml": ("ttml", "application/ttml+xml; charset=utf-8", False),
+    "json": ("json", "application/json; charset=utf-8", False),
+    "md": ("md", "text/markdown; charset=utf-8", False),
+}
+
+EXPORT_FORMATS = tuple(FORMAT_META)
+
+
+def build_subtitle(segments: list[dict], mode: str = "bilingual", fmt: str = "ass") -> str:
+    """按格式生成字幕正文。未知格式抛 ValueError（接口层应提前挡掉）。"""
+    builders = {
+        "ass": build_ass,
+        "srt": build_srt,
+        "vtt": build_vtt,
+        "ttml": build_ttml,
+        "json": build_json,
+        "md": build_markdown,
+    }
+    try:
+        fn = builders[fmt]
+    except KeyError:
+        raise ValueError(f"不支持的格式：{fmt}") from None
+    return fn(segments, mode)

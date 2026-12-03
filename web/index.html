@@ -60,8 +60,12 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .minibtn{padding:2px 12px;font-size:12px;background:#232833}
 .result{margin-top:16px}
 .result-head{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-bottom:12px}
-.exports{display:flex;gap:8px;flex-wrap:wrap}
+.exports{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .exports button{padding:8px 12px;font-size:12px;background:#232833}
+/* 导出格式：小字标签 + 下拉，跟三个内容按钮并排成一组 */
+.expfmt{display:flex;align-items:center;gap:6px;font-size:12px;color:#8b93a3;white-space:nowrap}
+.expfmt select{padding:7px 8px;font-size:12px;background:#232833;color:inherit;
+  border:1px solid var(--line);border-radius:8px}
 /* 字幕查找 / 批量替换 */
 .findbar{display:flex;flex-direction:column;gap:8px;padding:10px 12px;margin-bottom:10px;
   background:var(--panel2);border:1px solid var(--line);border-radius:10px}
@@ -269,12 +273,19 @@ td.t:hover{color:var(--accent)}
         <div class="meta" id="resMeta"></div>
       </div>
       <div class="exports">
-        <button data-export="bilingual" data-fmt="srt">双语 SRT</button>
-        <button data-export="target" data-fmt="srt">译文 SRT</button>
-        <button data-export="source" data-fmt="srt">原文 SRT</button>
-        <button data-export="bilingual" data-fmt="ass">双语 ASS</button>
-        <button data-export="target" data-fmt="ass">译文 ASS</button>
-        <button data-export="source" data-fmt="ass">原文 ASS</button>
+        <label class="expfmt">导出格式
+          <select id="expFmt">
+            <option value="ass" selected>ASS（带样式）</option>
+            <option value="srt">SRT（兼容最好）</option>
+            <option value="vtt">VTT（网页播放器）</option>
+            <option value="ttml">TTML（广电/流媒体）</option>
+            <option value="json">JSON（给程序）</option>
+            <option value="md">Markdown（审校表格）</option>
+          </select>
+        </label>
+        <button data-export="bilingual">双语</button>
+        <button data-export="target">译文</button>
+        <button data-export="source">原文</button>
         <button id="saveVideo" class="primary">存到视频同目录</button>
       </div>
     </div>
@@ -887,6 +898,9 @@ $("repOne").addEventListener("click", () => doReplace(true));
 $("repAll").addEventListener("click", () => doReplace(false));
 
 // ---------- 导出（统一走后端，编辑内容随请求带上） ----------
+// 内容口径（双语/译文/原文）由结果区那三个按钮决定，格式由下拉决定；
+// 「存到视频同目录」复用同一套选择，不做第二套记忆。
+let expKind = "bilingual";
 async function exportSub(kind, fmt) {
   if (!S.jobId || !S.segments.length) return toast("还没有结果");
   try {
@@ -909,11 +923,16 @@ async function exportSub(kind, fmt) {
   } catch (e) { toast("导出失败：" + e.message); }
 }
 document.querySelectorAll("[data-export]").forEach(b => {
-  b.addEventListener("click", () => exportSub(b.dataset.export, b.dataset.fmt));
+  b.addEventListener("click", () => {
+    // 顺手记下内容口径：「存到视频同目录」跟着它走，免得两处各选各的
+    expKind = b.dataset.export;
+    exportSub(expKind, $("expFmt").value);
+  });
 });
 $("saveVideo").addEventListener("click", async () => {
   if (!S.jobId || !S.segments.length) return toast("还没有结果");
-  const [kind, fmt] = fmtPair();
+  const kind = expKind;
+  const fmt = $("expFmt").value;
   try {
     const r = await fetch(`/api/jobs/${S.jobId}/save`, {
       method: "POST", headers: { "Content-Type": "application/json" },

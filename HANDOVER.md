@@ -54,6 +54,9 @@
 | M11 | 字幕表里查找 / 批量替换 | `find.rs` 只有字面量匹配（不引 crate，不写正则引擎）；Ctrl+F 开栏、Enter/Shift+Enter 跳、只看匹配（正在编辑的行不消失）、替换本条/全部替换。命中行淡蓝底、当前处左侧 3px 蓝边 |
 | M12 | 字幕样式一份真源 | 样式从 `app/subtitles.py:STYLE_DEFAULTS` 单点定义，`GET/PUT /api/subtitle-style` 下发并落盘 `work/subtitle_style.json`；网页播放器去掉自写常量，改为从接口取（样式面板可调主/副行字号、描边、贴底）；ASS 的 ETag 带样式版本号，改完样式 Rust 播放器 2 秒内热重载 |
 | M13 | 原生样式滑杆 + 按行微调 | 顶栏「样式」展开四个滑杆（主行/副行/描边/贴底）+ 恢复默认，停手 400ms PUT 回后端；`caps.rs` 加 `subtitle_style` 命令（无参读、有参写），AI 也能调。字幕表每行时间两侧加「−/+」整句平移 0.1 秒、`Alt+←/→` 调选中行；`nudge` 保持时长与起点有序，走原有 800ms 防抖落盘。ASS 的 ETag 补了**内容签名**，改字/改时间都会让播放器热重载（此前只改文本会一直 304） |
+| M14 | 纯音频也能看字幕 | `Engine::video_stream()` 读 `track-list` 判有无视频轨（不看 `vid`——那是选项值），连续两次才切换（FileLoaded 瞬间 track-list 可能还空）；无画面时视频区变「字幕舞台」，egui 自绘双语当前句，句子空隙不画东西；`--legacy-video` 下把 mpv 子窗口 `SW_HIDE` 掉 |
+| M15 | 时间两端可拖 | 时间列拆成「起点 → 终点」两个 62px 把手，拖动改单端（50pt=1 秒，Shift 精细十倍）；`drag_edge` 只夹紧三条底线：起点不越过上一句起点、不越过自己终点（留 0.05s）、终点不越过下一句终点（允许句间重叠）；拖动每帧只 `note_time_edit` 不重扫查找 |
+| M16 | 导出格式扩到六种 | ASS / SRT / VTT / TTML / JSON / Markdown × 原文/译文/双语。`FORMAT_META` 一处定义扩展名/MIME/BOM；VTT 挡 `-->` 与空行、TTML 转义 XML、JSON 不折行不消毒、MD 出审校表格；网页导出改「格式下拉 + 三个内容按钮」 |
 
 ### AI 接入的三层模型（**这是这个项目的设计核心，务必理解**）
 
@@ -82,14 +85,14 @@ MCP      = 接口标准    --mcp，标准 JSON-RPC 2.0（stdio）
 |---|---|---|
 | `caps.rs` | 1234 | **能力表 + 分发**（`COMMANDS` / `manifest()` / `tool_json()` / `run()`）。改命令先看这里 |
 | `main.rs` | 2199 | `PlayerApp` 状态机、`parse_args`、事件循环、`create_gui`、`teardown()` 析构顺序。启动侧还有：`hide_own_console()`（双击时藏掉独占的控制台）、`report_fatal()`（失败弹窗 + 落 `player-error.log`）、`last_job.txt`（双击续上次任务） |
-| `table.rs` | 603 | 字幕表：载入/防抖落盘、查找、**按行微调（`nudge`）** |
+| `table.rs` | 744 | 字幕表：载入/防抖落盘、查找、**按行微调（`nudge` 整句平移 / `drag_edge` 单端伸缩）** |
 | `style.rs` | 194 | 字幕样式：从后端读写 `/api/subtitle-style`（唯一真源在后端） |
 | `json.rs` | 477 | 手写迷你 JSON（`Value` / `parse` / `to_json`），**解析前剥 BOM** |
 | `engine.rs` | 371 | `Engine` trait + `MpvEngine`。⚠️ 字段声明顺序有讲究，见第六节 |
 | `subs.rs` | 445 | 字幕解析：`parse_ass` / `parse_srt` / `parse_vtt`；`cue_at` / `cue_index_at` |
 | `positions.rs` | 395 | 断点记忆（`%APPDATA%\subtrans\positions.json`） |
 | `workbench.rs` | 392 | 工作台联动（HTTP 用 absolute-form） |
-| `ui.rs` | 1338 | egui 界面：顶栏、控制栏、字幕表、查找栏、样式面板。只管摆放，**颜色/圆角/间距在 `theme.rs`**。`TOPBAR_H` 40、`CONTROLS_H` 74 都是算出来的（8+8 内边距 + 20 进度条 + 6 间距 + 30 按钮行），加控件要同步改 |
+| `ui.rs` | 1740 | egui 界面：顶栏、控制栏、字幕表、查找栏、样式面板、纯音频字幕舞台。只管摆放，**颜色/圆角/间距在 `theme.rs`**。`TOPBAR_H` 40、`CONTROLS_H` 74 都是算出来的（8+8 内边距 + 20 进度条 + 6 间距 + 30 按钮行），加控件要同步改 |
 | `theme.rs` | 308 | 主题：调色板、`Visuals`/`Spacing`/`TextStyle`、胶囊标签、次级/主按钮、卡片、1px 分隔线 |
 | `http.rs` | 305 | 手写 HTTP 客户端（无 reqwest/tokio），GET/POST/PUT |
 | `mpv/` | 557 | FFI 封装：`mod.rs`（动态加载）、`render.rs`（render API）、`ffi.rs` |
@@ -107,7 +110,7 @@ MCP      = 接口标准    --mcp，标准 JSON-RPC 2.0（stdio）
 | `main.py` | 594 | FastAPI 路由：`/api/jobs`、`/state`、`/playback`、`/seek`、`/offset`、`/proxy`、`/translate`、`/export`、`/save`、`/layout`、`/subtitles.ass`、`/api/subtitle-style`、`/api/media/{id}` |
 | `translator.py` | 366 | 翻译侧 llama-server 托管、显存调度 |
 | `asr_ext.py` | 316 | 识别侧 qwen3-asr 托管 |
-| `subtitles.py` | 310 | **字幕排版 + 样式真源**：`STYLE_DEFAULTS` 一处定义字号/描边/贴底/断句，ASS 导出、网页叠加层、Rust 播放器共用；译文在上原文在下 |
+| `subtitles.py` | 521 | **字幕排版 + 样式真源 + 六种导出格式**：`STYLE_DEFAULTS` 一处定义字号/描边/贴底/断句，`FORMAT_META` 一处定义扩展名/MIME/BOM；ASS 导出、网页叠加层、Rust 播放器共用同一套排版；译文在上原文在下 |
 | `pickers.py` | 65 | 模型/引擎路径探测 |
 | `textclean.py` | 48 | 文本清洗 |
 
@@ -264,7 +267,13 @@ timeout_ms  = 30000
   定义一次，`GET/PUT /api/subtitle-style` 下发、存 `work/subtitle_style.json`；网页播放器
   「样式」按钮里可调主/副行字号、描边、贴底，拖动即时上屏、停手 350ms 落盘；ASS 的 ETag
   带样式版本号，所以 Rust 播放器不用改代码就能跟着变；原生滑杆见 M13。
-- **导出格式扩展** —— 现在只有 ass/srt × source/target/bilingual，可加 VTT / TTML / JSON / Markdown
+- ~~**导出格式扩展**~~ **已完成（M16）**：ASS / SRT / VTT / TTML / JSON / Markdown
+  六种 × source/target/bilingual。格式元信息（扩展名 / MIME / 要不要 BOM）只在
+  `subtitles.FORMAT_META` 写一次，下载接口和「存到视频同目录」都查这张表。
+  **BOM 只给 ASS/SRT**（老播放器靠它认 UTF-8），VTT/TTML/JSON/MD 带上会害了
+  浏览器 `<track>` 和 JSON 解析器。JSON 不折行不消毒（给程序），VTT/TTML 也不做
+  ASS 那套花括号替换（那是 ASS 的转义规则，套到别的格式会把原文改错）。
+  网页端导出从 6 个按钮改成「格式下拉 + 双语/译文/原文 三个按钮」。
 
 ### P2 · Rust 播放器功能
 

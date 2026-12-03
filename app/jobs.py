@@ -56,7 +56,7 @@ class Job:
     asr_engine: str = "qwen3"      # qwen3 | whisper | parakeet
     auto_save: bool = True
     save_kind: str = "bilingual"   # source | target | bilingual（翻译阶段生效）
-    save_fmt: str = "ass"          # srt | ass
+    save_fmt: str = "ass"          # ass | srt | vtt | ttml | json | md
     target_lang: str = "zh"        # 翻译阶段提交时更新
     # pending → running(转录) → transcribed → translating → done
     # 取消 → cancelled（转录阶段可断点续跑）；服务重启时在跑的任务 → interrupted
@@ -195,6 +195,17 @@ def get_job(job_id: str) -> Job | None:
         return _jobs.get(job_id)
 
 
+def _norm_fmt(fmt: str | None) -> str:
+    """把外部传来的格式名收敛到受支持的那几个，认不出的回落 ASS。
+
+    存进 Job 的值会一路用到「存到视频同目录」，所以这里就得挡住乱码格式，
+    不能等到写文件时才发现扩展名不认识。
+    """
+    from .subtitles import FORMAT_META
+
+    return fmt if fmt in FORMAT_META else "ass"
+
+
 def submit(source_path: str, source_name: str | None = None, language: str | None = None,
            asr_engine: str = "qwen3", auto_save: bool = True,
            save_fmt: str = "ass", is_upload: bool = False) -> Job:
@@ -206,7 +217,7 @@ def submit(source_path: str, source_name: str | None = None, language: str | Non
         language=language or None,
         asr_engine=(asr_engine or "qwen3").lower(),
         auto_save=auto_save,
-        save_fmt="ass" if save_fmt == "ass" else "srt",
+        save_fmt=_norm_fmt(save_fmt),
         is_upload=is_upload,
     )
     job.phase_started = time.time()
@@ -229,7 +240,7 @@ def submit_translate(job_id: str, segments: list | None = None, target_lang: str
     job.target_lang = target_lang or "zh"
     job.auto_save = auto_save
     job.save_kind = save_kind if save_kind in ("source", "target", "bilingual") else "bilingual"
-    job.save_fmt = "ass" if save_fmt == "ass" else "srt"
+    job.save_fmt = _norm_fmt(save_fmt)
     job.status = "translating"
     job.stage = "翻译排队中"
     job.phase = "translate"
@@ -581,10 +592,13 @@ def save_subtitle(job: Job, kind: str | None = None, fmt: str | None = None,
     skip_if_exists=True 时目标已有字幕则直接跳过（返回空串）——
     转录阶段的无译文原文版不该把上一次的成品双语顶掉。
     """
-    from .subtitles import build_ass, build_srt
+    from .subtitles import FORMAT_META, build_subtitle
 
     kind = kind if kind in ("source", "target", "bilingual") else job.save_kind
-    ext = "ass" if (fmt or job.save_fmt) == "ass" else "srt"
+    fmt = fmt or job.save_fmt
+    if fmt not in FORMAT_META:
+        fmt = "ass"
+    ext, _media, bom = FORMAT_META[fmt]
     if job.is_upload:
         out_dir = os.path.join(os.path.expanduser("~"), "Downloads")
     else:
@@ -592,8 +606,7 @@ def save_subtitle(job: Job, kind: str | None = None, fmt: str | None = None,
     os.makedirs(out_dir, exist_ok=True)
 
     stem = os.path.splitext(job.source_name)[0]
-    content = (build_ass(job.segments, mode=kind) if ext == "ass"
-               else build_srt(job.segments, mode=kind))
+    content = build_subtitle(job.segments, mode=kind, fmt=fmt)
     path = os.path.join(out_dir, f"{stem}.{ext}")
 
     if os.path.exists(path) and skip_if_exists:
@@ -606,7 +619,8 @@ def save_subtitle(job: Job, kind: str | None = None, fmt: str | None = None,
         except Exception as e:  # noqa: BLE001
             log.warning("备份旧字幕失败: %s", e)
 
-    with open(path, "w", encoding="utf-8-sig") as f:
+    # BOM 跟着格式走（见 subtitles.FORMAT_META）：ASS/SRT 要，其余不要
+    with open(path, "w", encoding="utf-8-sig" if bom else "utf-8") as f:
         f.write(content)
     log.info("subtitle saved -> %s (%s/%s)", path, kind, ext)
     return path
