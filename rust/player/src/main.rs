@@ -248,6 +248,8 @@ struct PlayerApp {
     position_key: String,
     /// 上次存断点的时间
     last_position_save: Instant,
+    /// 上次发出 seek 的时间（拖动时用来节流）
+    last_seek_at: Option<Instant>,
     /// 画面怎么显示
     video_mode: VideoMode,
     /// AI 接入通道（None = 不接受外部命令）
@@ -809,8 +811,22 @@ impl PlayerApp {
                     }
                 }
                 UiAction::Seek(t) => {
-                    if let Some(p) = self.player.as_mut() {
-                        let _ = p.seek(t);
+                    // 拖动时每一帧都会送来一个目标位置。
+                    // 两条约束，别把后端打爆（网络流式播放时每次 seek 都是一次 Range 请求）：
+                    // - 离当前位置太近的直接忽略
+                    // - 两次 seek 至少隔 100 毫秒
+                    let now = Instant::now();
+                    let throttled = self
+                        .last_seek_at
+                        .map(|t| now.duration_since(t) < Duration::from_millis(100))
+                        .unwrap_or(false);
+                    if !throttled {
+                        if let Some(p) = self.player.as_mut() {
+                            if (p.position() - t).abs() >= 0.25 {
+                                let _ = p.seek(t);
+                                self.last_seek_at = Some(now);
+                            }
+                        }
                     }
                 }
                 UiAction::SetVolume(v) => {
@@ -893,7 +909,7 @@ fn classify_media(path: &Path) -> MediaKind {
 fn find_sibling_subtitle(media: &Path) -> Option<PathBuf> {    let stem = media.file_stem()?;
     let dir = media.parent()?;
     // ASS 优先（港片双语样式在那儿）
-    for ext in ["ass", "srt", "ssa"] {
+    for ext in ["ass", "srt", "ssa", "vtt"] {
         let p = dir.join(format!("{}.{}", stem.to_string_lossy(), ext));
         if p.exists() {
             return Some(p);
@@ -1399,6 +1415,7 @@ fn main() -> Result<()> {
         positions: Positions::load_default(),
         position_key: String::new(),
         last_position_save: Instant::now(),
+        last_seek_at: None,
         video_mode: args.video_mode,
         control: channel,
         control_mode: args.control,
@@ -1444,6 +1461,7 @@ impl PlayerApp {
             positions: Positions::default(),
             position_key: String::new(),
             last_position_save: Instant::now(),
+            last_seek_at: None,
             video_mode: VideoMode::RenderApi,
                 control: None,
             control_mode: None,

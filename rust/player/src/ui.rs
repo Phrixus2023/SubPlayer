@@ -170,8 +170,13 @@ pub fn draw(ui: &mut egui::Ui, st: &UiState) -> (Vec<UiAction>, egui::Rect) {
 
             // ---- 进度条（带字幕刻度）----
             let bar_h = 26.0;
-            let (rect, response) =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), bar_h), egui::Sense::click());
+            // 感知里必须同时有 click 和 drag：
+            // 只给 click 的话，拖动不会被这个控件接住（dragged() 永远为假），
+            // 表现就是「只能点，不能拖」。
+            let (rect, response) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), bar_h),
+                egui::Sense::click_and_drag(),
+            );
             let painter = ui.painter();
             let r = ui.visuals().widgets.inactive.bg_fill;
             let radius = CornerRadius::same(3);
@@ -214,9 +219,19 @@ pub fn draw(ui: &mut egui::Ui, st: &UiState) -> (Vec<UiAction>, egui::Rect) {
             let knob_x = rect.left() + rect.width() * frac;
             painter.circle_filled(egui::pos2(knob_x, rect.center().y), 7.0, Color32::WHITE);
 
-            // 拖动 = 跳转
+            // 拖动 = 跳转；点击 = 跳到点上的位置
+            //
+            // 两个坑：
+            // - interact_pointer_pos() 是「按下时」的位置，不是当前的，
+            //   拖动时用它就变成「一直跳到按下的那一点」
+            // - 拖动要跟手，得用 hover_pos()（当前指针位置）
+            let pointer = if response.dragged() {
+                response.hover_pos().or_else(|| response.interact_pointer_pos())
+            } else {
+                response.interact_pointer_pos()
+            };
             if response.dragged() || response.clicked() {
-                if let Some(pos) = response.interact_pointer_pos() {
+                if let Some(pos) = pointer {
                     let f = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
                     actions.push(UiAction::Seek(f as f64 * dur));
                 }

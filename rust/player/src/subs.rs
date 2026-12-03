@@ -34,10 +34,10 @@ impl Subtitles {
             .extension()
             .map(|e| e.to_string_lossy().to_lowercase())
             .unwrap_or_default();
-        let mut subs = if ext == "ass" || ext == "ssa" {
-            parse_ass(&text)
-        } else {
-            parse_srt(&text)
+        let mut subs = match ext.as_str() {
+            "ass" | "ssa" => parse_ass(&text),
+            "vtt" | "webvtt" => parse_vtt(&text),
+            _ => parse_srt(&text),
         };
         subs.cues.sort_by(|a, b| a.start.total_cmp(&b.start));
         subs
@@ -165,6 +165,132 @@ pub fn parse_srt(text: &str) -> Subtitles {
     Subtitles { cues }
 }
 
+/// 解析 WebVTT（`.vtt`）
+///
+/// 和 SRT 的三处差别：
+/// - 时间用**点**分隔毫秒（`00:00:04.940`），小时可以省略（`01:02.500`）
+/// - 时间行后面可以跟 cue 设置（`align:start position:10%`），忽略
+/// - 块前面可能有一行标识（编号或名字），还有 NOTE/STYLE/REGION 块要跳过
+///
+/// cue 文本里的 VTT 标签（`<v Name>`、`<b>` 之类）剥掉。
+pub fn parse_vtt(text: &str) -> Subtitles {
+    let mut cues = Vec::new();
+    let mut lines = text.lines().peekable();
+    // 当前正在收集的那句
+    let mut cur: Option<(f64, f64, Vec<String>)> = None;
+
+    while let Some(raw) = lines.next() {
+        let line = raw.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() {
+            // 空行 = 一个 cue 结束
+            if let Some((start, end, body)) = cur.take() {
+                let text = body.join("\n");
+                if !text.trim().is_empty() {
+                    cues.push(Cue {
+                        start,
+                        end,
+                        text: strip_vtt_tags(&text),
+                    });
+                }
+            }
+            continue;
+        }
+        // 头部与元数据块：整段跳过
+        if line.starts_with("WEBVTT")
+            || line.starts_with("NOTE")
+            || line.starts_with("STYLE")
+            || line.starts_with("REGION")
+        {
+            // NOTE/STYLE/REGION 的正文要一直跳到空行
+            if !line.starts_with("WEBVTT") {
+                while let Some(next) = lines.peek() {
+                    if next.trim().is_empty() {
+                        break;
+                    }
+                    lines.next();
+                }
+            }
+            continue;
+        }
+        // 时间行
+        if let Some((start, end)) = line.split_once("-->") {
+            // 结束时间后面可能还挂着 cue 设置，取第一段
+            let end_part = end.split_whitespace().next().unwrap_or("");
+            let (Some(start), Some(end)) = (parse_vtt_time(start), parse_vtt_time(end_part)) else {
+                continue;
+            };
+            // 上一个 cue 没被空行收尾（少见的写法），先落袋
+            if let Some((s, e, body)) = cur.take() {
+                let text = body.join("\n");
+                if !text.trim().is_empty() {
+                    cues.push(Cue {
+                        start: s,
+                        end: e,
+                        text: strip_vtt_tags(&text),
+                    });
+                }
+            }
+            cur = Some((start, end, Vec::new()));
+            continue;
+        }
+        // 其余行：cue 文本
+        if let Some((_, _, body)) = cur.as_mut() {
+            body.push(line.to_string());
+        }
+    }
+    // 文件末尾可能没有空行收尾
+    if let Some((start, end, body)) = cur.take() {
+        let text = body.join("\n");
+        if !text.trim().is_empty() {
+            cues.push(Cue {
+                start,
+                end,
+                text: strip_vtt_tags(&text),
+            });
+        }
+    }
+
+    Subtitles { cues }
+}
+
+/// VTT 时间 `HH:MM:SS.mmm` 或 `MM:SS.mmm`（点或逗号分隔都行）
+fn parse_vtt_time(s: &str) -> Option<f64> {
+    let s = s.trim().replace(',', ".");
+    let parts: Vec<&str> = s.split(':').collect();
+    match parts.len() {
+        2 => {
+            let m: f64 = parts[0].trim().parse().ok()?;
+            let sec: f64 = parts[1].trim().parse().ok()?;
+            Some(m * 60.0 + sec)
+        }
+        3 => {
+            let h: f64 = parts[0].trim().parse().ok()?;
+            let m: f64 = parts[1].trim().parse().ok()?;
+            let sec: f64 = parts[2].trim().parse().ok()?;
+            Some(h * 3600.0 + m * 60.0 + sec)
+        }
+        _ => None,
+    }
+}
+
+/// 剥掉 VTT 的行内标签：`<v Name>`、`<b>`、`<00:00:01.000>` 这类
+fn strip_vtt_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '<' {
+            for c2 in chars.by_ref() {
+                if c2 == '>' {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out.trim().to_string()
+}
+
 /// ASS 时间 `H:MM:SS.cc`
 fn parse_ass_time(s: &str) -> Option<f64> {
     let mut it = s.trim().split(':');
@@ -261,5 +387,59 @@ Dialogue: 0,0:00:05.00,0:00:07.00,Default,,0,0,0,,第二句
     fn strips_tags_and_newlines() {
         let out = strip_ass_tags(r"{\an8}第一行\N第二行");
         assert_eq!(out, "第一行\n第二行");
+    }
+
+    #[test]
+    fn vtt_parses_cues() {
+        let s = "\
+WEBVTT
+
+1
+00:00:04.940 --> 00:00:11.830
+越来越越。
+
+2
+00:01:00.010 --> 00:01:03.990
+我在学呢。
+";
+        let subs = parse_vtt(s);
+        assert_eq!(subs.cues.len(), 2);
+        assert!((subs.cues[0].start - 4.94).abs() < 0.001);
+        assert!((subs.cues[0].end - 11.83).abs() < 0.001);
+        assert_eq!(subs.cues[0].text, "越来越越。");
+        assert!((subs.cues[1].start - 60.01).abs() < 0.001);
+        assert_eq!(subs.cues[1].text, "我在学呢。");
+    }
+
+    #[test]
+    fn vtt_skips_notes_and_settings() {
+        let s = "\
+WEBVTT - 这行是备注
+
+NOTE
+这段是注释，不该变成字幕
+里面还提到了 00:00:01.000 --> 00:00:02.000
+
+STYLE
+::cue { color: red }
+
+cue-1
+00:00:05.000 --> 00:00:07.000 align:start position:10%
+<v 柯南>台词
+";
+        let subs = parse_vtt(s);
+        assert_eq!(subs.cues.len(), 1);
+        assert!((subs.cues[0].start - 5.0).abs() < 0.001);
+        // 行内标签剥掉，只留文本
+        assert_eq!(subs.cues[0].text, "台词");
+    }
+
+    #[test]
+    fn vtt_allows_missing_hours() {
+        let s = "WEBVTT\n\n01:02.500 --> 01:05.000\n短时间\n";
+        let subs = parse_vtt(s);
+        assert_eq!(subs.cues.len(), 1);
+        assert!((subs.cues[0].start - 62.5).abs() < 0.001);
+        assert!((subs.cues[0].end - 65.0).abs() < 0.001);
     }
 }

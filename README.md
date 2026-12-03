@@ -103,7 +103,15 @@ libmpv 的 DLL 放在 `vendor/mpv/`，程序按 `SUBT_MPV_DLL` → exe 目录 �
   egui 算完布局再把容器挪过去/改大小——视频区归 mpv，其余归 egui
 - **渲染后端选 OpenGL 不是 wgpu**：wgpu 在 Windows 上走 DXGI flip-model，
   那种交换链和子 HWND 的合成会打架；OpenGL 走 GDI 合成路径，和子窗口共存是成熟方案
-- **进度条带字幕刻度**：解析外挂 ASS/SRT 的时间轴，每句一个刻度（密了会抽样显示）
+- **进度条带字幕刻度**：解析外挂 ASS/SSA/SRT/VTT 的时间轴，每句一个刻度（密了会抽样显示）
+- **进度条可以拖**：点一下跳过去，按住拖就一路跟手（`src/ui.rs`）
+  - 两个坑：egui 的 `Sense::click()` 只接点击不接拖动，得用 `Sense::click_and_drag()`；
+    `interact_pointer_pos()` 是**按下时**的位置，拖动要用 `hover_pos()` 才是当前指针
+  - 拖动时每帧都会送来一个目标位置，所以加了节流：两次 seek 至少隔 100 毫秒，
+    且离当前位置 0.25 秒以内的目标直接忽略——网络流式播放时每次 seek 都是一次 Range 请求
+- **字幕解析支持 ASS / SSA / SRT / VTT**：VTT 是自己写的解析器（`src/subs.rs`），
+  点分隔毫秒、小时可省略、NOTE/STYLE 块跳过、行内标签剥掉；
+  同目录自动挂载的顺序是 `.ass → .srt → .ssa → .vtt`
 - **当前字幕行**显示在控制栏上方，文本来自同一份时间轴
 - **拖放打开文件**，同目录同名字幕自动带上；播放列表（`L` 键）能切换
 - **中文字体运行时从系统找**（Windows 上是黑体），不往仓库里塞字体文件
