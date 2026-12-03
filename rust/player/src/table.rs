@@ -1,0 +1,417 @@
+//! 字幕表：把工作台任务的字幕段拉下来，在原生界面里校对。
+//!
+//! 这是「替换网页工作台」的核心那一块。数据流：
+//!
+//! ```text
+//! GET  /api/jobs/{id}            → 全部字幕段（原文 + 译文）
+//! POST /api/jobs/{id}/segments   ← 校对后的整表（防抖落盘，800ms）
+//! ```
+//!
+//! 网页版的编辑只活在 JS 内存里，跟着翻译/导出请求捎带出去，刷新即失。
+//! 原生界面得真存，所以加了写回接口——两条守卫在后端（执行中拒绝、
+//! 句数对不上拒绝），这里只负责别把用户的改动搞丢。
+//!
+//! 一句提醒：编辑**只改 text/translation**，时间轴不在这里动（那是 sub_offset
+//! 和后续「字幕样式可调」的事）。
+
+use std::time::{Duration, Instant};
+
+use crate::http::{self, Endpoint};
+use crate::json::Value;
+
+/// 请求超时：整表可能上千行（几十 KB），比轮询的 5 秒宽一点
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 一行字幕
+#[derive(Debug, Clone, PartialEq)]
+pub struct SegRow {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+    pub translation: String,
+}
+
+/// 字幕表的可编辑状态
+pub struct SegTable {
+    pub job_id: String,
+    pub rows: Vec<SegRow>,
+    /// 载入时的句数：落盘时带给后端做「没被别人改过」的校验
+    pub total: usize,
+    /// 任务状态（running/transcribed/…）：执行中不许编辑
+    pub status: String,
+    /// 有改动还没落盘
+    pub dirty: bool,
+    /// 最后一次编辑的时刻（防抖用）
+    pub last_edit: Option<Instant>,
+    /// 正在落盘
+    pub saving: bool,
+    /// 上次落盘成功的时刻
+    pub saved_at: Option<Instant>,
+    /// 落盘失败的原因（显示在表头上，成功后清掉）
+    pub error: Option<String>,
+    /// 播放跟着滚动到当前句
+    pub follow: bool,
+    /// 下一帧滚到这一行（用完清掉）
+    pub scroll_to: Option<usize>,
+    /// 当前播放到第几行（每帧由 main 算好，绘制时高亮）
+    pub current: Option<usize>,
+    /// 翻译目标语言
+    pub target_lang: String,
+}
+
+impl SegTable {
+    /// 拉一个任务的全部字幕段
+    pub fn load(ep: &Endpoint, job_id: &str) -> Result<SegTable, String> {
+        let resp = http::get(
+            ep,
+            &format!("/api/jobs/{job_id}"),
+            None,
+            TIMEOUT,
+        )?;
+        if !resp.is_ok() {
+            return Err(http_error(&resp));
+        }
+        let v = Value::parse(&resp.text()).ok_or_else(|| "任务详情不是合法 JSON".to_string())?;
+        let mut t = SegTable {
+            job_id: job_id.to_string(),
+            rows: Vec::new(),
+            total: 0,
+            status: String::new(),
+            dirty: false,
+            last_edit: None,
+            saving: false,
+            saved_at: None,
+            error: None,
+            follow: true,
+            scroll_to: None,
+            current: None,
+            target_lang: "zh".to_string(),
+        };
+        t.apply(&v);
+        Ok(t)
+    }
+
+    /// 用一份任务详情刷新（句数变了才重建行；有未落盘的改动就不动）
+    pub fn apply(&mut self, v: &Value) {
+        self.status = v
+            .get("status")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let segs = v.get("segments").and_then(|x| x.as_array()).unwrap_or(&[]);
+        let n = segs.len();
+        // 有改动时不能重建：会把用户正在敲的那几行（甚至整表）冲掉
+        if self.dirty && n == self.total {
+            self.total = n;
+            return;
+        }
+        self.rows = segs
+            .iter()
+            .map(|s| SegRow {
+                start: s.get("start").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                end: s.get("end").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                text: s
+                    .get("text")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                translation: s
+                    .get("translation")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            })
+            .collect();
+        self.total = n;
+    }
+
+    /// 拉一次任务详情（转录中字幕后段会陆续出现）
+    pub fn refresh(&mut self, ep: &Endpoint) -> Result<(), String> {
+        let resp = http::get(ep, &format!("/api/jobs/{}", self.job_id), None, TIMEOUT)?;
+        if !resp.is_ok() {
+            return Err(http_error(&resp));
+        }
+        let v = Value::parse(&resp.text()).ok_or_else(|| "任务详情不是合法 JSON".to_string())?;
+        self.apply(&v);
+        Ok(())
+    }
+
+    /// 转录/翻译正在跑的时候不给编辑：后端下一轮检查点会整段覆盖
+    pub fn editable(&self) -> bool {
+        !matches!(self.status.as_str(), "pending" | "running" | "translating")
+    }
+
+    /// 记一笔编辑（改动由 UI 直接写进 rows，这里只管防抖计时）
+    pub fn note_edit(&mut self) {
+        self.dirty = true;
+        self.last_edit = Some(Instant::now());
+        self.error = None;
+    }
+
+    /// 该落盘了吗（停手 800ms 之后）
+    pub fn due_save(&self) -> bool {
+        if !self.dirty || self.saving || !self.editable() {
+            return false;
+        }
+        self.last_edit
+            .map(|t| t.elapsed() >= Duration::from_millis(800))
+            .unwrap_or(false)
+    }
+
+    /// 整表写回后端
+    pub fn save(&mut self, ep: &Endpoint) -> Result<(), String> {
+        if !self.editable() {
+            return Err("任务正在执行，暂时不能保存".to_string());
+        }
+        self.saving = true;
+        // 先清 dirty：保存失败时再置回来，避免保存期间又触发一次
+        self.dirty = false;
+        let body = self.body_json().to_json();
+        let r = http::post_json(
+            ep,
+            &format!("/api/jobs/{}/segments", self.job_id),
+            &body,
+            TIMEOUT,
+        );
+        self.saving = false;
+        match r {
+            Ok(resp) if resp.is_ok() => {
+                self.saved_at = Some(Instant::now());
+                self.error = None;
+                Ok(())
+            }
+            Ok(resp) => {
+                // 后端拒绝（409：执行中/句数变了）：改动还在内存里，报给用户
+                self.dirty = true;
+                let msg = http_error(&resp);
+                self.error = Some(msg.clone());
+                Err(msg)
+            }
+            Err(e) => {
+                self.dirty = true;
+                self.error = Some(e.clone());
+                Err(e)
+            }
+        }
+    }
+
+    /// 写回用的请求体
+    fn body_json(&self) -> Value {
+        let mut arr = Vec::with_capacity(self.rows.len());
+        for r in &self.rows {
+            let mut o = Value::object();
+            o.set("start", Value::from(r.start));
+            o.set("end", Value::from(r.end));
+            o.set("text", Value::from(r.text.as_str()));
+            o.set("translation", Value::from(r.translation.as_str()));
+            arr.push(o);
+        }
+        let mut body = Value::object();
+        body.set("total", Value::from(self.total as i64));
+        body.set("segments", Value::Arr(arr));
+        body
+    }
+
+    /// 第几行是某个播放位置（时间轴有序，二分）
+    pub fn row_at(&self, pos: f64) -> Option<usize> {
+        let i = self
+            .rows
+            .partition_point(|r| r.start <= pos)
+            .saturating_sub(1);
+        self.rows.get(i).map(|_| i)
+    }
+
+    /// 播放位置变了：更新高亮行，跟着滚过去（返回要不要滚）
+    pub fn set_position(&mut self, pos: f64) {
+        let idx = self.row_at(pos);
+        if idx != self.current {
+            self.current = idx;
+            if self.follow {
+                self.scroll_to = idx;
+            }
+        }
+    }
+}
+
+/// 把后端的错误响应变成一句人话。
+///
+/// FastAPI 的报错体是 `{"detail":"..."}`，直接用原文比 "HTTP 409" 有用得多。
+fn http_error(resp: &http::Response) -> String {
+    let text = resp.text();
+    if let Some(v) = Value::parse(&text) {
+        if let Some(d) = v.get("detail").and_then(|x| x.as_str()) {
+            return d.to_string();
+        }
+    }
+    let t = text.trim();
+    if t.is_empty() {
+        format!("HTTP {}", resp.status)
+    } else {
+        let brief: String = t.chars().take(120).collect();
+        format!("HTTP {}：{brief}", resp.status)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table(rows: Vec<SegRow>) -> SegTable {
+        SegTable {
+            job_id: "j".into(),
+            total: rows.len(),
+            rows,
+            status: "transcribed".into(),
+            dirty: false,
+            last_edit: None,
+            saving: false,
+            saved_at: None,
+            error: None,
+            follow: true,
+            scroll_to: None,
+            current: None,
+            target_lang: "zh".into(),
+        }
+    }
+
+    fn row(start: f64, end: f64, text: &str) -> SegRow {
+        SegRow {
+            start,
+            end,
+            text: text.into(),
+            translation: String::new(),
+        }
+    }
+
+    #[test]
+    fn parses_job_detail() {
+        let json = r#"{"id":"abc","status":"transcribed","sub_offset":0.2,
+            "segments":[{"start":0.0,"end":1.5,"text":"こんにちは","translation":"你好"},
+                        {"start":1.5,"end":3.0,"text":"さようなら"}]}"#;
+        let mut t = table(vec![]);
+        t.apply(&Value::parse(json).unwrap());
+        assert_eq!(t.rows.len(), 2);
+        assert_eq!(t.rows[0].text, "こんにちは");
+        assert_eq!(t.rows[0].translation, "你好");
+        // 缺 translation 字段不能当解析失败
+        assert_eq!(t.rows[1].translation, "");
+        assert_eq!(t.total, 2);
+        assert_eq!(t.status, "transcribed");
+    }
+
+    #[test]
+    fn editing_blocks_table_rebuild() {
+        let json = r#"{"status":"running","segments":[{"start":0,"end":1,"text":"a"}]}"#;
+        let mut t = table(vec![row(0.0, 1.0, "用户改过")]);
+        t.dirty = true;
+        t.apply(&Value::parse(json).unwrap());
+        // 有未落盘的改动：句数没变就不能拿服务端的旧文本盖掉
+        assert_eq!(t.rows[0].text, "用户改过");
+        // 句数变了就得重建：转录又出了新句子，这时候表必须跟着长
+        let json2 = r#"{"status":"running","segments":[
+            {"start":0,"end":1,"text":"a"},{"start":1,"end":2,"text":"b"}]}"#;
+        t.apply(&Value::parse(json2).unwrap());
+        assert_eq!(t.rows.len(), 2);
+        assert_eq!(t.total, 2);
+    }
+
+    #[test]
+    fn save_is_blocked_while_running() {
+        let mut t = table(vec![row(0.0, 1.0, "a")]);
+        t.status = "running".into();
+        assert!(!t.editable());
+        t.note_edit();
+        // 执行中即使有改动也不该自动落盘：后端下一轮会把整段覆盖掉
+        assert!(!t.editable());
+        assert!(t.save(&Endpoint::default()).is_err());
+    }
+
+    #[test]
+    fn debounce_waits_for_typing_to_stop() {
+        let mut t = table(vec![row(0.0, 1.0, "a")]);
+        assert!(!t.due_save());
+        t.note_edit();
+        assert!(t.dirty);
+        assert!(!t.due_save(), "刚敲完不该马上发请求");
+    }
+
+    #[test]
+    fn body_carries_total_and_all_rows() {
+        let t = table(vec![row(0.0, 1.5, "a"), row(1.5, 2.0, "b")]);
+        let body = t.body_json();
+        assert_eq!(body.get("total").and_then(|v| v.as_f64()), Some(2.0));
+        let segs = body.get("segments").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[1].get("text").and_then(|v| v.as_str()), Some("b"));
+        // 中文不能被转义成 \uXXXX：后端是按 UTF-8 读的，写原文更省体积
+        let mut t2 = table(vec![row(0.0, 1.0, "你好")]);
+        t2.note_edit();
+        assert!(t2.body_json().to_json().contains("你好"));
+    }
+
+    #[test]
+    fn row_lookup_is_by_start_time() {
+        let t = table(vec![
+            row(0.0, 2.0, "a"),
+            row(2.0, 4.0, "b"),
+            row(4.0, 6.0, "c"),
+        ]);
+        assert_eq!(t.row_at(0.5), Some(0));
+        assert_eq!(t.row_at(2.0), Some(1));
+        assert_eq!(t.row_at(3.9), Some(1));
+        assert_eq!(t.row_at(5.0), Some(2));
+        // 超过最后一句仍然停在最后一行（片尾空白期别把高亮清掉）
+        assert_eq!(t.row_at(99.0), Some(2));
+        assert_eq!(table(vec![]).row_at(1.0), None);
+    }
+
+    #[test]
+    fn follow_only_scrolls_when_row_changes() {
+        let mut t = table(vec![row(0.0, 2.0, "a"), row(2.0, 4.0, "b")]);
+        t.set_position(0.5);
+        assert_eq!(t.current, Some(0));
+        assert_eq!(t.scroll_to, Some(0));
+        // 同一句里继续播：不该反复触发滚动（否则手动滚动会被拽回去）
+        t.scroll_to = None;
+        t.set_position(1.2);
+        assert_eq!(t.scroll_to, None);
+        // 换句才滚
+        t.set_position(2.5);
+        assert_eq!(t.scroll_to, Some(1));
+        // 关掉跟随后只改高亮、不滚
+        t.follow = false;
+        t.scroll_to = None;
+        t.set_position(0.1);
+        assert_eq!(t.current, Some(0));
+        assert_eq!(t.scroll_to, None);
+    }
+
+    /// 真连后端跑一遍「载入 → 落盘 → 再载入」。
+    ///
+    /// 默认不跑（要后端在跑，而且会写真实任务）。手动验证：
+    /// ```text
+    /// SUBTRANS_TEST_JOB=<job_id> cargo test -- --ignored live_save_roundtrip
+    /// ```
+    /// 只回写读到的内容，不改文本，可以安全地对正式任务跑。
+    #[test]
+    #[ignore]
+    fn live_save_roundtrip() {
+        let Ok(job) = std::env::var("SUBTRANS_TEST_JOB") else {
+            eprintln!("没设 SUBTRANS_TEST_JOB，跳过");
+            return;
+        };
+        let ep = Endpoint::default();
+        let mut t = SegTable::load(&ep, &job).expect("载入字幕表");
+        assert!(!t.rows.is_empty(), "任务没有字幕，换个有字幕的");
+        let before = t.rows.clone();
+        t.note_edit();
+        t.save(&ep).expect("落盘");
+        assert!(t.error.is_none(), "落盘报错：{:?}", t.error);
+        let again = SegTable::load(&ep, &job).expect("再载入");
+        assert_eq!(again.rows.len(), before.len(), "句数变了");
+        assert_eq!(again.rows[0].text, before[0].text);
+        assert_eq!(again.rows[0].start, before[0].start);
+        assert_eq!(again.total, before.len());
+        eprintln!("回写成功：{} 句", again.rows.len());
+    }
+}

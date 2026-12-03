@@ -79,6 +79,13 @@ class SegmentIn(BaseModel):
     translation: str = ""
 
 
+class SegmentsReq(BaseModel):
+    segments: list[SegmentIn]
+    # 客户端载入时的句数：这是乐观锁，不是「新表有多长」。
+    # 必填——少了它一次整体替换就能把整表冲掉（踩过一次）
+    total: int
+
+
 class LocalReq(BaseModel):
     path: str
     language: str = "auto"
@@ -252,6 +259,24 @@ def job_list():
 def job_detail(job_id: str):
     job = _get_job_or_404(job_id)
     return job.to_dict()
+
+
+@app.post("/api/jobs/{job_id}/segments")
+def job_segments_save(job_id: str, req: SegmentsReq):
+    """把校对后的字幕整体写回（防抖落盘），供原生编辑器使用。
+
+    网页端把编辑内容塞在翻译/导出请求里带走，刷新即失；原生界面要真存，
+    就得有这个入口。守卫逻辑在 jobs 层（执行中拒绝、句数对不上拒绝）。
+    """
+    job = _get_job_or_404(job_id)
+    segs = _seg_dicts(req.segments)
+    if not segs and job.segments:
+        raise HTTPException(409, "不能把字幕清空")
+    try:
+        jobs_mod.update_segments(job_id, segs, total=req.total)
+    except ValueError as e:
+        raise HTTPException(409, str(e)) from e
+    return {"ok": True, "segments": len(segs)}
 
 
 @app.post("/api/jobs/{job_id}/translate")

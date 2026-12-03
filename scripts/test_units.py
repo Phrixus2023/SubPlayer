@@ -392,6 +392,66 @@ finally:
 ok("仍在使用的老任务不被清理", os.path.isdir(_keep))
 ok("真正过期的任务被清理", not os.path.isdir(_drop))
 
+# ---- 字幕写回：原生编辑器的落盘入口 ----
+# 两条守卫是这里的重点：执行中不许写（会被检查点覆盖）、
+# 句数对不上不许写（旧快照整体替换会吃掉新增的句子）。
+_ed = tempfile.mkdtemp()
+_jobs_before = jobs_mod._jobs
+jobs_mod.WORK_DIR = _ed
+jobs_mod._jobs = {
+    "e1": Job(id="e1", source_name="x.mp4", source_path="x.mp4", status="transcribed",
+              segments=[{"start": 0.0, "end": 1.0, "text": "旧一", "translation": ""},
+                        {"start": 1.0, "end": 2.0, "text": "旧二", "translation": ""}]),
+    "e2": Job(id="e2", source_name="x.mp4", source_path="x.mp4", status="running",
+              segments=[{"start": 0.0, "end": 1.0, "text": "转录中", "translation": ""}]),
+    "e3": Job(id="e3", source_name="x.mp4", source_path="x.mp4", status="translating",
+              segments=[{"start": 0.0, "end": 1.0, "text": "翻译中", "translation": ""}]),
+    "e4": Job(id="e4", source_name="x.mp4", source_path="x.mp4", status="cancelled",
+              phase="transcribe",
+              segments=[{"start": 0.0, "end": 12.0, "text": "旧", "translation": ""}]),
+}
+jobs_mod._jobs["e4"].ckpt_segments = [{"start": 0.0, "end": 12.0, "text": "旧"}]
+jobs_mod._jobs["e4"].ckpt_offset = 12.0
+try:
+    _new = [{"start": 0.0, "end": 1.0, "text": "新一", "translation": "译一"},
+            {"start": 1.0, "end": 2.0, "text": "新二", "translation": "译二"}]
+    _ej = jobs_mod.update_segments("e1", _new, total=2)
+    ok("写回替换字幕", [s["text"] for s in _ej.segments] == ["新一", "新二"],
+       _ej.segments)
+    ok("写回不动任务状态", _ej.status == "transcribed", _ej.status)
+    with open(os.path.join(_ed, "e1", "job.json"), encoding="utf-8") as _f:
+        _done = json.load(_f)
+    ok("写回落盘到 job.json", _done["segments"][0]["translation"] == "译一",
+       _done.get("segments"))
+
+    for _jid, _name in (("e2", "转录中"), ("e3", "翻译中")):
+        try:
+            jobs_mod.update_segments(_jid, [{"start": 0, "end": 1, "text": "x"}], total=1)
+            ok(f"{_name}拒绝写回", False, "没抛异常")
+        except ValueError as _e:
+            ok(f"{_name}拒绝写回", "执行" in str(_e), _e)
+
+    try:
+        jobs_mod.update_segments("e1", [{"start": 0, "end": 1, "text": "只剩一句"}], total=1)
+        ok("句数对不上拒绝写回", False, "没抛异常")
+    except ValueError as _e:
+        ok("句数对不上拒绝写回", "变化" in str(_e), _e)
+    ok("拒绝后原字幕没被改掉", len(jobs_mod._jobs["e1"].segments) == 2,
+       jobs_mod._jobs["e1"].segments)
+
+    # 取消态的转录任务：校对过的前缀要进检查点，续跑位置不能被清零
+    _c4 = jobs_mod.update_segments(
+        "e4", [{"start": 0.0, "end": 12.0, "text": "改过", "translation": ""}], total=1)
+    ok("校对写进转录检查点", _c4.ckpt_segments[0]["text"] == "改过", _c4.ckpt_segments)
+    ok("校对不清零续跑点", abs(_c4.ckpt_offset - 12.0) < 1e-6, _c4.ckpt_offset)
+    with open(os.path.join(_ed, "e4", "job.json"), encoding="utf-8") as _f:
+        _c4d = json.load(_f)
+    ok("取消态重新落盘仍可续跑", abs((_c4d.get("offset") or 0.0) - 12.0) < 1e-6,
+       _c4d.get("offset"))
+finally:
+    jobs_mod._jobs = _jobs_before
+    jobs_mod.WORK_DIR = _workdir
+
 # ---- 字幕查找 / 替换的纯逻辑 ----
 # 实现在 web/index.html 内联脚本里（单文件前端，没有构建步骤），
 # 这里按标记截出纯函数段交给 node 跑断言——正则转义、替换里的 $ 这类

@@ -759,6 +759,8 @@ pub fn run(app: &mut crate::PlayerApp, name: &str, args: &Value) -> Result<Value
             if let Some(w) = app.window.as_ref() {
                 let _ = w.set_title(&app.title);
             }
+            // 字幕表跟着任务走：没有表的话原生界面就只能看不能改
+            app.load_table(&job_id);
             Ok(ok_value())
         }
         "fullscreen" => {

@@ -34,6 +34,10 @@ pub struct UiState {
     pub workbench_progress: Option<f32>,
     /// 阶段文案，例如「转录中 80/128」
     pub workbench_stage: String,
+    /// 有没有可显示的字幕表（挂着工作台任务才有）
+    pub has_table: bool,
+    /// 字幕表展开着吗
+    pub show_table: bool,
     /// 画面（render API 模式）
     pub video: Option<VideoImage>,
 }
@@ -51,4 +55,12 @@ pub enum UiAction {
     PlayIndex(usize),
     /// 新建转录任务（弹文件选择框）
     NewJob,
+    /// 展开/收起字幕表
+    ToggleTable,
+    /// 提交翻译（目标语言）
+    TranslateJob(String),
+    /// 把当前字幕存到源文件同目录
+    SaveToMedia,
+    /// 丢掉本地改动，重新从后端载入整表
+    ReloadTable,
 }

@@ -26,6 +26,7 @@ mod json;
 mod mpv;
 mod positions;
 mod subs;
+mod table;
 mod ui;
 mod ui_types;
 mod video;
@@ -240,6 +241,10 @@ struct PlayerApp {
     wb_status: String,
     /// 工作台里的源文件名（顶栏显示用）
     wb_source: String,
+    /// 字幕表（挂着工作台任务时才有）
+    table: Option<table::SegTable>,
+    /// 字幕表展开着吗
+    show_table: bool,
     /// 媒体已经加载完成（sub-add 必须等这个）
     media_loaded: bool,
     /// 断点记忆：各片子的播放位置
@@ -349,6 +354,11 @@ impl PlayerApp {
             }
             Key::Character(c) if c.as_str() == "l" || c.as_str() == "L" => {
                 self.show_playlist = !self.show_playlist;
+            }
+            Key::Character(c) if c.as_str() == "t" || c.as_str() == "T" => {
+                if self.table.is_some() {
+                    self.show_table = !self.show_table;
+                }
             }
             _ => {}
         }
@@ -540,6 +550,25 @@ impl PlayerApp {
                 if st.has_translation { " · 已翻译" } else { "" }
             );
         }
+        // 字幕表：句数或状态变了就重拉一次。
+        // 转录中字幕后半段会陆续出现，不重拉的话表一直只有开头那几句；
+        // 有未落盘的改动时 SegTable::apply 自己会保住用户改过的行。
+        if let Some(st) = wb.state() {
+            let need = self
+                .table
+                .as_ref()
+                .map(|t| t.job_id == wb.job_id() && (t.total != st.segments || t.status != st.status))
+                .unwrap_or(false);
+            if need {
+                let ep = self.backend.clone();
+                if let Some(t) = self.table.as_mut() {
+                    if let Err(e) = t.refresh(&ep) {
+                        eprintln!("刷新字幕表失败：{e}");
+                    }
+                }
+            }
+        }
+
         // 把播放位置报回工作台（联动的反向通道）：
         // 网页端拿到这个位置就会把表格高亮跟着挪过来
         if let Some(p) = self.player.as_mut() {
@@ -547,6 +576,30 @@ impl PlayerApp {
             wb.report_playback(pos, paused, dur);
         }
         self.workbench = Some(wb);
+    }
+
+    /// 该落盘就落盘（每帧调，`due_save` 自己判断停手够不够久）
+    fn flush_table_edits(&mut self) {
+        let ep = self.backend.clone();
+        let mut first_error = None;
+        {
+            let Some(t) = self.table.as_mut() else {
+                return;
+            };
+            if !t.due_save() {
+                return;
+            }
+            let quiet = t.error.is_none();
+            if let Err(e) = t.save(&ep) {
+                if quiet {
+                    first_error = Some(e);
+                }
+            }
+        }
+        // 错误在表头一直显示；只在第一次失败时弹一下，别每 800ms 弹一次
+        if let Some(e) = first_error {
+            self.toast(format!("字幕保存失败：{e}"));
+        }
     }
 
     /// 把字幕挂到当前播放的媒体上
@@ -620,9 +673,122 @@ impl PlayerApp {
         }
     }
 
+    /// 把一个任务的字幕表载进来（切换任务时调）
+    fn load_table(&mut self, job_id: &str) {
+        match table::SegTable::load(&self.backend, job_id) {
+            Ok(t) => {
+                eprintln!("字幕表已载入：{} 句（{}）", t.rows.len(), t.status);
+                self.table = Some(t);
+                // 挂了任务就把表打开：用户点「新建转录」之后想看的就是这个
+                self.show_table = true;
+            }
+            Err(e) => {
+                // 载不到表不该影响播放：记一笔，界面上没有表而已
+                eprintln!("载入字幕表失败：{e}");
+                self.table = None;
+                self.show_table = false;
+            }
+        }
+    }
+
+    /// 从后端重拉整表（丢掉本地改动）
+    fn reload_table(&mut self) {
+        let Some(job_id) = self.table.as_ref().map(|t| t.job_id.clone()) else {
+            return;
+        };
+        if let Some(t) = self.table.as_ref() {
+            if t.dirty {
+                self.toast("还有改动没存上，先别重载");
+                return;
+            }
+        }
+        self.load_table(&job_id);
+        self.toast("字幕已重载");
+    }
+
+    /// 把表里的改动落盘（失败时返回原因，成功返回 None）
+    ///
+    /// 编辑写回和「提交翻译/存文件」共用它：后两者必须先落盘，
+    /// 否则后端用的是上一版文本。
+    fn persist_table(&mut self) -> Option<String> {
+        let ep = self.backend.clone();
+        let Some(t) = self.table.as_mut() else {
+            return None;
+        };
+        if !t.dirty {
+            return None;
+        }
+        t.save(&ep).err()
+    }
+
+    /// 提交翻译：先存改动，再让后端开跑
+    fn submit_translate(&mut self, lang: String) {
+        // 先把要用的值取出来：下面要 &mut self 调命令，不能挂着 &self.table
+        let Some((job_id, editable, empty)) = self
+            .table
+            .as_ref()
+            .map(|t| (t.job_id.clone(), t.editable(), t.rows.is_empty()))
+        else {
+            return;
+        };
+        if !editable {
+            self.toast("任务正在执行，等这一段跑完再提交翻译");
+            return;
+        }
+        if empty {
+            self.toast("还没有字幕，没法翻译");
+            return;
+        }
+        if let Some(t) = self.table.as_mut() {
+            t.target_lang = lang.clone();
+        }
+        if let Some(e) = self.persist_table() {
+            self.toast(format!("改动没存上，翻译没提交：{e}"));
+            return;
+        }
+        let mut args = json::Value::object();
+        args.set("job_id", json::Value::from(job_id));
+        args.set("target_lang", json::Value::from(lang));
+        match caps::run(self, "job_translate", &args) {
+            Ok(_) => self.toast("已提交翻译，进度看顶栏"),
+            Err(e) => self.toast(format!("提交翻译失败：{e}")),
+        }
+    }
+
+    /// 存到源文件同目录
+    fn save_subtitle(&mut self) {
+        let Some((job_id, empty)) = self
+            .table
+            .as_ref()
+            .map(|t| (t.job_id.clone(), t.rows.is_empty()))
+        else {
+            return;
+        };
+        if empty {
+            self.toast("还没有字幕，没东西可存");
+            return;
+        }
+        if let Some(e) = self.persist_table() {
+            self.toast(format!("改动没存上，没写文件：{e}"));
+            return;
+        }
+        let mut args = json::Value::object();
+        args.set("job_id", json::Value::from(job_id));
+        match caps::run(self, "job_save", &args) {
+            Ok(v) => {
+                let path = v
+                    .get("path")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                self.toast(format!("已存到 {path}"));
+            }
+            Err(e) => self.toast(format!("保存失败：{e}")),
+        }
+    }
+
     /// 该从哪儿续播（没有记录就 None）
-    fn resume_position(&self) -> Option<f64> {
-        if self.position_key.is_empty() {
+    fn resume_position(&self) -> Option<f64> {        if self.position_key.is_empty() {
             return None;
         }
         self.positions.get(&self.position_key).map(|e| e.pos)
@@ -830,6 +996,21 @@ impl PlayerApp {
             Some("running") | Some("translating")
         );
 
+        // 字幕表跟着播放位置挪高亮。正在输入时不让它跟着滚：
+        // 否则播放往前走一句，正在改的那一行就被卷出视野。
+        if let Some(t) = self.table.as_mut() {
+            let typing = self
+                .gui
+                .as_ref()
+                .map(|g| g.ctx.egui_wants_keyboard_input())
+                .unwrap_or(false);
+            if typing {
+                t.current = t.row_at(position);
+            } else {
+                t.set_position(position);
+            }
+        }
+
         let st = UiState {
             media_name,
             engine_desc: self.engine_desc.clone(),
@@ -857,6 +1038,8 @@ impl PlayerApp {
                 None
             },
             workbench_stage: wb_state.map(|s| s.stage.clone()).unwrap_or_default(),
+            has_table: self.table.is_some(),
+            show_table: self.show_table && self.table.is_some(),
             video: video_img,
         };
 
@@ -868,8 +1051,9 @@ impl PlayerApp {
             let window = self.window.as_ref().unwrap();
             let gui = self.gui.as_mut().unwrap();
             let st = &st;
+            let mut table = self.table.as_mut();
             gui.egui_glow.run(window, |ui| {
-                let (acts, rect) = ui::draw(ui, st);
+                let (acts, rect) = ui::draw(ui, st, table.as_deref_mut());
                 actions.extend(acts);
                 video_rect_pts = rect;
             });
@@ -919,6 +1103,10 @@ impl PlayerApp {
                 UiAction::TogglePlaylist => self.show_playlist = !self.show_playlist,
                 UiAction::PlayIndex(i) => self.play_index(i),
                 UiAction::NewJob => self.new_job(),
+                UiAction::ToggleTable => self.show_table = !self.show_table,
+                UiAction::TranslateJob(lang) => self.submit_translate(lang),
+                UiAction::SaveToMedia => self.save_subtitle(),
+                UiAction::ReloadTable => self.reload_table(),
             }
         }
 
@@ -1235,6 +1423,9 @@ impl ApplicationHandler for PlayerApp {
         // ---- 画 UI ----
         self.draw_ui();
 
+        // ---- 字幕表：停手 800ms 后落盘 ----
+        self.flush_table_edits();
+
         // ---- 状态行 ----
         if let Some(p) = self.player.as_mut() {
             if self.last_print.elapsed() >= Duration::from_secs(1) {
@@ -1259,6 +1450,10 @@ impl ApplicationHandler for PlayerApp {
     }
 
     fn exiting(&mut self, _elwt: &ActiveEventLoop) {
+        // 退出前把还没落盘的字幕改动写掉：防抖那 800ms 里关窗口不该丢东西
+        if self.persist_table().is_some() {
+            eprintln!("退出时字幕改动没存上");
+        }
         // 退出前把当前位置存下来（下次好续播）
         self.save_position_now();
         self.teardown();
@@ -1546,6 +1741,8 @@ fn main() -> Result<()> {
         backend: backend_ep,
         wb_status,
         wb_source: String::new(),
+        table: None,
+        show_table: false,
         media_loaded: false,
         positions: Positions::load_default(),
         position_key: String::new(),
@@ -1557,6 +1754,11 @@ fn main() -> Result<()> {
         exit_requested: false,
         no_window: args.no_window,
     };
+    // 带 --workbench 启动时把字幕表也载进来：
+    // 不然「打开播放器就看着一个任务」这条路只能看不能改，得再点一次按钮
+    if let Some(job_id) = app.workbench.as_ref().map(|w| w.job_id().to_string()) {
+        app.load_table(&job_id);
+    }
     event_loop.run_app(&mut app).map_err(|e| anyhow!("事件循环退出：{e}"))?;
     Ok(())
 }
@@ -1592,6 +1794,8 @@ impl PlayerApp {
             backend: http::Endpoint::default(),
             wb_status: String::new(),
             wb_source: String::new(),
+            table: None,
+            show_table: false,
             media_loaded: false,
             positions: Positions::default(),
             position_key: String::new(),

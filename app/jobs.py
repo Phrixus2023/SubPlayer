@@ -242,6 +242,37 @@ def submit_translate(job_id: str, segments: list | None = None, target_lang: str
     return job
 
 
+def update_segments(job_id: str, segments: list[dict], total: int | None = None) -> Job:
+    """把人工校对后的字幕写回任务并落盘（不触发翻译/导出）。
+
+    只改 ``segments``，不动 ``status``/``phase``——校对不等于推进阶段。
+
+    两条守卫，都是为了「别悄悄吃掉数据」：
+    - 转录/翻译**正在跑**时拒绝：循环会把 ``job.segments`` 整体覆盖掉，
+      这时候写进去的编辑活不过下一次检查点；
+    - 句数对不上就拒绝：编辑器拿着旧快照来存（比如中途续跑补了后半段），
+      整体替换会把多出来的句子抹掉。
+
+    参数 total 是客户端「载入时有几段」，None 表示不做这项校验。
+    """
+    job = get_job(job_id)
+    if job is None:
+        raise KeyError(job_id)
+    if job.status in ("pending", "running", "translating"):
+        raise ValueError(f"任务正在执行（{job.stage}），等这一段跑完再改")
+    if total is not None and total != len(job.segments):
+        raise ValueError(f"字幕已变化（{total} → {len(job.segments)} 句），请重新载入")
+    job.segments = segments
+    # 转录被取消/中断的任务还留着续跑点：校对过的前缀要同步进检查点，
+    # 否则点「继续转录」会把改过的句子丢掉；续跑位置也不能被打回 0。
+    if job.phase == "transcribe" and job.status in ("cancelled", "interrupted") and segments:
+        job.ckpt_segments = list(segments)
+        tail = float(segments[-1].get("end") or 0.0)
+        job.ckpt_offset = max(job.ckpt_offset, tail)
+    _persist(job, final=True)
+    return job
+
+
 def request_cancel(job_id: str) -> None:
     """请求取消：真正的退出点在识别/翻译循环的检查点上。"""
     job = get_job(job_id)
