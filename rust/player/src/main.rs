@@ -234,6 +234,8 @@ struct PlayerApp {
     pending_subtitle: Option<PathBuf>,
     /// 工作台联动（None = 独立播放）
     workbench: Option<workbench::Workbench>,
+    /// 工作台后端地址（AI 接入时用来操作任务：不绑定任务也能用）
+    backend: http::Endpoint,
     /// 工作台状态摘要，显示在顶栏
     wb_status: String,
     /// 工作台里的源文件名（顶栏显示用）
@@ -1361,11 +1363,14 @@ fn main() -> Result<()> {
         args.start
     );
 
+    // 工作台后端地址：AI 接入时也用它（不绑定任务也能列任务、翻字幕）
+    let backend_ep = http::Endpoint::parse(&args.workbench_url)
+        .map_err(|e| anyhow!("工作台地址不对：{e}"))?;
+
     // 工作台模式：连上本机后端，后面靠轮询跟着转录进度跑
     let (workbench, wb_status) = match args.workbench.as_deref() {
         Some(job_id) => {
-            let ep = http::Endpoint::parse(&args.workbench_url)
-                .map_err(|e| anyhow!("工作台地址不对：{e}"))?;
+            let ep = backend_ep.clone();
             eprintln!("工作台：{} @ {}:{}", job_id, ep.host, ep.port);
             (
                 Some(workbench::Workbench::new(ep, job_id)),
@@ -1419,6 +1424,7 @@ fn main() -> Result<()> {
         engine_desc: String::new(),
         pending_subtitle: None,
         workbench,
+        backend: backend_ep,
         wb_status,
         wb_source: String::new(),
         media_loaded: false,
@@ -1464,6 +1470,7 @@ impl PlayerApp {
             engine_desc: String::new(),
             pending_subtitle: None,
             workbench: None,
+            backend: http::Endpoint::default(),
             wb_status: String::new(),
             wb_source: String::new(),
             media_loaded: false,

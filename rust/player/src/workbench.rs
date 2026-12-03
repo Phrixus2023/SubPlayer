@@ -108,11 +108,6 @@ impl Workbench {
         &self.job_id
     }
 
-    /// 后端地址（换任务时要用同一个地址）
-    pub fn endpoint(&self) -> &Endpoint {
-        &self.endpoint
-    }
-
     /// 视频地址：让 mpv 直接拉后端的流式媒体
     pub fn media_url(&self) -> String {
         format!(

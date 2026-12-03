@@ -136,7 +136,7 @@ libmpv 的 DLL 放在 `vendor/mpv/`，程序按 `SUBT_MPV_DLL` → exe 目录 �
 | `--control stdio` | `{"id":1,"cmd":"seek","args":{"time":378}}` | JSON 控制通道，一行一条命令 |
 | `--mcp` | MCP `tools/list` + `tools/call` | 标准 MCP 服务器（stdio, JSON-RPC 2.0） |
 
-- 15 条命令：`describe` `state` `play` `pause` `toggle` `seek` `set_volume` `set_mute`
+- 15 条命令（播放器侧）：`describe` `state` `play` `pause` `toggle` `seek` `set_volume` `set_mute`
   `load_media` `load_subtitle` `reload_subtitle` `list_jobs` `set_workbench_job` `fullscreen` `quit`
 - **加一个动作只改一张表**：三种出口自动同步，不会各写各的
 - 命令实现全部落在 `Engine` trait 之后——界面按的键、AI 发的命令、工作台下发的跳句指令走同一条路
@@ -144,6 +144,29 @@ libmpv 的 DLL 放在 `vendor/mpv/`，程序按 `SUBT_MPV_DLL` → exe 目录 �
 - 通道跑在 stdin/stdout 上，**日志一律走 stderr**——stdout 上混进一行日志就把协议流冲坏了
 - 注册成 MCP 服务器后（stdio，命令指向 exe，参数 `--mcp`），Claude Code / MCode 等就能直接调用：
   「打开任务 4e97e035f2a1 的视频」「跳到第 120 句」「列出所有任务」
+
+### M6（已完成）：AI 驱动整套工作台
+
+工作台侧的能力也接进同一张表（还是走播放器进程，用它那个手写 HTTP 客户端打后端），
+所以**一个 AI 能跑完整条链路**：列任务 → 看字幕 → 提交翻译 → 导出 → 跳到某句校验。
+
+新增 9 条命令：
+
+| 命令 | 作用 |
+|---|---|
+| `job_info` | 任务状态（阶段、进度、句数、已保存路径、报错） |
+| `job_segments` | 字幕段（序号/时间/原文/译文），可分段取（默认 20 句，最多 200） |
+| `job_translate` | 提交翻译（异步，用 `job_info` 轮询） |
+| `job_export` | 导出字幕内容（ass/srt × 原文/译文/双语） |
+| `job_save` | 把字幕存到源文件同目录 |
+| `job_offset` | 调整字幕整体偏移（ASR 时间轴校正） |
+| `job_cancel` / `job_resume` | 取消任务 / 从断点续跑 |
+| `seek_to_cue` | **按序号跳句**：第 N 句 → 换算成媒体时间 → 跳过去 |
+
+- 后端地址来自 `--workbench-url`（默认 `127.0.0.1:8765`），**不绑定任务也能用**这些命令
+- `job_segments` 默认只给 20 句：AI 的上下文有限，424 句一次塞进去会撑爆
+- `seek_to_cue` 走的是**媒体时间轴**：句子起点 + 字幕偏移，和网页端、播放器内部完全一致
+- 后端报错会把 FastAPI 的 `detail` 原样带回来（「任务不存在」这类提示才有用）
 
 ## 识别引擎
 

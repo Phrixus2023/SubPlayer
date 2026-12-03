@@ -157,9 +157,160 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "list_jobs",
-        summary: "列出工作台里的转录任务",
+        summary: "列出工作台里的转录任务（精简摘要）",
         params: &[],
         mutating: false,
+    },
+    Command {
+        name: "job_info",
+        summary: "某个任务的转录/翻译状态",
+        params: &[Param {
+            name: "job_id",
+            ty: "string",
+            required: true,
+            desc: "任务 id",
+        }],
+        mutating: false,
+    },
+    Command {
+        name: "job_segments",
+        summary: "某个任务的字幕段（原文 + 译文），按序号分段取",
+        params: &[
+            Param {
+                name: "job_id",
+                ty: "string",
+                required: true,
+                desc: "任务 id",
+            },
+            Param {
+                name: "from",
+                ty: "number",
+                required: false,
+                desc: "起始序号（从 0 起）",
+            },
+            Param {
+                name: "count",
+                ty: "number",
+                required: false,
+                desc: "取多少句（默认 20，最多 200）",
+            },
+        ],
+        mutating: false,
+    },
+    Command {
+        name: "job_translate",
+        summary: "提交翻译（异步；用 job_info 轮询进度）",
+        params: &[
+            Param {
+                name: "job_id",
+                ty: "string",
+                required: true,
+                desc: "任务 id",
+            },
+            Param {
+                name: "target_lang",
+                ty: "string",
+                required: false,
+                desc: "目标语言（默认 zh）",
+            },
+        ],
+        mutating: true,
+    },
+    Command {
+        name: "job_export",
+        summary: "导出字幕内容（ass/srt，双语/原文/译文）",
+        params: &[
+            Param {
+                name: "job_id",
+                ty: "string",
+                required: true,
+                desc: "任务 id",
+            },
+            Param {
+                name: "kind",
+                ty: "string",
+                required: false,
+                desc: "source / target / bilingual（默认 bilingual）",
+            },
+            Param {
+                name: "fmt",
+                ty: "string",
+                required: false,
+                desc: "ass / srt（默认 ass）",
+            },
+        ],
+        mutating: true,
+    },
+    Command {
+        name: "job_save",
+        summary: "把字幕存到源文件同目录（同名，带 .bak 备份）",
+        params: &[Param {
+            name: "job_id",
+            ty: "string",
+            required: true,
+            desc: "任务 id",
+        }],
+        mutating: true,
+    },
+    Command {
+        name: "job_offset",
+        summary: "调整字幕整体偏移（秒，正数往后）",
+        params: &[
+            Param {
+                name: "job_id",
+                ty: "string",
+                required: true,
+                desc: "任务 id",
+            },
+            Param {
+                name: "offset",
+                ty: "number",
+                required: true,
+                desc: "偏移秒数（-10 ~ 10）",
+            },
+        ],
+        mutating: true,
+    },
+    Command {
+        name: "job_cancel",
+        summary: "取消正在执行的转录/翻译",
+        params: &[Param {
+            name: "job_id",
+            ty: "string",
+            required: true,
+            desc: "任务 id",
+        }],
+        mutating: true,
+    },
+    Command {
+        name: "job_resume",
+        summary: "从断点继续转录",
+        params: &[Param {
+            name: "job_id",
+            ty: "string",
+            required: true,
+            desc: "任务 id",
+        }],
+        mutating: true,
+    },
+    Command {
+        name: "seek_to_cue",
+        summary: "跳到某个任务的第 N 句字幕（按序号，不是时间）",
+        params: &[
+            Param {
+                name: "index",
+                ty: "number",
+                required: true,
+                desc: "句子序号（从 0 起）",
+            },
+            Param {
+                name: "job_id",
+                ty: "string",
+                required: false,
+                desc: "任务 id（不给就用当前绑定的任务）",
+            },
+        ],
+        mutating: true,
     },
     Command {
         name: "set_workbench_job",
@@ -289,22 +440,7 @@ pub fn run(app: &mut crate::PlayerApp, name: &str, args: &Value) -> Result<Value
                 }
                 _ => return Err("要给 time（绝对秒）或 relative（相对秒）".to_string()),
             };
-            // 媒体还没加载完：mpv 会拒绝 seek。排个队，文件一好就跳
-            if !app.media_loaded {
-                app.pending_seek = Some(target);
-                let mut v = ok_value();
-                v.set("queued", Value::from(true));
-                v.set("position", Value::from(target));
-                return Ok(v);
-            }
-            let p = app
-                .player
-                .as_mut()
-                .ok_or_else(|| "播放器还没准备好".to_string())?;
-            p.seek(target).map_err(|e| format!("跳转失败：{e:#}"))?;
-            let mut v = ok_value();
-            v.set("position", Value::from(target));
-            Ok(v)
+            seek_to(app, target)
         }
         "set_volume" => {
             let vol = need_num(args, "volume")?;
@@ -358,28 +494,206 @@ pub fn run(app: &mut crate::PlayerApp, name: &str, args: &Value) -> Result<Value
             Ok(ok_value())
         }
         "list_jobs" => {
-            let ep = app
-                .workbench
-                .as_ref()
-                .ok_or_else(|| "当前不是工作台模式，没有任务列表".to_string())?
-                .endpoint()
-                .clone();
-            let url = format!("http://{}:{}/api/jobs", ep.host, ep.port);
-            let resp = http::get(&ep, &url, None, Duration::from_secs(5))
-                .map_err(|e| format!("连工作台失败：{e}"))?;
-            if !resp.is_ok() {
-                return Err(format!("工作台返回 HTTP {}", resp.status));
+            let v = wb_get(app, "/api/jobs")?;
+            let items = v.as_array().ok_or_else(|| "任务列表格式不对".to_string())?;
+            // 精简：原始对象字段太多，对 AI 没用
+            let mut out = Vec::new();
+            for j in items {
+                let mut o = Value::object();
+                for key in [
+                    "id",
+                    "source_name",
+                    "status",
+                    "stage",
+                    "phase",
+                    "duration",
+                    "target_lang",
+                    "language",
+                    "saved_path",
+                ] {
+                    o.set(key, j.get(key).cloned().unwrap_or(Value::Null));
+                }
+                out.push(o);
             }
-            Value::parse(&resp.text()).ok_or_else(|| "工作台返回的不是 JSON".to_string())
+            Ok(Value::Arr(out))
+        }
+        "job_info" => {
+            let job_id = need_str(args, "job_id")?;
+            let j = wb_get(app, &format!("/api/jobs/{job_id}"))?;
+            let mut o = Value::object();
+            for key in [
+                "id",
+                "source_name",
+                "source_path",
+                "status",
+                "stage",
+                "phase",
+                "progress",
+                "duration",
+                "target_lang",
+                "language",
+                "sub_offset",
+                "saved_path",
+                "error",
+                "elapsed",
+            ] {
+                o.set(key, j.get(key).cloned().unwrap_or(Value::Null));
+            }
+            let n = j
+                .get("segments")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            o.set("segments_count", Value::from(n as i64));
+            Ok(o)
+        }
+        "job_segments" => {
+            let job_id = need_str(args, "job_id")?;
+            let from = args
+                .get("from")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                .max(0.0) as usize;
+            let count = args
+                .get("count")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(20.0)
+                .clamp(1.0, 200.0) as usize;
+            let j = wb_get(app, &format!("/api/jobs/{job_id}"))?;
+            let segs = j
+                .get("segments")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "这个任务还没有字幕".to_string())?;
+            let mut out = Vec::new();
+            for (i, s) in segs.iter().enumerate().skip(from).take(count) {
+                let mut o = Value::object();
+                o.set("index", Value::from(i as i64));
+                for key in ["start", "end"] {
+                    o.set(key, Value::from(s.get(key).and_then(|v| v.as_f64()).unwrap_or(0.0)));
+                }
+                o.set("text", s.get("text").cloned().unwrap_or(Value::Null));
+                o.set(
+                    "translation",
+                    s.get("translation").cloned().unwrap_or(Value::Null),
+                );
+                out.push(o);
+            }
+            let mut v = Value::object();
+            v.set("job_id", Value::from(job_id));
+            v.set("total", Value::from(segs.len() as i64));
+            v.set(
+                "offset",
+                Value::from(j.get("sub_offset").and_then(|v| v.as_f64()).unwrap_or(0.0)),
+            );
+            v.set("from", Value::from(from as i64));
+            v.set("segments", Value::Arr(out));
+            Ok(v)
+        }
+        "job_translate" => {
+            let job_id = need_str(args, "job_id")?;
+            let mut body = Value::object();
+            body.set(
+                "target_lang",
+                Value::from(
+                    args.get("target_lang")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("zh"),
+                ),
+            );
+            wb_post(app, &format!("/api/jobs/{job_id}/translate"), &body)
+        }
+        "job_export" => {
+            let job_id = need_str(args, "job_id")?;
+            let mut body = Value::object();
+            body.set(
+                "kind",
+                Value::from(
+                    args.get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("bilingual"),
+                ),
+            );
+            body.set(
+                "fmt",
+                Value::from(args.get("fmt").and_then(|v| v.as_str()).unwrap_or("ass")),
+            );
+            let r = wb_post(app, &format!("/api/jobs/{job_id}/export"), &body)?;
+            // 导出返回的是字幕文件本身，不是 JSON
+            let content = r
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let chars = content.chars().count();
+            let mut v = Value::object();
+            v.set("job_id", Value::from(job_id));
+            v.set("chars", Value::from(chars as i64));
+            v.set("content", Value::from(truncate(&content, 4000)));
+            v.set("truncated", Value::from(chars > 4000));
+            Ok(v)
+        }
+        "job_save" => {
+            let job_id = need_str(args, "job_id")?;
+            let mut body = Value::object();
+            body.set("kind", Value::from("bilingual"));
+            body.set("fmt", Value::from("ass"));
+            wb_post(app, &format!("/api/jobs/{job_id}/save"), &body)
+        }
+        "job_offset" => {
+            let job_id = need_str(args, "job_id")?;
+            let offset = need_num(args, "offset")?;
+            let mut body = Value::object();
+            body.set("offset", Value::from(offset));
+            wb_post(app, &format!("/api/jobs/{job_id}/offset"), &body)
+        }
+        "job_cancel" => {
+            let job_id = need_str(args, "job_id")?;
+            let body = Value::object();
+            wb_post(app, &format!("/api/jobs/{job_id}/cancel"), &body)
+        }
+        "job_resume" => {
+            let job_id = need_str(args, "job_id")?;
+            let body = Value::object();
+            wb_post(app, &format!("/api/jobs/{job_id}/resume"), &body)
+        }
+        "seek_to_cue" => {
+            let index = need_num(args, "index")?.round().max(0.0) as usize;
+            let job_id = match args.get("job_id").and_then(|v| v.as_str()) {
+                Some(s) => s.to_string(),
+                None => app
+                    .workbench
+                    .as_ref()
+                    .map(|w| w.job_id().to_string())
+                    .ok_or_else(|| "要指定 job_id（当前也没绑定任务）".to_string())?,
+            };
+            let j = wb_get(app, &format!("/api/jobs/{job_id}"))?;
+            let segs = j
+                .get("segments")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "这个任务还没有字幕".to_string())?;
+            let s = segs.get(index).ok_or_else(|| {
+                format!("没有第 {index} 句（这个任务共 {} 句）", segs.len())
+            })?;
+            // 字幕整体平移之后才落在媒体时间轴上
+            let offset = j.get("sub_offset").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let start = s.get("start").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let target = start + offset;
+            let mut v = seek_to(app, target)?;
+            v.set("job_id", Value::from(job_id));
+            v.set("index", Value::from(index as i64));
+            v.set(
+                "text",
+                s.get("text").cloned().unwrap_or(Value::Null),
+            );
+            v.set(
+                "translation",
+                s.get("translation").cloned().unwrap_or(Value::Null),
+            );
+            Ok(v)
         }
         "set_workbench_job" => {
             let job_id = need_str(args, "job_id")?;
-            let ep = app
-                .workbench
-                .as_ref()
-                .ok_or_else(|| "当前不是工作台模式".to_string())?
-                .endpoint()
-                .clone();
+            let ep = app.backend.clone();
             let wb = workbench::Workbench::new(ep, &job_id);
             let url = wb.media_url();
             let p = app
@@ -435,6 +749,11 @@ fn state(app: &crate::PlayerApp) -> Value {
         },
     );
     v.set("loaded", Value::from(app.media_loaded));
+    // 后端地址（AI 接入时用它操作任务）
+    v.set(
+        "backend",
+        Value::from(format!("{}:{}", app.backend.host, app.backend.port)),
+    );
     // 排队中的跳转（媒体还没加载好时）
     v.set(
         "pending_seek",
@@ -480,6 +799,95 @@ fn state(app: &crate::PlayerApp) -> Value {
     v
 }
 
+/// 跳到某个时间（媒体时间轴的秒数）
+///
+/// 媒体还没加载完时 mpv 会拒绝 seek：那就排个队，文件一好就跳。
+fn seek_to(app: &mut crate::PlayerApp, target: f64) -> Result<Value, String> {
+    if !app.media_loaded {
+        app.pending_seek = Some(target);
+        let mut v = ok_value();
+        v.set("queued", Value::from(true));
+        v.set("position", Value::from(target));
+        return Ok(v);
+    }
+    let p = app
+        .player
+        .as_mut()
+        .ok_or_else(|| "播放器还没准备好".to_string())?;
+    p.seek(target).map_err(|e| format!("跳转失败：{e:#}"))?;
+    let mut v = ok_value();
+    v.set("position", Value::from(target));
+    Ok(v)
+}
+
+/// GET 一个后端接口，返回解析后的 JSON
+///
+/// 路径只给路径部分（`/api/jobs/x`）：请求行用标准的 origin-form，
+/// Host 头由 http 模块补上。
+fn wb_get(app: &crate::PlayerApp, path: &str) -> Result<Value, String> {
+    let ep = &app.backend;
+    let resp = http::get(ep, path, None, Duration::from_secs(10))
+        .map_err(|e| format!("连工作台失败：{e}"))?;
+    if !resp.is_ok() {
+        return Err(format!(
+            "工作台返回 HTTP {}：{}",
+            resp.status,
+            detail_of(&resp.text())
+        ));
+    }
+    Value::parse(&resp.text()).ok_or_else(|| "工作台返回的不是 JSON".to_string())
+}
+
+/// POST 一个后端接口
+///
+/// 有些接口返回的是文件内容（导出字幕），不是 JSON——那种就包成 {"content": "..."}
+fn wb_post(app: &crate::PlayerApp, path: &str, body: &Value) -> Result<Value, String> {
+    let ep = &app.backend;
+    let text = body.to_json();
+    let resp = http::post_json(ep, path, &text, Duration::from_secs(20))
+        .map_err(|e| format!("连工作台失败：{e}"))?;
+    if !resp.is_ok() {
+        return Err(format!(
+            "工作台返回 HTTP {}：{}",
+            resp.status,
+            detail_of(&resp.text())
+        ));
+    }
+    let t = resp.text();
+    match Value::parse(&t) {
+        Some(v) => Ok(v),
+        None => {
+            let mut v = Value::object();
+            v.set("content", Value::from(t));
+            Ok(v)
+        }
+    }
+}
+
+/// 从错误响应里挖出后端给的说明（FastAPI 的 {"detail": "..."}）
+fn detail_of(text: &str) -> String {
+    let parsed = Value::parse(text)
+        .and_then(|v| {
+            v.get("detail")
+                .and_then(|d| d.as_str())
+                .map(|s| s.to_string())
+        });
+    match parsed {
+        Some(d) => d,
+        None => text.chars().take(120).collect(),
+    }
+}
+
+/// 截断长文本（AI 的上下文有限：字幕文件可能有几百句）
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max).collect();
+    out.push_str("\n…（已截断）");
+    out
+}
+
 /// 播放 / 暂停
 fn set_pause(app: &mut crate::PlayerApp, paused: bool) -> Result<(), String> {
     let p = app
@@ -515,6 +923,71 @@ fn ok_value() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    /// 起一个只会回固定内容的小服务
+    fn fake_backend(body: &str) -> (u16, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = body.to_string();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = String::new();
+            let mut buf = [0u8; 1024];
+            // 先读头，再按 Content-Length 把请求体读完
+            // （body 没读完就关连接的话，客户端那边会收到 RST）
+            let mut want: Option<usize> = None;
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if want.is_none() {
+                    if let Some(pos) = req.find("\r\n\r\n") {
+                        let head = &req[..pos];
+                        let len = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        // 期望收满的字节数：头 + 体
+                        want = Some(pos + 4 + len);
+                    }
+                }
+                if let Some(w) = want {
+                    if req.len() >= w {
+                        break;
+                    }
+                }
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            req
+        });
+        (port, handle)
+    }
+
+    fn app_for(port: u16) -> crate::PlayerApp {
+        let mut app = crate::PlayerApp::test_app();
+        app.backend = http::Endpoint {
+            host: "127.0.0.1".to_string(),
+            port,
+        };
+        app
+    }
 
     #[test]
     fn command_names_are_unique() {
@@ -561,5 +1034,67 @@ mod tests {
         let t = tool_json(lookup("set_volume").unwrap());
         let req = t.get("inputSchema").unwrap().get("required").unwrap();
         assert_eq!(req.as_array().unwrap()[0].as_str(), Some("volume"));
+    }
+
+    #[test]
+    fn gets_json_from_the_backend() {
+        let (port, handle) = fake_backend("{\"ok\":true,\"segments\":[{\"start\":1.5}]}");
+        let app = app_for(port);
+        let v = wb_get(&app, "/api/jobs/abc").unwrap();
+        assert_eq!(v.get("ok").unwrap().as_bool(), Some(true));
+        assert_eq!(
+            v.get("segments").unwrap().as_array().unwrap()[0]
+                .get("start")
+                .unwrap()
+                .as_f64(),
+            Some(1.5)
+        );
+        let req = handle.join().unwrap();
+        assert!(req.starts_with("GET /api/jobs/abc "));
+    }
+
+    #[test]
+    fn posts_json_to_the_backend() {
+        let (port, handle) = fake_backend("{\"ok\":true}");
+        let app = app_for(port);
+        let mut body = Value::object();
+        body.set("offset", Value::from(0.5));
+        let v = wb_post(&app, "/api/jobs/abc/offset", &body).unwrap();
+        assert_eq!(v.get("ok").unwrap().as_bool(), Some(true));
+        let req = handle.join().unwrap();
+        assert!(req.starts_with("POST /api/jobs/abc/offset "));
+        assert!(req.contains("\"offset\":0.5"));
+    }
+
+    #[test]
+    fn backend_errors_carry_the_detail() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).unwrap();
+            let body = "{\"detail\":\"任务不存在\"}";
+            let resp = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+        let app = app_for(port);
+        let e = wb_get(&app, "/api/jobs/nope").unwrap_err();
+        assert!(e.contains("任务不存在"), "错误信息里没有后端的说明：{e}");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn truncates_long_text() {
+        let long = "字".repeat(5000);
+        let t = truncate(&long, 10);
+        assert!(t.starts_with("字字字字字字字字字字"));
+        assert!(t.ends_with("（已截断）"));
+        assert_eq!(truncate("短", 10), "短");
     }
 }
