@@ -5,12 +5,13 @@ const { app, BrowserWindow, ipcMain, dialog } = require('electron')
 const path = require('path')
 const fs = require('fs')
 const http = require('http')
-const { spawn } = require('child_process')
+const { spawn, spawnSync } = require('child_process')
 
 const HOST = '127.0.0.1'
 const PORT = Number(process.env.SUBT_PORT || 8765)
 const ROOT = path.resolve(__dirname, '..')
 const PY = path.join(ROOT, '.venv', 'Scripts', 'python.exe')
+const PYW = path.join(ROOT, '.venv', 'Scripts', 'pythonw.exe')
 const LOG_DIR = path.join(ROOT, 'logs')
 
 let win = null
@@ -31,9 +32,31 @@ function ping() {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
+function stopOwnedServer() {
+  const proc = serverProc
+  if (!proc || proc.exitCode !== null) return
+  const pid = proc.pid
+  serverProc = null
+  if (process.platform === 'win32') {
+    // venv 的 python.exe 可能再拉一层真实解释器；只杀启动器会留下占用端口的孤儿。
+    // /T 结束整棵进程树，/F 与后端 run_backend.py 的清理方式一致。
+    const r = spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+      windowsHide: true,
+      stdio: 'ignore',
+      timeout: 10000,
+    })
+    if (r.error) {
+      try { process.kill(pid) } catch (e) { /* 进程可能已经退出 */ }
+    }
+  } else {
+    try { proc.kill('SIGTERM') } catch (e) { /* ignore */ }
+  }
+}
+
 async function ensureServer() {
   if (await ping()) return false
-  const exe = fs.existsSync(PY) ? PY : 'python'
+  // 与 run_backend.py 一致：优先 pythonw，避免 venv 跳板再拉解释器时弹出控制台。
+  const exe = fs.existsSync(PYW) ? PYW : (fs.existsSync(PY) ? PY : 'python')
   fs.mkdirSync(LOG_DIR, { recursive: true })
   const logFd = fs.openSync(path.join(LOG_DIR, 'server.log'), 'a')
   serverProc = spawn(
@@ -113,6 +136,7 @@ if (!gotLock) {
     try {
       await ensureServer()
     } catch (e) {
+      stopOwnedServer()
       dialog.showErrorBox('subtrans', String(e.message || e))
       app.quit()
       return
@@ -121,10 +145,10 @@ if (!gotLock) {
     app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow() })
   })
 
+  app.on('before-quit', stopOwnedServer)
+
   app.on('window-all-closed', () => {
-    if (serverProc && serverProc.exitCode === null) {
-      try { serverProc.kill() } catch (e) { /* ignore */ }
-    }
+    stopOwnedServer()
     app.quit()
   })
 }

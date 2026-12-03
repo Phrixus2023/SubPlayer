@@ -50,6 +50,9 @@ pub trait Engine {
     fn volume(&self) -> f64;
     fn set_mute(&mut self, muted: bool) -> Result<()>;
     fn is_muted(&self) -> bool;
+    /// 播放速度：1.0 为原速，会同时影响音频和媒体时钟
+    fn set_speed(&mut self, speed: f64) -> Result<()>;
+    fn speed(&self) -> f64;
     /// 加载外挂字幕（ASS/SRT）
     fn load_subtitle(&mut self, path: &Path) -> Result<()>;
     /// 热重载外挂字幕：字幕内容变了就地替换，不打断播放
@@ -258,6 +261,14 @@ impl Engine for MpvEngine {
 
     fn is_muted(&self) -> bool {
         self.mpv.get_flag("mute").unwrap_or(false)
+    }
+
+    fn set_speed(&mut self, speed: f64) -> Result<()> {
+        self.mpv.set_double("speed", speed)
+    }
+
+    fn speed(&self) -> f64 {
+        self.mpv.get_double("speed").unwrap_or(1.0)
     }
 
     fn load_subtitle(&mut self, path: &Path) -> Result<()> {

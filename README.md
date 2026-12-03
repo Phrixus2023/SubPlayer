@@ -125,7 +125,8 @@ cargo build --release
 启动失败会弹一个错误框，并把原因追加到 `%APPDATA%\subtrans\player-error.log`，
 不会再「闪一下就没了」。
 
-快捷键：空格 播放/暂停 · ← → 跳 5 秒 · ↑ ↓ 音量 · M 静音 · F 全屏 · L 播放列表。
+快捷键：空格 播放/暂停 · ← → 跳 5 秒 · ↑ ↓ 音量 · `[` `]` 逐级变速 · `0` 恢复 1× · M 静音 · F 全屏 · L 播放列表。
+底部控制栏也有速度下拉（0.5×–2×），选择会记住，切换媒体和下次启动都沿用。
 
 libmpv 的 DLL 放在 `vendor/mpv/`，程序按 `SUBT_MPV_DLL` → exe 目录 → 仓库 `vendor/mpv/` 的顺序找。
 
@@ -153,7 +154,8 @@ libmpv 的 DLL 放在 `vendor/mpv/`，程序按 `SUBT_MPV_DLL` → exe 目录 �
 - **字幕只在画面里出现一次**：外挂 ASS 交给 mpv 渲染（`sub-add` + `sub-reload`），
   控制栏不再重复印一行纯文本——那行会把双语的换行拍平成一条、也不跟字号/描边走，
   比画面里那份更差；删掉后控制栏从 96px 收到 78px，画面多出 18px
-- **拖放打开文件**，同目录同名字幕自动带上；播放列表（`L` 键）能切换
+- **拖放或多选添加文件**，同目录同名字幕自动带上；播放列表（`L` 键）支持切换、移除和上移/下移。
+  移除只清理列表，不删除磁盘文件；删除当前项不会停止播放。队列仅本次运行保留
 - **中文字体运行时从系统找**（Windows 上是黑体），不往仓库里塞字体文件
 - mpv 的 OSD 关掉了——时间/进度由我们的界面显示，两个 OSD 打架
 
@@ -190,8 +192,11 @@ libmpv 的 DLL 放在 `vendor/mpv/`，程序按 `SUBT_MPV_DLL` → exe 目录 �
 | `--control stdio` | `{"id":1,"cmd":"seek","args":{"time":378}}` | JSON 控制通道，一行一条命令 |
 | `--mcp` | MCP `tools/list` + `tools/call` | 标准 MCP 服务器（stdio, JSON-RPC 2.0） |
 
-- 15 条命令（播放器侧）：`describe` `state` `play` `pause` `toggle` `seek` `set_volume` `set_mute`
-  `load_media` `load_subtitle` `reload_subtitle` `list_jobs` `set_workbench_job` `fullscreen` `quit`
+- 31 条命令（含工作台任务操作）：播放器侧覆盖 `describe` `state` `play` `pause` `toggle` `seek`
+  `set_volume` `set_speed` `set_mute` `load_media` `playlist` `playlist_add` `playlist_remove`
+  `playlist_move` `load_subtitle` `reload_subtitle` `list_jobs` `set_workbench_job`
+  `subtitle_style` `fullscreen` `quit`，另有任务查询/翻译/导出/保存/偏移等命令；
+  完整参数以 `--describe` 的 JSON 为准
 - **加一个动作只改一张表**：三种出口自动同步，不会各写各的
 - 命令实现全部落在 `Engine` trait 之后——界面按的键、AI 发的命令、工作台下发的跳句指令走同一条路
 - `--no-window` 模式不开窗口也不出声（`vo=null`/`ao=null`），给纯脚本/CI 用

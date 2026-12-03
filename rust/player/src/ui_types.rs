@@ -27,6 +27,7 @@ pub struct UiState {
     pub duration: f64,
     pub volume: f64,
     pub muted: bool,
+    pub speed: f64,
     pub paused: bool,
     pub fullscreen: bool,
     pub show_playlist: bool,
@@ -67,10 +68,18 @@ pub enum UiAction {
     Seek(f64),
     SetVolume(f64),
     ToggleMute,
+    /// 直接选择播放速度（倍）
+    SetSpeed(f64),
     ToggleFullscreen,
     TogglePlaylist,
     /// 播放列表里点第几项
     PlayIndex(usize),
+    /// 打开系统文件框，添加一个或多个媒体到队列
+    AddPlaylist,
+    /// 从队列移除第几项（不删除磁盘文件、不停止播放）
+    RemovePlaylist(usize),
+    /// 上移（-1）或下移（+1）第几项
+    MovePlaylist { index: usize, direction: i32 },
     /// 新建转录任务（弹文件选择框）
     NewJob,
     /// 展开/收起字幕表

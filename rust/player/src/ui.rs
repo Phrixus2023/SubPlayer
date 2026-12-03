@@ -59,6 +59,53 @@ const PT_PER_SEC: f64 = 50.0;
 /// 按住 Shift 的精细档
 const PT_PER_SEC_FINE: f64 = 500.0;
 
+/// 可选速度档位。AI 和偏好设置可以取范围内的任意值，不受这个列表限制。
+pub const SPEED_STEPS: [f64; 10] = [0.5, 0.6, 0.75, 0.8, 0.9, 1.0, 1.25, 1.5, 1.75, 2.0];
+pub const SPEED_MIN: f64 = 0.5;
+pub const SPEED_MAX: f64 = 2.0;
+pub const SPEED_DEFAULT: f64 = 1.0;
+
+/// 统一的速度边界。非有限值回落到原速，避免 NaN 传进 mpv。
+pub fn clamp_speed(speed: f64) -> f64 {
+    if !speed.is_finite() {
+        SPEED_DEFAULT
+    } else {
+        speed.clamp(SPEED_MIN, SPEED_MAX)
+    }
+}
+
+/// 速度显示：最多两位小数（保留 0.75），去掉多余的 0。
+pub fn format_speed(speed: f64) -> String {
+    let s = format!("{speed:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// 在档位列表里逐级调整；到边界后停在边界，不循环。
+///
+/// AI 可以设 1.1 这种不在列表里的值：加速取第一个更高档，
+/// 减速取最后一个更低档，不要先就近归档再额外跳一格。
+pub fn step_speed(speed: f64, direction: i32) -> f64 {
+    let speed = clamp_speed(speed);
+    if direction == 0 {
+        return speed;
+    }
+    const EPS: f64 = 1e-9;
+    if direction > 0 {
+        SPEED_STEPS
+            .iter()
+            .copied()
+            .find(|v| *v > speed + EPS)
+            .unwrap_or(SPEED_MAX)
+    } else {
+        SPEED_STEPS
+            .iter()
+            .copied()
+            .rev()
+            .find(|v| *v < speed - EPS)
+            .unwrap_or(SPEED_MIN)
+    }
+}
+
 /// 画一帧，返回要执行的操作 + 视频区矩形（点坐标）
 pub fn draw(
     ui: &mut egui::Ui,
@@ -268,6 +315,33 @@ pub fn draw(
                     {
                         actions.push(UiAction::ToggleMute);
                     }
+                    // 播放速度：复读/校对常用，放在音量旁边。
+                    // 非原速用强调色，避免长期开着 0.8× 却没察觉。
+                    let speed_color = if (st.speed - SPEED_DEFAULT).abs() < 0.001 {
+                        TEXT_DIM
+                    } else {
+                        ACCENT
+                    };
+                    let speed_text = RichText::new(format!("{}×", format_speed(st.speed)))
+                        .size(12.0)
+                        .color(speed_color);
+                    let mut selected_speed = st.speed;
+                    let speed = egui::ComboBox::from_id_salt("playback_speed")
+                        .selected_text(speed_text)
+                        .width(62.0)
+                        .show_ui(ui, |ui| {
+                            for value in SPEED_STEPS {
+                                let label = format!("{}×", format_speed(value));
+                                ui.selectable_value(&mut selected_speed, value, label);
+                            }
+                        });
+                    if selected_speed.to_bits() != st.speed.to_bits() {
+                        actions.push(UiAction::SetSpeed(selected_speed));
+                    }
+                    speed.response.on_hover_text(
+                        "播放速度：[ / ] 逐级调整，0 恢复 1×（仅在未输入文字时）",
+                    );
+                    ui.add_space(4.0);
                     // 音量条：宽度收一点，别和进度条抢视觉
                     ui.spacing_mut().slider_width = 90.0;
                     let mut vol = st.volume;
@@ -322,32 +396,97 @@ pub fn draw(
                 ui.horizontal_centered(|ui| {
                     ui.label(RichText::new("播放列表").size(14.0).strong().color(TEXT));
                     theme::chip(ui, format!("{} 个", st.playlist.len()), TEXT_DIM, SURFACE);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_sized([58.0, 26.0], theme::primary_button("添加"))
+                            .on_hover_text("选择一个或多个视频/音频加入队列，不打断当前播放")
+                            .clicked()
+                        {
+                            actions.push(UiAction::AddPlaylist);
+                        }
+                    });
                 });
                 ui.separator();
+                if st.playlist.is_empty() {
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new("列表还是空的\n点「添加」，或把音视频拖进窗口")
+                            .size(11.0)
+                            .color(TEXT_FAINT),
+                    );
+                }
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for (i, (name, is_cur)) in st.playlist.iter().enumerate() {
-                        let text = if *is_cur {
-                            RichText::new(name).size(12.0).color(ACCENT).strong()
-                        } else {
-                            RichText::new(name).size(12.0).color(TEXT)
-                        };
-                        if ui.selectable_label(*is_cur, text).clicked() {
-                            actions.push(UiAction::PlayIndex(i));
-                        }
-                        // 副标题：字幕文件
-                        if let Some(sub) = st.playlist_subs.get(i).and_then(|s| s.as_ref()) {
-                            let subname = std::path::Path::new(sub)
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy();
-                            ui.label(
-                                RichText::new(format!("  {subname}"))
-                                    .color(TEXT_FAINT)
-                                    .size(10.0),
-                            );
-                        }
+                        ui.horizontal_top(|ui| {
+                            ui.vertical(|ui| {
+                                let text = if *is_cur {
+                                    RichText::new(name).size(12.0).color(ACCENT).strong()
+                                } else {
+                                    RichText::new(name).size(12.0).color(TEXT)
+                                };
+                                if ui
+                                    .add_sized([154.0, 22.0], egui::Button::new(text))
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::PlayIndex(i));
+                                }
+                                // 副标题：字幕文件
+                                if let Some(sub) =
+                                    st.playlist_subs.get(i).and_then(|s| s.as_ref())
+                                {
+                                    let subname = std::path::Path::new(sub)
+                                        .file_name()
+                                        .unwrap_or_default()
+                                        .to_string_lossy();
+                                    ui.label(
+                                        RichText::new(format!("  {subname}"))
+                                            .color(TEXT_FAINT)
+                                            .size(10.0),
+                                    );
+                                }
+                            });
+                            ui.add_space(2.0);
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    let up = ui.add_enabled(
+                                        i > 0,
+                                        theme::ghost_button("↑"),
+                                    );
+                                    if up.on_hover_text("上移").clicked() {
+                                        actions.push(UiAction::MovePlaylist {
+                                            index: i,
+                                            direction: -1,
+                                        });
+                                    }
+                                    let down = ui.add_enabled(
+                                        i + 1 < st.playlist.len(),
+                                        theme::ghost_button("↓"),
+                                    );
+                                    if down.on_hover_text("下移").clicked() {
+                                        actions.push(UiAction::MovePlaylist {
+                                            index: i,
+                                            direction: 1,
+                                        });
+                                    }
+                                    let del = ui.add(theme::ghost_button("删"));
+                                    if del
+                                        .on_hover_text("从列表移除（不删除磁盘文件，也不停止播放）")
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::RemovePlaylist(i));
+                                    }
+                                });
+                            });
+                        });
+                        ui.add_space(2.0);
                     }
                 });
+                ui.separator();
+                ui.label(
+                    RichText::new("移除只清理列表，不会删除磁盘文件。")
+                        .size(10.0)
+                        .color(TEXT_FAINT),
+                );
             });
     }
 
@@ -1329,6 +1468,7 @@ mod tests {
             duration: 0.0,
             volume: 100.0,
             muted: false,
+            speed: 1.0,
             paused: true,
             fullscreen: false,
             show_playlist: false,
@@ -1379,6 +1519,30 @@ mod tests {
             text: text.into(),
             translation: String::new(),
         }
+    }
+
+    #[test]
+    fn speed_clamps_and_formats() {
+        assert_eq!(clamp_speed(1.0), 1.0);
+        assert_eq!(clamp_speed(0.1), 0.5);
+        assert_eq!(clamp_speed(4.0), 2.0);
+        assert_eq!(clamp_speed(f64::NAN), 1.0);
+        assert_eq!(clamp_speed(f64::INFINITY), 1.0);
+        assert_eq!(format_speed(1.0), "1");
+        assert_eq!(format_speed(1.25), "1.25");
+        assert_eq!(format_speed(0.8), "0.8");
+    }
+
+    #[test]
+    fn speed_steps_stop_at_ends() {
+        assert_eq!(step_speed(1.0, -1), 0.9);
+        assert_eq!(step_speed(1.0, 1), 1.25);
+        assert_eq!(step_speed(0.5, -1), 0.5);
+        assert_eq!(step_speed(2.0, 1), 2.0);
+        // AI 设了非档位值时，从最近的档位继续走。
+        assert_eq!(step_speed(1.1, 1), 1.25);
+        assert_eq!(step_speed(1.1, -1), 1.0);
+        assert_eq!(step_speed(1.4, 1), 1.5);
     }
 
     /// 无窗口跑几帧：egui 的布局/ID/虚拟滚动问题多半在这一层就炸，
@@ -1441,6 +1605,34 @@ mod tests {
         for _ in 0..2 {
             let acts = run(&ctx, &st, &mut tbl);
             assert!(!acts.iter().any(|a| matches!(a, UiAction::SetSubStyle(_))));
+        }
+    }
+
+    #[test]
+    fn playlist_panel_renders_empty_and_populated() {
+        let ctx = egui::Context::default();
+        let mut st = state(false);
+        st.show_playlist = true;
+        let mut tbl = table(Vec::new());
+        run(&ctx, &st, &mut tbl);
+
+        st.playlist = vec![
+            ("第一集.mp4".into(), true),
+            (
+                "这是一个名字非常非常长的音频文件，用来检查侧栏按钮会不会被挤出去.mp3"
+                    .into(),
+                false,
+            ),
+            ("第三集.wav".into(), false),
+        ];
+        st.playlist_subs = vec![
+            Some("第一集.ass".into()),
+            None,
+            Some("第三集.srt".into()),
+        ];
+        for _ in 0..3 {
+            let acts = run(&ctx, &st, &mut tbl);
+            assert!(acts.is_empty(), "只是绘制不应产生操作");
         }
     }
 

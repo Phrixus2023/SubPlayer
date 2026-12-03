@@ -25,6 +25,7 @@ mod host;
 mod http;
 mod json;
 mod mpv;
+mod playlist;
 mod positions;
 mod prefs;
 mod style;
@@ -199,6 +200,15 @@ fn load_last_job() -> Option<(String, String)> {
     Some((id, url))
 }
 
+/// 从偏好里恢复速度；缺失、损坏、非有限值都回原速，越界值钳到边界。
+fn preferred_speed(prefs: &Prefs) -> f64 {
+    prefs
+        .get("speed")
+        .and_then(|s| s.parse::<f64>().ok())
+        .map(ui::clamp_speed)
+        .unwrap_or(ui::SPEED_DEFAULT)
+}
+
 /// 后端上这个任务还在吗——双击启动时用它决定要不要接着上次的任务。
 /// 超时给得很短：后端没起的话不该让窗口干等。
 fn job_alive(ep: &http::Endpoint, job_id: &str) -> bool {
@@ -333,13 +343,6 @@ enum VideoMode {
     RenderApi,
 }
 
-/// 播放列表里的一项
-#[derive(Clone)]
-struct PlaylistItem {
-    media: PathBuf,
-    subtitle: Option<PathBuf>,
-}
-
 /// 整个应用状态
 struct PlayerApp {
     window: Option<Window>,
@@ -350,6 +353,8 @@ struct PlayerApp {
     media: PathBuf,
     subtitle: Option<PathBuf>,
     mute: bool,
+    /// 目标播放速度；引擎尚未初始化时也先记在这里
+    speed: f64,
     pause: bool,
     title: String,
     last_print: Instant,
@@ -358,10 +363,8 @@ struct PlayerApp {
     pending_seek: Option<f64>,
     /// 解析出来的字幕时间轴（用于进度条刻度和当前行显示）
     subtitles: Subtitles,
-    /// 播放列表
-    playlist: Vec<PlaylistItem>,
-    current: usize,
-    /// 当前索引在 playlist 里的下标；None 表示不在列表里（命令行直接开的）
+    /// 播放队列及当前项索引
+    playlist: playlist::Playlist,
     /// egui 渲染器
     gui: Option<Gui>,
     /// 拖放进来的文件（等下一帧处理）
@@ -485,7 +488,60 @@ unsafe extern "C" fn gl_get_proc_address(
 }
 
 impl PlayerApp {
+    /// 改播放速度并可跨次启动记住。引擎没初始化时只更新目标值，
+    /// resumed / FileLoaded 会再同步给 mpv。
+    fn set_speed(&mut self, speed: f64, remember: bool) -> Result<f64, String> {
+        let speed = ui::clamp_speed(speed);
+        if let Some(p) = self.player.as_mut() {
+            p.set_speed(speed)
+                .map_err(|e| format!("设置播放速度失败：{e:#}"))?;
+        }
+        self.speed = speed;
+        if remember {
+            self.prefs.set("speed", &ui::format_speed(speed));
+            self.prefs.save();
+        }
+        Ok(speed)
+    }
+
+    fn nudge_speed(&mut self, direction: i32) {
+        let target = if direction == 0 {
+            ui::SPEED_DEFAULT
+        } else {
+            ui::step_speed(self.speed, direction)
+        };
+        match self.set_speed(target, true) {
+            Ok(v) => self.toast(format!("播放速度 {}×", ui::format_speed(v))),
+            Err(e) => self.toast(e),
+        }
+    }
+
+    /// 把目标速度重新写给引擎：mpv 切文件后以这一设置为准。
+    fn sync_speed_to_engine(&mut self) {
+        if let Some(p) = self.player.as_mut() {
+            if let Err(e) = p.set_speed(self.speed) {
+                eprintln!("同步播放速度失败：{e:#}");
+            }
+        }
+    }
+
     fn handle_key(&mut self, key: Key) {
+        // 速度快捷键不需要先拿到引擎：无窗口/延迟初始化时也能先记目标值。
+        match key {
+            Key::Character(c) if c.as_str() == "[" => {
+                self.nudge_speed(-1);
+                return;
+            }
+            Key::Character(c) if c.as_str() == "]" => {
+                self.nudge_speed(1);
+                return;
+            }
+            Key::Character(c) if c.as_str() == "0" => {
+                self.nudge_speed(0);
+                return;
+            }
+            _ => {}
+        }
         let Some(p) = self.player.as_mut() else {
             return;
         };
@@ -570,11 +626,60 @@ impl PlayerApp {
         caption_at(self.table.as_ref(), &self.subtitles, pos)
     }
 
-    /// 打开一个文件（并挂上同名字幕）
-    fn open_media(&mut self, media: PathBuf, subtitle: Option<PathBuf>) {
-        let Some(p) = self.player.as_mut() else {
-            return;
+    /// 把字幕表里还没落盘的修改写回当前任务。
+    /// 切换任务/本地媒体前调用，不能直接把旧表覆盖掉。
+    fn save_pending_table(&mut self) -> Result<(), String> {
+        let Some(t) = self.table.as_mut() else {
+            return Ok(());
         };
+        if !t.dirty {
+            return Ok(());
+        }
+        if !t.editable() {
+            return Err("任务正在执行，字幕修改暂时无法保存".to_string());
+        }
+        let ep = self.backend.clone();
+        t.save(&ep)
+    }
+
+    /// 解除工作台绑定。旧任务的轮询、seek 指令和字幕表都必须一起撤掉，
+    /// 否则它们会把旧字幕挂到新视频上、把播放位置报错任务。
+    /// 调用前必须确认表里没有未落盘修改。
+    fn clear_workbench_binding(&mut self) {
+        self.workbench = None;
+        self.table = None;
+        self.show_table = false;
+        self.wb_status.clear();
+        self.wb_source.clear();
+        // 媒体自身的 subtitle/subtitles/pending_subtitle 由打开或载入成功的
+        // 调用方替换；打开失败时不能先清掉原任务的字幕状态。
+    }
+
+    /// 打开一个文件（并挂上同名字幕）。
+    /// 工作台绑定会在确认旧字幕已保存、新媒体已打开后解除。
+    fn open_media(&mut self, media: PathBuf, subtitle: Option<PathBuf>) -> Result<(), String> {
+        if self.workbench.is_some() {
+            if let Err(e) = self.save_pending_table() {
+                let msg = format!("旧任务字幕还没保存，已取消切换：{e}");
+                self.toast(msg.clone());
+                return Err(msg);
+            }
+        }
+        let Some(p) = self.player.as_mut() else {
+            return Err("播放器还没准备好".to_string());
+        };
+        // 先下发打开命令；命令本身失败时保留原工作台状态。
+        // 文件不存在、解码失败等异步错误要等 FileLoaded/EndFile，不在这一步判断。
+        if let Err(e) = p.open(&media) {
+            let msg = format!("打开失败：{e:#}");
+            self.toast(msg.clone());
+            return Err(msg);
+        }
+        self.clear_workbench_binding();
+        // 直接打开的文件不再由列表当前项代表；play_index 成功后会重新设置。
+        self.playlist.clear_current();
+        // FileLoaded 可能晚于切换才到，先作废旧任务的待挂载字幕。
+        self.pending_subtitle = None;
         // 同目录同名同扩展的字幕自动带上
         let sub = subtitle.or_else(|| find_sibling_subtitle(&media));
         self.media = media.clone();
@@ -592,10 +697,6 @@ impl PlayerApp {
         self.position_key = positions::media_key(&media);
         // 注意：不要清 pending_seek —— 命令行的 --start 是在 open_media 之前设好的，
         // 清掉它就丢了起播位置。切换文件时由 open_media 的调用方决定要不要重置。
-        if let Err(e) = p.open(&media) {
-            self.toast(format!("打开失败：{e:#}"));
-            return;
-        }
         // 字幕要等文件加载完再挂（见 about_to_wait 里的 FileLoaded）
         self.pending_subtitle = sub;
         // 标题
@@ -603,6 +704,7 @@ impl PlayerApp {
             let name = media.file_name().unwrap_or_default().to_string_lossy();
             let _ = w.set_title(&format!("subtrans 播放器 — {name}"));
         }
+        Ok(())
     }
 
     /// 加载最开始那份媒体（工作台模式拉后端流，独立模式用命令行给的文件）
@@ -633,12 +735,13 @@ impl PlayerApp {
             // 命令行给的文件也进播放列表，这样列表里能看到它、能切回去
             let media = self.media.clone();
             let sub = self.subtitle.clone();
-            self.playlist.push(PlaylistItem {
-                media: media.clone(),
-                subtitle: sub.clone(),
-            });
-            self.current = 0;
-            self.open_media(media, sub);
+            self.playlist.push(playlist::Item::new(media.clone(), sub.clone()));
+            match self.open_media(media, sub) {
+                Ok(()) => {
+                    self.playlist.set_current(0);
+                }
+                Err(e) => eprintln!("初始媒体打开失败：{e}"),
+            }
         }
         Ok(())
     }
@@ -665,14 +768,57 @@ impl PlayerApp {
         self.control = Some(ch);
     }
 
-    /// 切到播放列表里的第 i 项
-    fn play_index(&mut self, i: usize) {
-        if i >= self.playlist.len() {
-            return;
+    /// 切到播放列表里的第 i 项。
+    /// 返回 false 表示索引无效、引擎打开失败，或旧工作台字幕保存失败。
+    fn play_index(&mut self, i: usize) -> bool {
+        let Some(item) = self.playlist.items().get(i).cloned() else {
+            return false;
+        };
+        match self.open_media(item.media, item.subtitle) {
+            Ok(()) => {
+                self.playlist.set_current(i);
+                true
+            }
+            Err(_) => false,
         }
-        self.current = i;
-        let item = self.playlist[i].clone();
-        self.open_media(item.media, item.subtitle);
+    }
+
+    /// 把音视频加入队列；返回新增数量。重复路径不重复添加。
+    fn enqueue_media(&mut self, paths: impl IntoIterator<Item = PathBuf>) -> usize {
+        let existing: Vec<PathBuf> = self
+            .playlist
+            .items()
+            .iter()
+            .map(|it| it.media.clone())
+            .collect();
+        let mut existing = existing;
+        let mut added = 0;
+        for media in paths {
+            if existing.iter().any(|p| same_media_path(p, &media)) {
+                continue;
+            }
+            let sub = find_sibling_subtitle(&media);
+            self.playlist
+                .push(playlist::Item::new(media.clone(), sub));
+            existing.push(media);
+            added += 1;
+        }
+        added
+    }
+
+    /// 从队列移除一项。只删列表记录，不删文件、不停止当前播放。
+    fn remove_playlist_item(&mut self, index: usize) -> bool {
+        let Some(was_current) = self.playlist.remove(index) else {
+            return false;
+        };
+        if was_current {
+            self.toast("已从列表移除当前项（继续播放，不删除磁盘文件）");
+        }
+        true
+    }
+
+    fn move_playlist_item(&mut self, index: usize, direction: i32) -> bool {
+        self.playlist.move_by(index, direction).is_some()
     }
 
     /// 右下角弹个提示，3 秒后自动消失
@@ -864,6 +1010,31 @@ impl PlayerApp {
         if let Some(e) = first_error {
             self.toast(format!("字幕保存失败：{e}"));
         }
+    }
+
+    /// 用户或 AI 主动载入本地字幕。
+    /// 成功后退出旧任务绑定，避免后台轮询立刻把任务字幕又重载回来。
+    fn load_external_subtitle(&mut self, path: &Path) -> Result<usize, String> {
+        if self.workbench.is_some() {
+            if let Err(e) = self.save_pending_table() {
+                let msg = format!("旧任务字幕还没保存，已取消载入：{e}");
+                self.toast(msg.clone());
+                return Err(msg);
+            }
+        }
+        let Some(p) = self.player.as_mut() else {
+            return Err("播放器还没准备好".to_string());
+        };
+        if let Err(e) = p.load_subtitle(path) {
+            return Err(format!("字幕加载失败：{e:#}"));
+        }
+        if self.workbench.is_some() {
+            self.clear_workbench_binding();
+        }
+        self.pending_subtitle = None;
+        self.subtitle = Some(path.to_path_buf());
+        self.subtitles = Subtitles::load(path);
+        Ok(self.subtitles.cues.len())
     }
 
     /// 把字幕挂到当前播放的媒体上
@@ -1159,41 +1330,49 @@ impl PlayerApp {
         Some(VideoImage { texture_id })
     }
 
-    /// 拖放进来的文件：视频进播放列表，字幕跟着视频走
+    /// 拖放进来的文件：视频/音频进播放列表，字幕跟着媒体走
     fn handle_dropped(&mut self, files: &[PathBuf]) {
-        let mut added = 0;
+        let mut media = Vec::new();
         for f in files {
             match classify_media(f) {
-                MediaKind::Video => {
-                    let sub = find_sibling_subtitle(f);
-                    self.playlist.push(PlaylistItem {
-                        media: f.clone(),
-                        subtitle: sub,
-                    });
-                    added += 1;
-                }
-                MediaKind::Subtitle => {
-                    // 单独拖进来的字幕：挂到当前播放的文件上
-                    if let Some(p) = self.player.as_mut() {
-                        match p.load_subtitle(f) {
-                            Ok(()) => {
-                                self.subtitle = Some(f.clone());
-                                self.subtitles = Subtitles::load(f);
-                                let n = self.subtitles.cues.len();
-                                self.toast(format!("已载入字幕（{n} 句）"));
-                            }
-                            Err(e) => self.toast(format!("字幕加载失败：{e:#}")),
-                        }
-                    }
-                }
+                MediaKind::Video | MediaKind::Audio => media.push(f.clone()),
+                MediaKind::Subtitle => match self.load_external_subtitle(f) {
+                    Ok(n) => self.toast(format!("已载入字幕（{n} 句）")),
+                    Err(e) => self.toast(e),
+                },
                 MediaKind::Other => {}
             }
         }
-        if added > 0 {
-            // 拖进来的第一个直接播
-            let idx = self.playlist.len() - added;
-            self.play_index(idx);
-            self.toast(format!("已加入 {added} 个文件"));
+        if !media.is_empty() {
+            let first_new = self.playlist.len();
+            let added = self.enqueue_media(media);
+            if added > 0 {
+                // 拖进来的第一个新文件直接播；切换被旧任务的未保存修改拦下时，
+                // 文件仍留在列表里，用户保存后可以再点。
+                if self.play_index(first_new) {
+                    self.toast(format!("已加入 {added} 个文件"));
+                }
+            } else {
+                self.toast("这些媒体已经在播放列表里");
+            }
+        }
+    }
+
+    /// 从系统文件框多选并加入队列；不自动切换、不打断当前播放。
+    fn add_playlist_files(&mut self) {
+        let paths = dialog::pick_media_files(self.hwnd(), "添加视频 / 音频到播放列表");
+        let media: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| matches!(classify_media(p), MediaKind::Video | MediaKind::Audio))
+            .collect();
+        if media.is_empty() {
+            return;
+        }
+        let added = self.enqueue_media(media);
+        if added == 0 {
+            self.toast("所选文件都已在播放列表里");
+        } else {
+            self.toast(format!("已加入 {added} 个文件；点击列表中的标题播放"));
         }
     }
 
@@ -1238,6 +1417,7 @@ impl PlayerApp {
             .map(|(m, _)| m.clone());
         let playlist: Vec<(String, bool)> = self
             .playlist
+            .items()
             .iter()
             .enumerate()
             .map(|(i, it)| {
@@ -1247,12 +1427,13 @@ impl PlayerApp {
                         .unwrap_or_default()
                         .to_string_lossy()
                         .to_string(),
-                    i == self.current,
+                    self.playlist.current() == Some(i),
                 )
             })
             .collect();
         let playlist_subs: Vec<Option<String>> = self
             .playlist
+            .items()
             .iter()
             .map(|it| {
                 it.subtitle
@@ -1304,6 +1485,7 @@ impl PlayerApp {
             duration,
             volume,
             muted,
+            speed: self.speed,
             paused,
             fullscreen: self.fullscreen,
             show_playlist: self.show_playlist,
@@ -1392,9 +1574,23 @@ impl PlayerApp {
                         let _ = p.set_mute(!p.is_muted());
                     }
                 }
+                UiAction::SetSpeed(speed) => {
+                    if let Err(e) = self.set_speed(speed, true) {
+                        self.toast(e);
+                    }
+                }
                 UiAction::ToggleFullscreen => self.toggle_fullscreen(),
                 UiAction::TogglePlaylist => self.show_playlist = !self.show_playlist,
-                UiAction::PlayIndex(i) => self.play_index(i),
+                UiAction::PlayIndex(i) => {
+                    self.play_index(i);
+                }
+                UiAction::AddPlaylist => self.add_playlist_files(),
+                UiAction::RemovePlaylist(i) => {
+                    self.remove_playlist_item(i);
+                }
+                UiAction::MovePlaylist { index, direction } => {
+                    self.move_playlist_item(index, direction);
+                }
                 UiAction::NewJob => self.new_job(),
                 UiAction::ToggleTable => self.show_table = !self.show_table,
                 UiAction::TranslateJob(lang) => self.submit_translate(lang),
@@ -1468,15 +1664,37 @@ impl PlayerApp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MediaKind {
     Video,
+    Audio,
     Subtitle,
     Other,
 }
 
-/// 按扩展名判断文件类型
+/// 列表去重：能规范化就按真实路径比，否则按平台的路径字符串比。
+fn same_media_path(a: &Path, b: &Path) -> bool {
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return a == b;
+    }
+    #[cfg(windows)]
+    {
+        let a = a.to_string_lossy().replace('/', "\\").to_lowercase();
+        let b = b.to_string_lossy().replace('/', "\\").to_lowercase();
+        a == b
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// 按扩展名判断文件类型。
+/// 音频名单与原生文件选择框、后端 `/api/media` 保持一致。
 fn classify_media(path: &Path) -> MediaKind {
     match ext_of(path).as_str() {
         "mp4" | "mkv" | "avi" | "mov" | "flv" | "webm" | "m4v" | "wmv" | "ts" | "mpg" | "mpeg"
         | "m2ts" | "rmvb" | "3gp" => MediaKind::Video,
+        "mp3" | "wav" | "flac" | "m4a" | "aac" | "ogg" | "opus" | "wma" | "aiff" => {
+            MediaKind::Audio
+        }
         "ass" | "ssa" | "srt" | "vtt" => MediaKind::Subtitle,
         _ => MediaKind::Other,
     }
@@ -1540,6 +1758,7 @@ impl ApplicationHandler for PlayerApp {
             self.engine_desc = player.describe();
             eprintln!("{}", self.engine_desc);
             self.player = Some(player);
+            self.sync_speed_to_engine();
             if self.load_initial_media().is_err() {
                 elwt.exit();
             }
@@ -1637,6 +1856,8 @@ impl ApplicationHandler for PlayerApp {
             elwt.exit();
             return;
         }
+
+        self.sync_speed_to_engine();
 
         if self.mute {
             if let Some(p) = self.player.as_mut() {
@@ -1749,6 +1970,8 @@ impl ApplicationHandler for PlayerApp {
                 EngineEvent::FileLoaded => {
                     eprintln!("文件已加载，开始播放");
                     self.media_loaded = true;
+                    // 某些 mpv 版本/配置会在换文件后重置 speed，重新写一次。
+                    self.sync_speed_to_engine();
                     // 这时候 track-list 才可靠：顺便定一下有没有画面
                     let probe = self.player.as_ref().and_then(|p| p.video_stream());
                     self.note_video_stream(probe);
@@ -2143,6 +2366,8 @@ fn run() -> Result<()> {
     });
 
     let event_loop = EventLoop::new()?;
+    let prefs = Prefs::load_default();
+    let speed = preferred_speed(&prefs);
     let mut app = PlayerApp {
         window: None,
         player: None,
@@ -2151,6 +2376,7 @@ fn run() -> Result<()> {
         media: args.media.clone(),
         subtitle: args.subtitle.clone(),
         mute: args.mute,
+        speed,
         pause: args.pause,
         title: if args.media.as_os_str().is_empty() {
             "subtrans 播放器".to_string()
@@ -2164,8 +2390,7 @@ fn run() -> Result<()> {
         last_line: String::new(),
         pending_seek: args.start,
         subtitles,
-        playlist: Vec::new(),
-        current: 0,
+        playlist: playlist::Playlist::new(),
         gui: None,
         pending_drop: Vec::new(),
         toast: None,
@@ -2187,7 +2412,7 @@ fn run() -> Result<()> {
         last_style_try: Instant::now() - Duration::from_secs(10),
         media_loaded: false,
         positions: Positions::load_default(),
-        prefs: Prefs::load_default(),
+        prefs,
         position_key: String::new(),
         last_position_save: Instant::now(),
         last_seek_at: None,
@@ -2220,14 +2445,14 @@ impl PlayerApp {
             media: PathBuf::new(),
             subtitle: None,
             mute: false,
+            speed: ui::SPEED_DEFAULT,
             pause: false,
             title: String::new(),
             last_print: Instant::now(),
             last_line: String::new(),
             pending_seek: None,
             subtitles: Subtitles::default(),
-            playlist: Vec::new(),
-            current: 0,
+            playlist: playlist::Playlist::new(),
             gui: None,
             pending_drop: Vec::new(),
             toast: None,
@@ -2269,10 +2494,81 @@ mod tests {
     use super::*;
     use crate::subs::Cue;
 
+    fn test_table(job_id: &str) -> table::SegTable {
+        table::SegTable {
+            job_id: job_id.into(),
+            rows: vec![table::SegRow {
+                start: 1.0,
+                end: 2.0,
+                text: "表里的原文".into(),
+                translation: "表里的译文".into(),
+            }],
+            total: 1,
+            status: "transcribed".into(),
+            dirty: false,
+            last_edit: None,
+            saving: false,
+            saved_at: None,
+            error: None,
+            follow: true,
+            scroll_to: None,
+            current: None,
+            sel: None,
+            target_lang: "zh".into(),
+            save_fmt: table::SAVE_FMT_DEFAULT.into(),
+            save_kind: table::SAVE_KIND_DEFAULT.into(),
+            find: Default::default(),
+            focus_row: None,
+        }
+    }
+
+    #[test]
+    fn enqueue_deduplicates_and_finds_sibling_subtitles() {
+        let dir = std::env::temp_dir().join(format!(
+            "subtrans_playlist_enqueue_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let media = dir.join("episode.mp4");
+        let sub = dir.join("episode.ass");
+        std::fs::write(&media, b"not-a-real-video").unwrap();
+        std::fs::write(&sub, b"[Script Info]").unwrap();
+
+        let mut app = PlayerApp::test_app();
+        let added = app.enqueue_media(vec![media.clone(), media.clone()]);
+        assert_eq!(added, 1, "同一批里的重复路径也要去掉");
+        assert_eq!(app.playlist.len(), 1);
+        assert_eq!(app.playlist.items()[0].subtitle, Some(sub));
+
+        let added = app.enqueue_media(vec![media]);
+        assert_eq!(added, 0);
+        assert_eq!(app.playlist.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn speed_preference_recovers_from_bad_values() {
+        let mut prefs = Prefs::open(std::env::temp_dir().join("subtrans_missing_speed_pref"));
+        prefs.set("speed", "not-a-number");
+        assert_eq!(preferred_speed(&prefs), 1.0);
+        prefs.set("speed", "0.1");
+        assert_eq!(preferred_speed(&prefs), 0.5);
+        prefs.set("speed", "1.75");
+        assert_eq!(preferred_speed(&prefs), 1.75);
+    }
+
     #[test]
     fn classifies_dropped_files() {
         assert_eq!(classify_media(Path::new("a.mp4")), MediaKind::Video);
         assert_eq!(classify_media(Path::new("a.MKV")), MediaKind::Video);
+        for ext in ["mp3", "wav", "flac", "m4a", "aac", "ogg", "opus", "wma", "aiff"] {
+            assert_eq!(
+                classify_media(Path::new(&format!("a.{ext}"))),
+                MediaKind::Audio,
+                "音频扩展名 {ext} 应该能拖入播放列表"
+            );
+        }
+        assert_eq!(classify_media(Path::new("a.MP3")), MediaKind::Audio);
         assert_eq!(classify_media(Path::new("a.ass")), MediaKind::Subtitle);
         assert_eq!(classify_media(Path::new("a.srt")), MediaKind::Subtitle);
         assert_eq!(classify_media(Path::new("a.txt")), MediaKind::Other);
@@ -2368,36 +2664,67 @@ mod tests {
 
         // 有字幕表时以表为准：译文跟着上，而且表里的时间和外挂字幕不一致
         // 时也该听表的（表的才是用户正在校对的那一份）
-        let tb = table::SegTable {
-            job_id: "j".into(),
-            rows: vec![table::SegRow {
-                start: 1.0,
-                end: 2.0,
-                text: "表里的原文".into(),
-                translation: "表里的译文".into(),
-            }],
-            total: 1,
-            status: "transcribed".into(),
-            dirty: false,
-            last_edit: None,
-            saving: false,
-            saved_at: None,
-            error: None,
-            follow: true,
-            scroll_to: None,
-            current: None,
-            sel: None,
-            target_lang: "zh".into(),
-            save_fmt: table::SAVE_FMT_DEFAULT.into(),
-            save_kind: table::SAVE_KIND_DEFAULT.into(),
-            find: Default::default(),
-            focus_row: None,
-        };
+        let tb = test_table("j");
         let c = caption_at(Some(&tb), &subs, 1.5).expect("表里这一句该显示");
         assert_eq!(c.main, "表里的原文", "有字幕表时不能被外挂字幕顶掉");
         assert_eq!(c.sub, "表里的译文");
         // 表里没覆盖到的时候仍然可以回落到外挂字幕
         assert_eq!(caption_at(Some(&tb), &subs, 3.5).unwrap().main, "またね");
+    }
+
+    #[test]
+    fn busy_workbench_blocks_local_open_and_keeps_binding() {
+        let mut app = PlayerApp::test_app();
+        app.workbench = Some(workbench::Workbench::new(app.backend.clone(), "old-job"));
+        let mut t = test_table("old-job");
+        t.status = "running".into();
+        t.dirty = true;
+        app.table = Some(t);
+
+        let err = app
+            .open_media(PathBuf::from("local.mp3"), None)
+            .expect_err("执行中的任务不能在未保存编辑时切走");
+        assert!(err.contains("正在执行"), "实际错误：{err}");
+        assert_eq!(app.workbench.as_ref().unwrap().job_id(), "old-job");
+        assert_eq!(app.table.as_ref().unwrap().job_id, "old-job");
+        assert!(app.table.as_ref().unwrap().dirty);
+    }
+
+    #[test]
+    fn same_workbench_job_is_idempotent() {
+        let mut app = PlayerApp::test_app();
+        app.workbench = Some(workbench::Workbench::new(app.backend.clone(), "old-job"));
+        let mut t = test_table("old-job");
+        t.dirty = true;
+        t.rows[0].text = "尚未落盘的修改".into();
+        app.table = Some(t);
+
+        let mut args = json::Value::object();
+        args.set("job_id", json::Value::from("old-job"));
+        caps::run(&mut app, "set_workbench_job", &args)
+            .expect("同一任务重复挂载不应访问引擎或网络");
+        let t = app.table.as_ref().unwrap();
+        assert!(t.dirty);
+        assert_eq!(t.rows[0].text, "尚未落盘的修改");
+    }
+
+    #[test]
+    fn clearing_binding_drops_job_state_but_not_media_subtitle() {
+        let mut app = PlayerApp::test_app();
+        app.workbench = Some(workbench::Workbench::new(app.backend.clone(), "old-job"));
+        app.table = Some(test_table("old-job"));
+        app.show_table = true;
+        app.wb_status = "转录中".into();
+        app.wb_source = "old.mp4".into();
+        app.subtitle = Some(PathBuf::from("current.ass"));
+
+        app.clear_workbench_binding();
+        assert!(app.workbench.is_none());
+        assert!(app.table.is_none());
+        assert!(!app.show_table);
+        assert!(app.wb_status.is_empty());
+        assert!(app.wb_source.is_empty());
+        assert_eq!(app.subtitle, Some(PathBuf::from("current.ass")));
     }
 
     #[test]

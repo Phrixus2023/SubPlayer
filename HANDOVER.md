@@ -1,7 +1,7 @@
 # 任务转交清单
 
 > **给接手的一方**：读完这一份就能直接干活，不用翻历史对话。
-> 快照时间：2026-12-03 · 对应提交 `2ed4459`（tag `v0.5.0`）· 分支 `main` · 工作区干净
+> 快照时间：2026-12-04 · 对应提交 `2ed4459`（tag `v0.5.0`）· 分支 `main` · M18–M20 改动尚未提交
 > 项目路径：`D:\Work\OpenCodeProject\subtrans`
 
 ---
@@ -58,6 +58,9 @@
 | M15 | 时间两端可拖 | 时间列拆成「起点 → 终点」两个 62px 把手，拖动改单端（50pt=1 秒，Shift 精细十倍）；`drag_edge` 只夹紧三条底线：起点不越过上一句起点、不越过自己终点（留 0.05s）、终点不越过下一句终点（允许句间重叠）；拖动每帧只 `note_time_edit` 不重扫查找 |
 | M16 | 导出格式扩到六种 | ASS / SRT / VTT / TTML / JSON / Markdown × 原文/译文/双语。`FORMAT_META` 一处定义扩展名/MIME/BOM；VTT 挡 `-->` 与空行、TTML 转义 XML、JSON 不折行不消毒、MD 出审校表格；网页导出改「格式下拉 + 三个内容按钮」 |
 | M17 | 播放器也能选存盘格式 | 字幕表头两个下拉（内容 + 格式）挨着「存到同目录」；选择落 `prefs.txt` 下次沿用；`job_save`/`job_export` 命令收 `kind`/`fmt`，认不出的值报错而不是回落 ASS |
+| M18 | 音视频拖放与本地状态隔离 | 拖放支持九种音频；本地媒体/字幕成功打开后退出旧工作台绑定，旧轮询/seek/字幕表不再覆盖本地播放；切换前先保存未落盘编辑，保存或打开失败则保留原任务。重复挂载同一任务幂等，不重拉表格冲掉编辑 |
+| M19 | 播放速度控制 | 底部速度下拉 0.5–2.0×；`[`/`]` 按档位调整、`0` 回 1×；任意有限值可由 AI `set_speed` 设置，越界钳制、NaN/Infinity 拒绝；速度写 `prefs.txt`，切文件与引擎初始化后重新同步。`state` 返回 `speed` |
+| M20 | 播放列表增删排序 | `playlist.rs` 独立队列模型；原生文件框支持多选并入队（不打断播放），每项可上移/下移/移除，拖放立即播放首个新文件并按路径去重。当前项随移动跟随、删除其前置项自动修正索引；删当前项只取消高亮，不停止播放、不删磁盘文件。AI 新增 `playlist/add/remove/move`，`state` 增加 `playlist_index/count`。队列仅本次运行保留 |
 
 ### AI 接入的三层模型（**这是这个项目的设计核心，务必理解**）
 
@@ -68,8 +71,9 @@ MCP      = 接口标准    --mcp，标准 JSON-RPC 2.0（stdio）
 ```
 
 - **唯一事实源**：`rust/player/src/caps.rs` 里的 `COMMANDS` 表。改一个动作只改这张表，三种出口自动同步。
-- **26 条命令**：播放器侧 16 条（`describe` `state` `play` `pause` `toggle` `seek` `set_volume`
-  `set_mute` `load_media` `load_subtitle` `reload_subtitle` `list_jobs` `set_workbench_job`
+- **31 条命令**：播放器侧 21 条（`describe` `state` `play` `pause` `toggle` `seek` `set_volume`
+  `set_speed` `set_mute` `load_media` `playlist` `playlist_add` `playlist_remove` `playlist_move`
+  `load_subtitle` `reload_subtitle` `list_jobs` `set_workbench_job`
   `subtitle_style` `fullscreen` `quit`）+ 工作台侧 10 条（`job_info` `job_segments` `job_translate`
   `job_export` `job_save` `job_offset` `job_cancel` `job_resume` `job_start` `seek_to_cue`）。
 - **MCP 宿主放在 Rust 播放器侧**（stdio），**没有**写 Python 侧的 MCP server——零新依赖，符合项目调性。
@@ -164,10 +168,10 @@ cargo build --release
 .\target\release\subtrans-player.exe --describe              # 打印能力清单
 .\target\release\subtrans-player.exe --mcp --mute            # MCP 服务器（stdio）
 
-# 测试基线（当前应当全绿）
-cargo test                              # 56 passed
+# 测试基线（2026-12-04：当前应当全绿）
+cargo test                              # 133 passed, 2 ignored（需本机后端/显式启用）
 cd D:\Work\OpenCodeProject\subtrans
-.venv\Scripts\python.exe scripts\test_units.py   # 94 项全部通过
+.venv\Scripts\python.exe scripts\test_units.py   # 210 项全部通过
 ```
 
 ### MCP 注册（MCode profile）
@@ -291,9 +295,15 @@ timeout_ms  = 30000
   `save_subtitle`，所以存出来的文件与网页导出完全一致。选择落 `%APPDATA%\subtrans\prefs.txt`，
   下次启动沿用；`caps.rs` 的 `job_save` / `job_export` 也收 `kind` / `fmt`（给错值直接报错，
   不悄悄回落成 ASS——AI 要 VTT 却拿到 ASS 是最难查的那种错）
-- **播放列表管理**（现在只是 `L` 键切列表，没有增删排序）、**书签**、**截图**、**变速**、**多字幕轨**
+- **播放列表持久化 / 自动连播 / 拖拽排序**：M20 已支持添加、移除、上移下移和当前项索引维护，
+  但队列不落盘、不会自动播下一首，也还不是鼠标拖拽排序；**书签**、**截图**、**多字幕轨**
+- ~~**变速**~~ **已完成（M19）**：0.5–2.0×，界面/快捷键/AI 命令与偏好持久化均已接通
 - **拖放白名单**（`main.rs:884`）现在是硬编码扩展名表，建议改成「交给 mpv 探测」
-- **音频文件拖进来会被忽略**（命令行能播）——拖放路径没处理音频
+- ~~**音频文件拖进来会被忽略**~~ **已完成（2026-12-04）**：拖放分类补上
+  mp3/wav/flac/m4a/aac/ogg/opus/wma/aiff，与原生选择框、后端媒体表一致；
+  音视频统一进播放列表并自动挂同名字幕。本地媒体/字幕打开时会先保存旧工作台表，
+  打开命令成功后解除任务轮询、seek 与字幕表绑定，避免旧任务字幕串到本地播放；
+  切换前先保存未落盘编辑，保存失败或打开命令失败则保留原任务。
 - ~~**纯音频播放时看不到字幕文字**~~ **已完成（M14）**：引擎按 `track-list` 判断有没有
   视频轨（排除 `albumart` 封面图），连续两次探到「没有」才切换；此时中央面板改画
   「字幕舞台」——主行 + 译文居中、长句按 78% 宽度折行、字号跟视频区高度走（18~44pt），

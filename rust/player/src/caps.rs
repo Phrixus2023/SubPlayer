@@ -10,7 +10,7 @@
 //! 命令的实现全部落在 `Engine` trait 之后：界面按的键、AI 发的命令、
 //! 工作台下发的跳句指令，走的是同一条路，不会各走各的。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::engine::Engine;
@@ -51,7 +51,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "state",
-        summary: "当前播放状态快照（位置、时长、音量、字幕、工作台任务）",
+        summary: "当前播放状态快照（位置、时长、音量、速度、字幕、工作台任务）",
         params: &[],
         mutating: false,
     },
@@ -104,6 +104,17 @@ pub const COMMANDS: &[Command] = &[
         mutating: true,
     },
     Command {
+        name: "set_speed",
+        summary: "设置播放速度（0.5–2.0 倍，1.0 为原速；超出范围自动钳到边界）",
+        params: &[Param {
+            name: "speed",
+            ty: "number",
+            required: true,
+            desc: "播放速度，0.5–2.0；会记住作为下次启动默认值",
+        }],
+        mutating: true,
+    },
+    Command {
         name: "set_mute",
         summary: "静音开关",
         params: &[Param {
@@ -129,6 +140,67 @@ pub const COMMANDS: &[Command] = &[
                 ty: "string",
                 required: false,
                 desc: "字幕文件路径（不给就找同目录同名的）",
+            },
+        ],
+        mutating: true,
+    },
+    Command {
+        name: "playlist",
+        summary: "查询播放队列：顺序、当前项、媒体与字幕路径",
+        params: &[],
+        mutating: false,
+    },
+    Command {
+        name: "playlist_add",
+        summary: "把一个或多个音视频加入播放队列（自动忽略重复路径）",
+        params: &[
+            Param {
+                name: "paths",
+                ty: "array",
+                required: true,
+                desc: "媒体文件路径数组；也接受单个 path 字符串",
+            },
+            Param {
+                name: "play_now",
+                ty: "boolean",
+                required: false,
+                desc: "是否立即播放第一个新加入的文件，默认 false",
+            },
+        ],
+        mutating: true,
+    },
+    Command {
+        name: "playlist_remove",
+        summary: "从队列移除一项；只删列表记录，不删除磁盘文件、不停止当前播放",
+        params: &[Param {
+            name: "index",
+            ty: "number",
+            required: true,
+            desc: "要移除的下标（从 0 开始）",
+        }],
+        mutating: true,
+    },
+    Command {
+        name: "playlist_move",
+        summary: "调整队列顺序；当前播放项会跟随移动",
+        params: &[
+            Param {
+                name: "index",
+                ty: "number",
+                required: true,
+                desc: "要移动的下标（从 0 开始）",
+            },
+            Param {
+                name: "direction",
+                ty: "number",
+                required: false,
+                desc: "-1 上移、+1 下移；与 to 二选一",
+            },
+            Param {
+                name: "to",
+                ty: "number",
+                required: false,
+                desc: "移动到的绝对下标（从 0 开始，超出自动钳到末尾）",
             },
         ],
         mutating: true,
@@ -528,6 +600,16 @@ pub fn run(app: &mut crate::PlayerApp, name: &str, args: &Value) -> Result<Value
                 .map_err(|e| format!("设音量失败：{e:#}"))?;
             Ok(ok_value())
         }
+        "set_speed" => {
+            let speed = need_num(args, "speed")?;
+            if !speed.is_finite() {
+                return Err("speed 必须是有限数字".to_string());
+            }
+            let speed = app.set_speed(speed, true)?;
+            let mut v = ok_value();
+            v.set("speed", Value::from(speed));
+            Ok(v)
+        }
         "set_mute" => {
             let muted = args
                 .get("muted")
@@ -544,13 +626,91 @@ pub fn run(app: &mut crate::PlayerApp, name: &str, args: &Value) -> Result<Value
         "load_media" => {
             let path = need_str(args, "path")?;
             let sub = args.get("sub").and_then(|v| v.as_str()).map(PathBuf::from);
-            app.open_media(PathBuf::from(path), sub);
+            app.open_media(PathBuf::from(path), sub)?;
             Ok(ok_value())
+        }
+        "playlist" => Ok(playlist_json(app)),
+        "playlist_add" => {
+            let paths = match args.get("paths") {
+                Some(Value::Arr(items)) => items
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .map(PathBuf::from)
+                            .ok_or_else(|| "paths 里的每一项都必须是字符串".to_string())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                Some(Value::Str(path)) => vec![PathBuf::from(path)],
+                _ => {
+                    // 文档主参数是 paths；兼容 AI 直接给 path。
+                    vec![PathBuf::from(need_str(args, "path")?)]
+                }
+            };
+            if paths.is_empty() {
+                return Err("paths 不能为空".to_string());
+            }
+            for path in &paths {
+                match crate::classify_media(path) {
+                    crate::MediaKind::Video | crate::MediaKind::Audio => {}
+                    _ => return Err(format!("不是受支持的音视频文件：{}", path.display())),
+                }
+            }
+            let first_new = app.playlist.len();
+            let added = app.enqueue_media(paths);
+            let play_now = args
+                .get("play_now")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut played = false;
+            if play_now && added > 0 {
+                played = app.play_index(first_new);
+            }
+            let mut v = playlist_json(app);
+            v.set("added", Value::from(added as i64));
+            v.set("played", Value::from(played));
+            Ok(v)
+        }
+        "playlist_remove" => {
+            let index = need_index(args, "index")?;
+            if !app.remove_playlist_item(index) {
+                return Err(format!("播放列表下标越界：{index}"));
+            }
+            let mut v = playlist_json(app);
+            v.set("removed", Value::from(index as i64));
+            Ok(v)
+        }
+        "playlist_move" => {
+            let index = need_index(args, "index")?;
+            let new_index = if let Some(to) = args.get("to") {
+                let to = value_index(to, "to")?;
+                app.playlist.move_to(index, to)
+            } else {
+                let direction = args
+                    .get("direction")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "要给 direction（-1/+1）或 to（目标下标）".to_string())?;
+                if !direction.is_finite() || direction.fract() != 0.0 {
+                    return Err("direction 必须是整数 -1 或 +1".to_string());
+                }
+                let direction = direction as i32;
+                if !matches!(direction, -1 | 1) {
+                    return Err("direction 只能是 -1 或 +1".to_string());
+                }
+                app.playlist.move_by(index, direction)
+            };
+            let Some(new_index) = new_index else {
+                return Err(format!("播放列表下标越界：{index}"));
+            };
+            let mut v = playlist_json(app);
+            v.set("moved", Value::from(new_index as i64));
+            Ok(v)
         }
         "load_subtitle" => {
             let path = need_str(args, "path")?;
-            app.attach_subtitle(&PathBuf::from(path));
-            Ok(ok_value())
+            let count = app.load_external_subtitle(Path::new(&path))?;
+            let mut v = ok_value();
+            v.set("cues", Value::from(count as i64));
+            Ok(v)
         }
         "reload_subtitle" => {
             let path = match args.get("path").and_then(|v| v.as_str()) {
@@ -829,6 +989,24 @@ pub fn run(app: &mut crate::PlayerApp, name: &str, args: &Value) -> Result<Value
         }
         "set_workbench_job" => {
             let job_id = need_str(args, "job_id")?;
+            // 同一个任务重复挂载应当是幂等的：重新 open_url + load_table
+            // 会打断播放，并可能用服务端旧内容覆盖还没落盘的编辑。
+            if app
+                .workbench
+                .as_ref()
+                .map(|w| w.job_id() == job_id)
+                .unwrap_or(false)
+            {
+                // 表格可能因启动时后端还没起来而缺失；这种情况允许重试，
+                // 已有表格则绝不重拉，避免冲掉未落盘编辑。
+                if app.table.is_none() {
+                    app.load_table(&job_id);
+                }
+                return Ok(ok_value());
+            }
+            // 切到另一个任务前必须先保住当前表里未落盘的修改。
+            app.save_pending_table()
+                .map_err(|e| format!("当前任务字幕还没保存，已取消切换：{e}"))?;
             let ep = app.backend.clone();
             let wb = workbench::Workbench::new(ep, &job_id);
             let url = wb.media_url();
@@ -846,6 +1024,15 @@ pub fn run(app: &mut crate::PlayerApp, name: &str, args: &Value) -> Result<Value
             );
             app.media = PathBuf::from(url);
             app.position_key = positions::job_key(&job_id);
+            app.playlist.clear_current();
+            // 新媒体还没加载完：作废旧任务的待挂载字幕、刻度和轨道状态，
+            // 等新任务轮询到 SubtitleAdded / FileLoaded 后再挂新字幕。
+            app.media_loaded = false;
+            app.pending_subtitle = None;
+            app.subtitle = None;
+            app.subtitles = Subtitles::default();
+            app.has_video = true;
+            app.audio_misses = 0;
             app.title = format!("subtrans 播放器 — 工作台 {job_id}");
             if let Some(w) = app.window.as_ref() {
                 let _ = w.set_title(&app.title);
@@ -880,6 +1067,8 @@ fn state(app: &crate::PlayerApp) -> Value {
         v.set("duration", Value::from(0.0));
         v.set("paused", Value::from(true));
     }
+    // 即使引擎还没初始化，也报告已设定的目标速度，AI 能确认命令已被接受。
+    v.set("speed", Value::from(app.speed));
     v.set(
         "media",
         Value::from(app.media.display().to_string()),
@@ -892,6 +1081,14 @@ fn state(app: &crate::PlayerApp) -> Value {
         },
     );
     v.set("loaded", Value::from(app.media_loaded));
+    v.set(
+        "playlist_index",
+        app.playlist
+            .current()
+            .map(|i| Value::from(i as i64))
+            .unwrap_or(Value::Null),
+    );
+    v.set("playlist_count", Value::from(app.playlist.len() as i64));
     // 后端地址（AI 接入时用它操作任务）
     v.set(
         "backend",
@@ -1041,6 +1238,63 @@ fn set_pause(app: &mut crate::PlayerApp, paused: bool) -> Result<(), String> {
         .map_err(|e| format!("切换播放状态失败：{e:#}"))
 }
 
+/// 队列快照。路径原样返回，便于 AI 再用这些路径执行 load_media 等命令。
+fn playlist_json(app: &crate::PlayerApp) -> Value {
+    let mut items = Vec::new();
+    for (i, item) in app.playlist.items().iter().enumerate() {
+        let mut o = Value::object();
+        o.set("index", Value::from(i as i64));
+        o.set("current", Value::from(app.playlist.current() == Some(i)));
+        o.set("path", Value::from(item.media.display().to_string()));
+        o.set(
+            "name",
+            Value::from(
+                item.media
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string(),
+            ),
+        );
+        if let Some(sub) = &item.subtitle {
+            o.set("subtitle", Value::from(sub.display().to_string()));
+        } else {
+            o.set("subtitle", Value::Null);
+        }
+        items.push(o);
+    }
+    let mut v = ok_value();
+    v.set("playlist", Value::Arr(items));
+    v.set("count", Value::from(app.playlist.len() as i64));
+    v.set(
+        "current",
+        app.playlist
+            .current()
+            .map(|i| Value::from(i as i64))
+            .unwrap_or(Value::Null),
+    );
+    v
+}
+
+/// 非负整数下标参数（从 0 起）。
+fn need_index(args: &Value, key: &str) -> Result<usize, String> {
+    value_index(
+        args.get(key)
+            .ok_or_else(|| format!("要给 {key}（从 0 开始的下标）"))?,
+        key,
+    )
+}
+
+fn value_index(value: &Value, key: &str) -> Result<usize, String> {
+    let n = value
+        .as_f64()
+        .ok_or_else(|| format!("{key} 必须是从 0 开始的整数下标"))?;
+    if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > usize::MAX as f64 {
+        return Err(format!("{key} 必须是从 0 开始的整数下标"));
+    }
+    Ok(n as usize)
+}
+
 /// 必填的数字参数
 fn need_num(args: &Value, key: &str) -> Result<f64, String> {
     args.get(key)
@@ -1153,6 +1407,126 @@ mod tests {
             port,
         };
         app
+    }
+
+    fn speed_args(value: f64) -> Value {
+        let mut args = Value::object();
+        args.set("speed", Value::from(value));
+        args
+    }
+
+    #[test]
+    fn speed_command_updates_target_without_engine() {
+        let mut app = crate::PlayerApp::test_app();
+        // 测试用的 Prefs 指向临时文件，不能把测试速度写进真实用户偏好。
+        let pref_path = std::env::temp_dir().join(format!(
+            "subtrans_speed_caps_{}.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&pref_path);
+        app.prefs = crate::prefs::Prefs::open(pref_path.clone());
+        let out = run(&mut app, "set_speed", &speed_args(1.35)).expect("无引擎也应能预设速度");
+        assert_eq!(out.get("speed").and_then(Value::as_f64), Some(1.35));
+        assert_eq!(app.speed, 1.35);
+        assert_eq!(app.prefs.get("speed"), Some("1.35"));
+        let reopened = crate::prefs::Prefs::open(pref_path.clone());
+        assert_eq!(reopened.get("speed"), Some("1.35"), "选择要落盘");
+
+        let out = run(&mut app, "set_speed", &speed_args(99.0)).unwrap();
+        assert_eq!(out.get("speed").and_then(Value::as_f64), Some(2.0));
+        assert!(run(&mut app, "set_speed", &speed_args(f64::NAN)).is_err());
+        assert!(run(&mut app, "set_speed", &Value::object()).is_err());
+
+        let st = state(&app);
+        assert_eq!(st.get("speed").and_then(Value::as_f64), Some(2.0));
+        let _ = std::fs::remove_file(&pref_path);
+        let _ = std::fs::remove_file(pref_path.with_extension("tmp"));
+    }
+
+    fn playlist_add_args(paths: &[&str]) -> Value {
+        let mut args = Value::object();
+        args.set(
+            "paths",
+            Value::Arr(paths.iter().map(|p| Value::from(*p)).collect()),
+        );
+        args
+    }
+
+    fn index_args(index: usize) -> Value {
+        let mut args = Value::object();
+        args.set("index", Value::from(index as i64));
+        args
+    }
+
+    fn playlist_paths(v: &Value) -> Vec<String> {
+        v.get("playlist")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .map(|item| {
+                item.get("path")
+                    .and_then(Value::as_str)
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn playlist_commands_edit_without_engine() {
+        let mut app = crate::PlayerApp::test_app();
+        let out = run(
+            &mut app,
+            "playlist_add",
+            &playlist_add_args(&["a.mp3", "b.mp4", "c.wav"]),
+        )
+        .expect("添加不需要引擎");
+        assert_eq!(out.get("added").and_then(Value::as_f64), Some(3.0));
+        assert_eq!(out.get("count").and_then(Value::as_f64), Some(3.0));
+        assert_eq!(app.playlist.current(), None);
+
+        let out = run(
+            &mut app,
+            "playlist_add",
+            &playlist_add_args(&["a.MP3", "d.mkv"]),
+        )
+        .unwrap();
+        // a.MP3 与 a.mp3 在 Windows 上视为同一个；非 Windows 大小写敏感。
+        let expected = if cfg!(windows) { 1 } else { 2 };
+        assert_eq!(out.get("added").and_then(Value::as_f64), Some(expected as f64));
+        assert_eq!(app.playlist.len(), 3 + expected);
+
+        // 选定一个当前项，再验证移动会让当前项跟随。
+        app.playlist.set_current(0);
+        let mut mv = index_args(0);
+        mv.set("direction", Value::from(1));
+        let out = run(&mut app, "playlist_move", &mv).unwrap();
+        assert_eq!(out.get("moved").and_then(Value::as_f64), Some(1.0));
+        assert_eq!(app.playlist.current(), Some(1));
+        assert!(playlist_paths(&out)[1].ends_with("a.mp3"));
+
+        // 删除当前项只清除高亮，不清空其它队列。
+        let out = run(&mut app, "playlist_remove", &index_args(1)).unwrap();
+        assert_eq!(out.get("current"), Some(&Value::Null));
+        assert_eq!(app.playlist.current(), None);
+        assert_eq!(app.playlist.len(), 2 + expected);
+
+        assert!(run(&mut app, "playlist_remove", &index_args(99)).is_err());
+        assert!(run(&mut app, "playlist_remove", &Value::object()).is_err());
+        assert!(run(&mut app, "playlist_add", &playlist_add_args(&["a.txt"])).is_err());
+        assert!(run(&mut app, "playlist_add", &playlist_add_args(&[])).is_err());
+        let mut bad = index_args(0);
+        bad.set("direction", Value::from(7));
+        assert!(run(&mut app, "playlist_move", &bad).is_err());
+        let mut frac = index_args(0);
+        frac.set("to", Value::from(1.5));
+        assert!(run(&mut app, "playlist_move", &frac).is_err());
+
+        let list = run(&mut app, "playlist", &Value::object()).unwrap();
+        assert_eq!(
+            list.get("count").and_then(Value::as_f64),
+            Some(app.playlist.len() as f64)
+        );
     }
 
     #[test]
