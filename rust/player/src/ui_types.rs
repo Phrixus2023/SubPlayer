@@ -6,18 +6,6 @@ pub struct VideoImage {
     pub texture_id: egui::TextureId,
 }
 
-/// 悬浮在画面上的 HUD（鼠标移到画面上才出现）
-#[derive(Clone, Copy)]
-pub struct HudState {
-    /// 要不要显示
-    pub visible: bool,
-    pub position: f64,
-    pub duration: f64,
-    pub volume: f64,
-    pub muted: bool,
-    pub paused: bool,
-}
-
 /// 这一帧要画的东西
 pub struct UiState {
     pub media_name: String,
@@ -44,8 +32,6 @@ pub struct UiState {
     pub workbench_status: Option<String>,
     /// 画面（render API 模式）
     pub video: Option<VideoImage>,
-    /// 悬浮 HUD
-    pub hud: Option<HudState>,
 }
 
 /// UI 上要响应的事件

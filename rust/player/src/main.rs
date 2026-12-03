@@ -39,7 +39,7 @@ use engine::{Engine, EngineEvent, MpvEngine};
 use host::{HostRect, VideoHost};
 use positions::Positions;
 use subs::Subtitles;
-use ui_types::{HudState, UiAction, UiState, VideoImage};
+use ui_types::{UiAction, UiState, VideoImage};
 use video::VideoSurface;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, WindowEvent};
@@ -250,8 +250,6 @@ struct PlayerApp {
     last_position_save: Instant,
     /// 画面怎么显示
     video_mode: VideoMode,
-    /// HUD 什么时候消失
-    hud_until: Option<Instant>,
     /// AI 接入通道（None = 不接受外部命令）
     control: Option<control::Channel>,
     /// 通道类型
@@ -598,22 +596,15 @@ impl PlayerApp {
         self.positions.save();
     }
 
-    /// render API 模式：把当前帧画进纹理，并算 HUD 该不该显示。
+    /// render API 模式：把当前帧画进纹理。
     ///
-    /// 返回给界面的是「纹理 id」和「HUD 状态」。
-    fn prepare_video(
-        &mut self,
-        position: f64,
-        duration: f64,
-        volume: f64,
-        muted: bool,
-        paused: bool,
-    ) -> (Option<VideoImage>, Option<HudState>) {
+    /// 返回给界面的是「纹理 id」。
+    fn prepare_video(&mut self) -> Option<VideoImage> {
         if self.video_mode != VideoMode::RenderApi {
-            return (None, None);
+            return None;
         }
         let Some(gui) = self.gui.as_mut() else {
-            return (None, None);
+            return None;
         };
 
         // 画面区大小：上一帧的中央面板（差一帧，肉眼看不出来）
@@ -636,7 +627,7 @@ impl PlayerApp {
         let w = (rect.width() * ppp).round() as u32;
         let h = (rect.height() * ppp).round() as u32;
         if w < 16 || h < 16 {
-            return (None, None);
+            return None;
         }
 
         // 尺寸变了要重建 FBO（纹理 id 保持不变，egui 那边不用改）
@@ -645,7 +636,7 @@ impl PlayerApp {
             .ensure_size(&gui._gl, &mut gui.egui_glow.painter, w, h)
             .is_err()
         {
-            return (None, None);
+            return None;
         }
 
         // 让 mpv 把当前帧画进 FBO
@@ -655,32 +646,10 @@ impl PlayerApp {
         }
 
         let Some(texture_id) = gui.video.texture_id() else {
-            return (None, None);
+            return None;
         };
 
-        // ---- HUD：鼠标在画面上就显示，离开后 2.5 秒再消失 ----
-        let pointer = gui.ctx.pointer_latest_pos();
-        let hovering = pointer.map(|p| rect.contains(p)).unwrap_or(false);
-        if hovering {
-            self.hud_until = Some(Instant::now() + Duration::from_millis(2500));
-        }
-        let visible = hovering
-            || self
-                .hud_until
-                .map(|t| Instant::now() < t)
-                .unwrap_or(false);
-
-        (
-            Some(VideoImage { texture_id }),
-            Some(HudState {
-                visible,
-                position,
-                duration,
-                volume,
-                muted,
-                paused,
-            }),
-        )
+        Some(VideoImage { texture_id })
     }
 
     /// 拖放进来的文件：视频进播放列表，字幕跟着视频走
@@ -790,7 +759,7 @@ impl PlayerApp {
 
         // ---- render API 模式：先把画面画进纹理，再让 egui 贴上去 ----
         // 顺序很重要：egui 采样的是纹理，纹理里得已经有画面。
-        let (video_img, hud) = self.prepare_video(position, duration, volume, muted, paused);
+        let video_img = self.prepare_video();
 
         let st = UiState {
             media_name,
@@ -814,7 +783,6 @@ impl PlayerApp {
                 None
             },
             video: video_img,
-            hud,
         };
 
         // 画 UI，拿到交互动作和视频区矩形
@@ -1432,7 +1400,6 @@ fn main() -> Result<()> {
         position_key: String::new(),
         last_position_save: Instant::now(),
         video_mode: args.video_mode,
-        hud_until: None,
         control: channel,
         control_mode: args.control,
         exit_requested: false,
@@ -1478,8 +1445,7 @@ impl PlayerApp {
             position_key: String::new(),
             last_position_save: Instant::now(),
             video_mode: VideoMode::RenderApi,
-            hud_until: None,
-            control: None,
+                control: None,
             control_mode: None,
             exit_requested: false,
             no_window: false,
