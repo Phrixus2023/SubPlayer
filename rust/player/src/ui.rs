@@ -25,7 +25,7 @@
 use egui::{Align, Color32, CornerRadius, FontId, Layout, RichText, Stroke};
 
 use crate::find::Scope;
-use crate::table::SegTable;
+use crate::table::{Edge, SegTable};
 use crate::theme::{
     self, ACCENT, BG, BORDER, OK, PANEL, ROW_CUR, ROW_HIT, ROW_HIT_CUR, ROW_ZEBRA, SURFACE, TEXT,
     TEXT_DIM, TEXT_FAINT, WARN,
@@ -46,6 +46,18 @@ pub const TOPBAR_H: f32 = 40.0;
 
 /// 字幕表一行的固定高度（虚拟滚动按它算，别跟字体大小走）
 const ROW_H: f32 = 24.0;
+
+/// 时间列里单端把手的宽度（起点、终点各一个）
+const HANDLE_W: f32 = 62.0;
+/// 起点和终点之间的那个小箭头
+const ARROW_W: f32 = 8.0;
+/// 拖时间时的灵敏度：一秒对应多少点。
+///
+/// 50pt = 1 秒：一句通常 1~5 秒，一手拖过去正好够；再灵敏就抖，
+/// 再钝又得像滑杆那样来回蹭。按住 Shift 走 `FINE_PT_PER_SEC`。
+const PT_PER_SEC: f64 = 50.0;
+/// 按住 Shift 的精细档
+const PT_PER_SEC_FINE: f64 = 500.0;
 
 /// 画一帧，返回要执行的操作 + 视频区矩形（点坐标）
 pub fn draw(
@@ -766,8 +778,9 @@ fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
     // ---- 列宽：表头和行必须用同一套数字，否则窄一点就错位 ----
     let avail = ui.available_width();
     let idx_w = 40.0;
-    // 时间列里塞了「−」「+」两个微调按钮，得比原来宽一些
-    let time_w = 120.0;
+    // 时间列：起点、终点各一个可拖把手，中间一个箭头，两侧照旧是 ±0.1 按钮。
+    // 18 + 2 + 62 + 2 + 8 + 2 + 62 + 2 + 18 = 176
+    let time_w = 176.0;
     let gap = 8.0;
     let rest = (avail - idx_w - time_w - gap * 3.0).max(160.0);
     let src_w = (rest * 0.5).floor();
@@ -846,6 +859,10 @@ fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
     let mut focus_row: Option<usize> = None;
     let mut picked: Option<usize> = None;
     let mut nudges: Vec<(usize, f64)> = Vec::new();
+    // 拖动攒一帧再提交：改值是 &mut rows 之外的事（table 的夹紧逻辑）
+    let mut drags: Vec<(usize, Edge, f64)> = Vec::new();
+    // Shift 走精细档：一句通常几秒，粗档 20ms/点，够用又不抖
+    let fine = ui.input(|i| i.modifiers.shift);
     let filtering = visible.is_some();
     let rows = &mut tbl.rows;
 
@@ -897,44 +914,58 @@ fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
                                     .color(if is_cur { ACCENT } else { TEXT_DIM }),
                             ),
                         );
-                        let time = ui
-                            .scope(|ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
-                                if editable {
-                                    if nudge_btn(ui, "−")
-                                        .on_hover_text("整句提前 0.1 秒")
-                                        .clicked()
-                                    {
-                                        nudges.push((i, -0.1));
+                        let _ = ui.scope(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            if editable {
+                                if nudge_btn(ui, "−")
+                                    .on_hover_text("整句提前 0.1 秒")
+                                    .clicked()
+                                {
+                                    nudges.push((i, -0.1));
+                                }
+                            }
+                            let drag_tip = if editable {
+                                "拖动改这一端的时间（按住 Shift 更精细）；点一下从这儿播"
+                            } else {
+                                "点一下从这儿播"
+                            };
+                            let t0 = time_handle(ui, &ts(r.start), HANDLE_W, editable, is_cur)
+                                .on_hover_text(format!("开头 {drag_tip}"));
+                            ui.add_sized(
+                                [ARROW_W, ROW_H],
+                                egui::Label::new(
+                                    RichText::new("→").size(9.0).color(TEXT_FAINT),
+                                ),
+                            );
+                            let t1 = time_handle(ui, &ts(r.end), HANDLE_W, editable, is_cur)
+                                .on_hover_text(format!("结尾 {drag_tip}"));
+                            if editable {
+                                if nudge_btn(ui, "+")
+                                    .on_hover_text("整句推后 0.1 秒")
+                                    .clicked()
+                                {
+                                    nudges.push((i, 0.1));
+                                }
+                            }
+                            // 拖动：按指针位移换算成秒，夹紧在 table 里做
+                            for (resp, edge) in [(&t0, Edge::Start), (&t1, Edge::End)] {
+                                if resp.dragged() {
+                                    let d = drag_secs(resp.drag_delta().x, fine);
+                                    if d != 0.0 {
+                                        drags.push((i, edge, d));
                                     }
                                 }
-                                let t = ui
-                                    .add_sized(
-                                        [time_w - 44.0, ROW_H],
-                                        egui::Label::new(
-                                            RichText::new(ts(r.start))
-                                                .small()
-                                                .monospace()
-                                                .color(if is_cur { ACCENT } else { TEXT_DIM }),
-                                        )
-                                        .sense(egui::Sense::click()),
-                                    )
-                                    .on_hover_text("点一下跳到这句；Alt+←/→ 微调 0.1 秒");
-                                if editable {
-                                    if nudge_btn(ui, "+")
-                                        .on_hover_text("整句推后 0.1 秒")
-                                        .clicked()
-                                    {
-                                        nudges.push((i, 0.1));
-                                    }
-                                }
-                                t
-                            })
-                            .inner;
-                        if time.clicked() {
-                            seek = Some(r.start);
-                            picked = Some(i);
-                        }
+                            }
+                            if t0.clicked() {
+                                seek = Some(r.start);
+                                picked = Some(i);
+                            }
+                            if t1.clicked() {
+                                // 跳到结尾前一点：直接跳到 end 会正好看到字幕消失
+                                seek = Some((r.end - 0.3).max(r.start));
+                                picked = Some(i);
+                            }
+                        });
 
                         if editable {
                             // id 里带行号：虚拟滚动会复用控件位置，
@@ -997,6 +1028,22 @@ fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
     // 选中行：点了时间 / 正在输入的行，都能当 Alt+←/→ 的目标
     if let Some(i) = picked.or(focus_row) {
         tbl.sel = Some(i);
+    }
+    // 拖动先落地：表格的夹紧规则（不越过邻居、留最短时长）都在 table 里
+    if !drags.is_empty() {
+        if let Some(i) = drags.first().map(|d| d.0) {
+            tbl.sel = Some(i);
+        }
+        let mut moved = false;
+        for (i, edge, d) in drags {
+            if tbl.drag_edge(i, edge, d).is_some() {
+                moved = true;
+            }
+        }
+        // 只置 dirty 不重扫查找：拖时间不动文本，命中位置没必要重算
+        if moved {
+            tbl.note_time_edit();
+        }
     }
     for (i, d) in nudges {
         actions.push(UiAction::NudgeCue(i, d));
@@ -1147,7 +1194,6 @@ fn find_bar(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
     }
 }
 
-/// 表格里的时间码：一秒精度就够（校对看的是"第几句"，不是帧）
 /// 表格行里的「−」「+」小按钮：整句平移 0.1 秒
 fn nudge_btn(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add_sized(
@@ -1156,6 +1202,61 @@ fn nudge_btn(ui: &mut egui::Ui, label: &str) -> egui::Response {
     )
 }
 
+/// 时间列里的一个可拖把手：横向拖动它，改这一端的时间。
+///
+/// 为什么不用 Slider：一行才 24px 高，滑杆塞进去没多少可拖的行程；
+/// 直接拖时间文字更接近校对时的动作（「这句从 3.2 秒开始」）。
+/// 悬停给左右箭头光标 + 一层底色，免得用户不知道这里能拖。
+fn time_handle(
+    ui: &mut egui::Ui,
+    text: &str,
+    w: f32,
+    editable: bool,
+    hot: bool,
+) -> egui::Response {
+    let sense = if editable {
+        egui::Sense::click_and_drag()
+    } else {
+        egui::Sense::click()
+    };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, ROW_H), sense);
+    let dragging = resp.dragged();
+    let bg = if dragging {
+        ACCENT.gamma_multiply(0.28)
+    } else if editable && resp.hovered() {
+        SURFACE
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if dragging {
+        TEXT
+    } else if hot {
+        ACCENT
+    } else {
+        TEXT_DIM
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(3), bg);
+    p.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        FontId::monospace(10.0),
+        fg,
+    );
+    if editable && (resp.hovered() || dragging) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    resp
+}
+
+/// 指针横向位移（点）换算成秒。往左拖给负数，`drag_edge` 自己会夹住。
+fn drag_secs(dx_pts: f32, fine: bool) -> f64 {
+    let per_sec = if fine { PT_PER_SEC_FINE } else { PT_PER_SEC };
+    dx_pts as f64 / per_sec
+}
+
+/// 表格里的时间码：一秒精度就够（校对看的是"第几句"，不是帧）
 fn ts(t: f64) -> String {
     let t = t.max(0.0);
     let h = (t / 3600.0) as u64;
@@ -1385,6 +1486,73 @@ mod tests {
         for _ in 0..2 {
             run(&ctx, &st, &mut tbl);
         }
+    }
+
+    /// 把手必须真的收拖动：`Sense` 少给一个 drag、或者写成 hover，
+    /// 拖起来会一点反应都没有，而画面上完全看不出来（悬停底色照样有）。
+    ///
+    /// 这里不经过 `draw()` —— 整页布局在无窗口帧里会把表格面板排到屏幕外，
+    /// 指针落不上去；直接单摆一个把手，测的就是「这个控件能不能拖」。
+    #[test]
+    fn time_handle_accepts_drag() {
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(400.0, 200.0),
+        ));
+        let button = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        // 先空跑一帧，拿到把手实际落在哪儿
+        let mut rect = egui::Rect::NOTHING;
+        let mut out = ctx.run_ui(input.clone(), |ui| {
+            rect = time_handle(ui, "0:01.0", HANDLE_W, true, false).rect;
+        });
+        out.textures_delta.clear();
+        assert!(rect.width() > 0.0, "把手没占到位");
+        let c = rect.center();
+
+        let mut dragged = false;
+        let mut delta = egui::Vec2::ZERO;
+        let mut steps: Vec<Vec<egui::Event>> = vec![
+            vec![egui::Event::PointerMoved(c), button(c, true)],
+            vec![egui::Event::PointerMoved(c + egui::vec2(10.0, 0.0))],
+            vec![egui::Event::PointerMoved(c + egui::vec2(25.0, 0.0))],
+            vec![button(c + egui::vec2(25.0, 0.0), false)],
+        ];
+        for (k, ev) in steps.iter_mut().enumerate() {
+            input.time = Some(0.1 + k as f64 * 0.1);
+            input.events = std::mem::take(ev);
+            let mut out = ctx.run_ui(input.clone(), |ui| {
+                let r = time_handle(ui, "0:01.0", HANDLE_W, true, false);
+                if r.dragged() {
+                    dragged = true;
+                    delta += r.drag_delta();
+                }
+            });
+            out.textures_delta.clear();
+        }
+        assert!(dragged, "把手收不到拖动（Sense 写错了？）");
+        assert!(
+            delta.x > 10.0,
+            "拖动位移没传出来，累计只有 {}",
+            delta.x
+        );
+    }
+
+    /// 像素 → 秒：粗档 50pt/秒，按住 Shift 十倍的精细度
+    #[test]
+    fn drag_distance_maps_to_seconds() {
+        assert!((drag_secs(50.0, false) - 1.0).abs() < 1e-9);
+        assert!((drag_secs(5.0, false) - 0.1).abs() < 1e-9);
+        assert!((drag_secs(50.0, true) - 0.1).abs() < 1e-9);
+        // 往左拖是负数，别把方向弄反
+        assert!(drag_secs(-50.0, false) < 0.0);
     }
 
     /// 纯音频的字幕得真的画在视频区中央、不越界、主行在译文上面。

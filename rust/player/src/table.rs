@@ -11,8 +11,11 @@
 //! 原生界面得真存，所以加了写回接口——两条守卫在后端（执行中拒绝、
 //! 句数对不上拒绝），这里只负责别把用户的改动搞丢。
 //!
-//! 一句提醒：编辑**只改 text/translation**，时间轴不在这里动（那是 sub_offset
-//! 和后续「字幕样式可调」的事）。
+//! 时间轴可以动，但只有两种动法：
+//! - `nudge`：整句平移，保时长（「这句早了 0.1 秒」）；
+//! - `drag_edge`：只拉一头，改时长（「开头晚了」/「结尾被切了」）。
+//!
+//! 两者都要维持 `rows` 按 `start` 升序——`row_at` 的二分定位靠它。
 
 use std::time::{Duration, Instant};
 
@@ -22,6 +25,19 @@ use crate::json::Value;
 
 /// 请求超时：整表可能上千行（几十 KB），比轮询的 5 秒宽一点
 const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 一句最短能缩到多长（秒）。拖到头也留这么一点：`start >= end` 会让
+/// ASS/SRT 导出出空行，`row_covering` 也就永远命中不了。
+const MIN_DUR: f64 = 0.05;
+
+/// 时间轴上的哪一头（拖拽把手用）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    /// 起点：改「这句从哪儿开始」
+    Start,
+    /// 终点：改「这句到哪儿结束」
+    End,
+}
 
 /// 一行字幕
 #[derive(Debug, Clone, PartialEq)]
@@ -341,6 +357,64 @@ impl SegTable {
         Some(start)
     }
 
+    /// 记一笔「只动了时间」的编辑。
+    ///
+    /// 和 `note_edit` 的区别是**不重扫查找**：拖时间不改文本，命中位置不会变，
+    /// 而拖动过程中每帧都会调这个，全表重扫就白烧了。松手后仍然是同一套
+    /// 800ms 防抖落盘。
+    pub fn note_time_edit(&mut self) {
+        self.dirty = true;
+        self.last_edit = Some(Instant::now());
+        self.error = None;
+    }
+
+    /// 拖某一端 delta 秒，返回新值；夹在原地（没动）返回 None。
+    ///
+    /// 约束比 `nudge` 松一档：拖拽是「我要这句从 3.2 秒开始」这种精确意图，
+    /// 允许句子之间重叠（双语字幕本来就常叠），只守三条底线：
+    /// - 起点不越过上一句的起点，保住 `start` 升序（二分定位靠它）；
+    /// - 起点不越过自己的终点，留 `MIN_DUR`；
+    /// - 终点可以盖住下一句的开头，但不越过下一句的终点。
+    ///
+    /// 这里只改值，不置 dirty——调用方（拖动中每帧）用 `note_time_edit`。
+    pub fn drag_edge(&mut self, row: usize, edge: Edge, delta: f64) -> Option<f64> {
+        if !self.editable() {
+            return None;
+        }
+        let prev_start = row
+            .checked_sub(1)
+            .and_then(|i| self.rows.get(i))
+            .map(|r| r.start);
+        let next = self.rows.get(row + 1).map(|r| (r.start, r.end));
+        let r = self.rows.get(row)?;
+        let (old, lo, hi) = match edge {
+            Edge::Start => {
+                let lo = prev_start.unwrap_or(0.0).max(0.0);
+                // 上限同时受「自己还有一点时长」和「不越过下一句」约束
+                let hi = (r.end - MIN_DUR).min(next.map(|n| n.0).unwrap_or(f64::MAX));
+                (r.start, lo, hi)
+            }
+            Edge::End => {
+                let lo = r.start + MIN_DUR;
+                let hi = next.map(|n| n.1).unwrap_or(f64::MAX);
+                (r.end, lo, hi)
+            }
+        };
+        if hi < lo {
+            return None;
+        }
+        let v = (old + delta).clamp(lo, hi);
+        if (v - old).abs() < 1e-9 {
+            return None;
+        }
+        let r = &mut self.rows[row];
+        match edge {
+            Edge::Start => r.start = v,
+            Edge::End => r.end = v,
+        }
+        Some(v)
+    }
+
     /// 播放位置变了：更新高亮行，跟着滚过去（返回要不要滚）
     pub fn set_position(&mut self, pos: f64) {
         let idx = self.row_at(pos);
@@ -483,6 +557,42 @@ mod tests {
         // 和高亮用的 row_at 是两件事：空隙里 row_at 仍然指向上一条
         assert_eq!(t.row_at(2.5), Some(0));
         assert_eq!(t.row_covering(2.5), None);
+    }
+
+    /// 拖起点：只动 start，且不许越到上一句之前、不许越过自己的终点。
+    #[test]
+    fn drag_start_keeps_order_and_min_duration() {
+        let mut t = table(vec![row(1.0, 2.0, "a"), row(2.0, 3.0, "b")]);
+        assert_eq!(t.drag_edge(1, Edge::Start, -0.5), Some(1.5));
+        assert_eq!(t.rows[1].start, 1.5);
+        assert_eq!(t.rows[1].end, 3.0, "拉起点不能顺带改终点");
+        // 一直往左拖：停在上一句的起点，再拖就没反应了
+        assert_eq!(t.drag_edge(1, Edge::Start, -9.0), Some(1.0));
+        assert_eq!(t.drag_edge(1, Edge::Start, -1.0), None);
+        // 往右拖：留 0.05 秒，别把句子拉成零长
+        assert_eq!(t.drag_edge(1, Edge::Start, 9.0), Some(3.0 - MIN_DUR));
+        assert!((t.rows[1].end - t.rows[1].start - MIN_DUR).abs() < 1e-9);
+    }
+
+    /// 拖终点：可以盖住下一句开头（双语字幕常叠），但不越过下一句的结尾。
+    #[test]
+    fn drag_end_stops_at_next_end() {
+        let mut t = table(vec![row(0.0, 1.0, "a"), row(2.0, 3.0, "b")]);
+        assert_eq!(t.drag_edge(0, Edge::End, 5.0), Some(3.0));
+        assert_eq!(t.rows[0].start, 0.0, "拉终点不能顺带改起点");
+        // 最后一句没有下一句可挡
+        assert_eq!(t.drag_edge(1, Edge::End, 5.0), Some(8.0));
+        // 往里收：不能收到起点之前
+        assert_eq!(t.drag_edge(0, Edge::End, -99.0), Some(MIN_DUR));
+    }
+
+    #[test]
+    fn drag_is_blocked_while_transcribing() {
+        let mut t = table(vec![row(1.0, 2.0, "a")]);
+        t.status = "running".into();
+        assert_eq!(t.drag_edge(0, Edge::Start, 0.5), None);
+        assert_eq!(t.drag_edge(0, Edge::End, 0.5), None);
+        assert_eq!((t.rows[0].start, t.rows[0].end), (1.0, 2.0));
     }
 
     #[test]
