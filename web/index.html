@@ -472,6 +472,12 @@ function beginPolling(jobId, name) {
   S.jobId = jobId; S.name = name || "";
   S.lastSaved = null;
   S.applied = new Set();
+  // 换了任务：表格必须清空。不清的话，新任务句数恰好和上一个相同时，
+  // renderJobState 的「等长就原地合并」会把上一个任务的原文留在表格里，
+  // 点「提交翻译」还会把旧文本送回去。
+  S.segments = [];
+  S.segJob = null;
+  $("tbody").innerHTML = "";
   $("resName").textContent = "处理中：" + S.name;
   $("result").hidden = true;
   plAttach(jobId, S.name);   // 播放器立刻开起来，转录在后台跑
@@ -518,7 +524,10 @@ function renderJobState(j, fromHistory) {
     $("plOffsetVal").textContent = (P.offset >= 0 ? "+" : "") + P.offset.toFixed(2) + "s";
   }
   // 表格数据：以本地编辑为准，翻译完成只回填译文
-  if (!S.segments.length || S.segments.length !== segs.length) {
+  // 换了任务一律整表重建：只按句数判断的话，两个片子句数相同时
+  // S.segments 会保留上一个任务的原文（见 beginPolling 里的说明）
+  if (S.segJob !== j.id || !S.segments.length || S.segments.length !== segs.length) {
+    S.segJob = j.id;
     S.segments = segs.map(s => ({ ...s }));
   } else {
     segs.forEach((s, i) => {
@@ -720,7 +729,7 @@ $("resetBtn").addEventListener("click", () => {
   clearTimeout(P.linkTimer);
   P.jobId = null; P.extOn = false; P.hl = -1;
   const link = $("plLink"); if (link) { link.hidden = true; link.textContent = ""; }
-  S.jobId = null; S.job = null; S.segments = []; S.name = ""; S.lastSaved = null;
+  S.jobId = null; S.job = null; S.segments = []; S.segJob = null; S.name = ""; S.lastSaved = null;
   S.applied = new Set();
   $("result").hidden = true; $("step2").hidden = true;
   $("progress1").classList.remove("show"); $("progress2").classList.remove("show");
