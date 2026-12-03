@@ -114,6 +114,11 @@ cargo build --release
 
 也可以直接把文件拖进窗口。
 
+**双击 exe 也行**：会接着上次的工作台任务打开（任务 id 记在 `%APPDATA%\subtrans\last_job.txt`），
+不再弹黑控制台——只有在终端里启动时才保留控制台，AI 的 `--control stdio` / `--mcp` 不受影响；
+启动失败会弹一个错误框，并把原因追加到 `%APPDATA%\subtrans\player-error.log`，
+不会再「闪一下就没了」。
+
 快捷键：空格 播放/暂停 · ← → 跳 5 秒 · ↑ ↓ 音量 · M 静音 · F 全屏 · L 播放列表。
 
 libmpv 的 DLL 放在 `vendor/mpv/`，程序按 `SUBT_MPV_DLL` → exe 目录 → 仓库 `vendor/mpv/` 的顺序找。

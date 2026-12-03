@@ -4,7 +4,7 @@
 //! - 底部控制栏：播放/暂停、进度条（带字幕刻度）、时间码、音量、全屏
 //! - 顶部信息条：当前文件名、字幕行数、引擎信息
 //! - 拖放打开文件、播放列表
-//! - 当前字幕行显示（读外挂字幕解析出的时间轴）
+//! - 字幕由 mpv 挂 ASS 渲染在画面里（控制栏不再重复印一行文本）
 //!
 //! 画面怎么和 UI 共处一个窗口：
 //! mpv 的 `wid` 会让它在目标窗口里自建一个铺满客户区的子窗口，
@@ -70,6 +70,144 @@ fn usage() -> String {
      \x20 环境变量：\n\
      \x20   SUBT_MPV_DLL   指定 libmpv-2.dll 的路径（默认在 vendor/mpv/ 找）\n"
         .to_string()
+}
+
+/// 这个控制台是不是「双击新建、只有我自己」。
+///
+/// `GetConsoleProcessList` 返回 1 才是；从 cmd / PowerShell 启动时里面
+/// 还有父进程（返回 ≥2），没有控制台时返回 0。后两种都不能动。
+#[cfg(windows)]
+fn console_is_own() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+    }
+    let mut pids = [0u32; 4];
+    unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1 }
+}
+
+#[cfg(not(windows))]
+fn console_is_own() -> bool {
+    false
+}
+
+/// 双击 exe 时 Windows 会给 console 子系统的程序单开一个黑窗口，很吵。
+///
+/// 用运行时隐藏而不是 `windows_subsystem = "windows"`：后者会让
+/// `--control stdio` / `--mcp` / `--describe` 这些 AI 入口失去标准输出。
+#[cfg(windows)]
+fn hide_own_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleWindow() -> *mut std::ffi::c_void;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn ShowWindow(hwnd: *mut std::ffi::c_void, cmd: i32) -> i32;
+    }
+    const SW_HIDE: i32 = 0;
+    if !console_is_own() {
+        return;
+    }
+    unsafe {
+        let h = GetConsoleWindow();
+        if !h.is_null() {
+            ShowWindow(h, SW_HIDE);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn hide_own_console() {}
+
+/// 启动失败时把原因告诉用户：控制台可能已经被藏起来，
+/// 所以既要落文件（双击也能事后查），又要在双击场景弹个窗。
+fn report_fatal(e: &anyhow::Error) {
+    let msg = format!("{e:#}");
+    eprintln!("启动失败：{msg}");
+    if let Some(dir) = positions::default_path().parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    use std::io::Write as _;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(panic_log_path())
+    {
+        let _ = writeln!(f, "启动失败：{msg}");
+    }
+    #[cfg(windows)]
+    if console_is_own() {
+        extern "system" {
+            fn MessageBoxW(
+                hwnd: *mut std::ffi::c_void,
+                text: *const u16,
+                caption: *const u16,
+                ty: u32,
+            ) -> i32;
+        }
+        fn wide(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+        let body = wide(&format!("播放器没能启动：\n\n{msg}"));
+        let cap = wide("subtrans 播放器");
+        // MB_ICONERROR | MB_OK = 0x10
+        unsafe {
+            MessageBoxW(std::ptr::null_mut(), body.as_ptr(), cap.as_ptr(), 0x10);
+        }
+    }
+}
+
+/// 崩溃日志：双击时控制台是隐藏的，panic 必须落到文件里，
+/// 否则用户看到的还是「闪一下就没了」。
+fn panic_log_path() -> PathBuf {
+    positions::default_path().with_file_name("player-error.log")
+}
+
+/// 上次用 `--workbench` 打开的任务，存成两行文本（任务 id、后端地址）。
+///
+/// 没有塞进 `positions.json`：那个文件记的是「看到第几秒」，
+/// 格式和生命周期都不一样，混在一起以后改起来互相牵制。
+fn last_job_path() -> PathBuf {
+    positions::default_path().with_file_name("last_job.txt")
+}
+
+fn save_last_job(job_id: &str, url: &str) {
+    let p = last_job_path();
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&p, format!("{job_id}\n{url}\n"));
+}
+
+fn load_last_job() -> Option<(String, String)> {
+    let text = std::fs::read_to_string(last_job_path()).ok()?;
+    let mut lines = text.lines();
+    let id = lines.next()?.trim().to_string();
+    if id.is_empty() {
+        return None;
+    }
+    let url = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("127.0.0.1:8765")
+        .to_string();
+    Some((id, url))
+}
+
+/// 后端上这个任务还在吗——双击启动时用它决定要不要接着上次的任务。
+/// 超时给得很短：后端没起的话不该让窗口干等。
+fn job_alive(ep: &http::Endpoint, job_id: &str) -> bool {
+    matches!(
+        http::get(
+            ep,
+            &format!("/api/jobs/{job_id}/state"),
+            None,
+            Duration::from_millis(800)
+        ),
+        Ok(r) if r.status == 200
+    )
 }
 
 struct Args {
@@ -1745,14 +1883,43 @@ pub fn ext_of(p: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn main() -> Result<()> {
+fn main() {
+    // 双击启动就别带黑窗口了（从终端启动时这里什么都不做）
+    hide_own_console();
+
     // 崩溃时把位置打出来，别只留一个静默退出
     std::panic::set_hook(Box::new(|info| {
-        eprintln!("panic: {info}");
-        eprintln!("位置: {:?}", std::backtrace::Backtrace::force_capture());
+        let msg = format!(
+            "panic: {info}\n位置: {}",
+            std::backtrace::Backtrace::force_capture()
+        );
+        eprintln!("{msg}");
+        // 控制台可能已经藏起来了，所以还要落一份文件
+        if let Some(dir) = positions::default_path().parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(panic_log_path())
+        {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let _ = writeln!(f, "[{ts}] {msg}");
+        }
     }));
 
-    let args = match parse_args() {
+    if let Err(e) = run() {
+        report_fatal(&e);
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let mut args = match parse_args() {
         Ok(Some(a)) => a,
         Ok(None) => {
             print!("{}", usage());
@@ -1763,6 +1930,29 @@ fn main() -> Result<()> {
             std::process::exit(2);
         }
     };
+
+    // 双击 exe（一个参数都没有）时接着上次的工作台任务。
+    // 不然想用工作台就得开终端敲一条带任务 id 的命令，双击只能得到空窗口。
+    if args.workbench.is_none()
+        && args.control.is_none()
+        && !args.describe
+        && !args.no_window
+        && args.media.as_os_str().is_empty()
+        && args.subtitle.is_none()
+    {
+        if let Some((id, url)) = load_last_job() {
+            if let Ok(ep) = http::Endpoint::parse(&url) {
+                if job_alive(&ep, &id) {
+                    eprintln!("接着上次的任务：{id} @ {url}");
+                    args.workbench = Some(id);
+                    args.workbench_url = url;
+                } else {
+                    eprintln!("上次的任务 {id} 不在了（后端没起或任务已删），开空窗口");
+                }
+            }
+        }
+    }
+
     if args.describe {
         // 能力清单：一份机器可读的自述，打完就走
         println!("{}", caps::manifest("").to_json());
@@ -1801,6 +1991,8 @@ fn main() -> Result<()> {
         Some(job_id) => {
             let ep = backend_ep.clone();
             eprintln!("工作台：{} @ {}:{}", job_id, ep.host, ep.port);
+            // 记下来，双击启动时直接回到这个任务
+            save_last_job(job_id, &args.workbench_url);
             (
                 Some(workbench::Workbench::new(ep, job_id)),
                 "等待工作台…".to_string(),

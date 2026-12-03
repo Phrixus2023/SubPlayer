@@ -835,6 +835,11 @@ pub fn run(app: &mut crate::PlayerApp, name: &str, args: &Value) -> Result<Value
             p.open_url(&url)
                 .map_err(|e| format!("切换任务失败：{e:#}"))?;
             app.workbench = Some(wb);
+            // 双击启动时要回到「最后看的那个任务」，这里也记一笔
+            crate::save_last_job(
+                &job_id,
+                &format!("{}:{}", app.backend.host, app.backend.port),
+            );
             app.media = PathBuf::from(url);
             app.position_key = positions::job_key(&job_id);
             app.title = format!("subtrans 播放器 — 工作台 {job_id}");

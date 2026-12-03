@@ -81,7 +81,7 @@ MCP      = 接口标准    --mcp，标准 JSON-RPC 2.0（stdio）
 | 文件 | 行数 | 职责 |
 |---|---|---|
 | `caps.rs` | 1234 | **能力表 + 分发**（`COMMANDS` / `manifest()` / `tool_json()` / `run()`）。改命令先看这里 |
-| `main.rs` | 2012 | `PlayerApp` 状态机、`parse_args`、事件循环、`create_gui`、`teardown()` 析构顺序 |
+| `main.rs` | 2199 | `PlayerApp` 状态机、`parse_args`、事件循环、`create_gui`、`teardown()` 析构顺序。启动侧还有：`hide_own_console()`（双击时藏掉独占的控制台）、`report_fatal()`（失败弹窗 + 落 `player-error.log`）、`last_job.txt`（双击续上次任务） |
 | `table.rs` | 603 | 字幕表：载入/防抖落盘、查找、**按行微调（`nudge`）** |
 | `style.rs` | 194 | 字幕样式：从后端读写 `/api/subtitle-style`（唯一真源在后端） |
 | `json.rs` | 477 | 手写迷你 JSON（`Value` / `parse` / `to_json`），**解析前剥 BOM** |
