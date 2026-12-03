@@ -40,3 +40,6 @@ ui-*.png
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# ---- 本机工作记录（开发助手写的项目备忘 / 日志，只在本机）----
+.workbuddy/
