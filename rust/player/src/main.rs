@@ -17,6 +17,7 @@
 
 mod caps;
 mod control;
+mod dialog;
 mod engine;
 mod fonts;
 mod host;
@@ -90,9 +91,8 @@ struct Args {
 
 fn parse_args() -> Result<Option<Args>> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
-    if raw.is_empty() {
-        return Ok(None);
-    }
+    // 不带参数也要能开窗口：界面里的「新建转录…」就是入口，
+    // 以前这里直接打用法退出，等于必须先有一个文件才能启动
     let mut media: Option<PathBuf> = None;
     let mut subtitle: Option<PathBuf> = None;
     let mut mute = false;
@@ -563,6 +563,63 @@ impl PlayerApp {
         self.subtitle = Some(path.to_path_buf());
     }
 
+    /// 主窗口的 HWND：文件对话框拿它当 owner，框才会跟着窗口、不被盖在后面
+    #[cfg(windows)]
+    fn hwnd(&self) -> isize {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let Some(w) = self.window.as_ref() else {
+            return 0;
+        };
+        match w.window_handle().map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+            _ => 0,
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn hwnd(&self) -> isize {
+        0
+    }
+
+    /// 新建转录：选文件 → 起任务 → 把这个任务挂到播放器上。
+    ///
+    /// 走 `POST /api/local`，后端直接读原路径，不复制文件。
+    /// 拖放保留原来的语义（只当本地播放），建任务只走这个入口。
+    fn new_job(&mut self) {
+        let Some(path) = dialog::pick_media(self.hwnd(), "选择要转录的视频 / 音频") else {
+            return;   // 用户取消
+        };
+        let mut args = json::Value::object();
+        args.set("path", json::Value::from(path.display().to_string()));
+        let job_id = match caps::run(self, "job_start", &args) {
+            Ok(v) => v
+                .get("job_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            Err(e) => {
+                self.toast(format!("新建任务失败：{e}"));
+                return;
+            }
+        };
+        if job_id.is_empty() {
+            self.toast("后端没有返回任务 id");
+            return;
+        }
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let mut a2 = json::Value::object();
+        a2.set("job_id", json::Value::from(job_id));
+        match caps::run(self, "set_workbench_job", &a2) {
+            Ok(_) => self.toast(format!("已开始转录：{name}")),
+            // 任务已经建好了，只是没挂上播放器——别让用户以为白干了
+            Err(e) => self.toast(format!("任务已创建，但没挂上播放器：{e}")),
+        }
+    }
+
     /// 该从哪儿续播（没有记录就 None）
     fn resume_position(&self) -> Option<f64> {
         if self.position_key.is_empty() {
@@ -720,6 +777,9 @@ impl PlayerApp {
             } else {
                 self.wb_source.clone()
             }
+        } else if self.media.as_os_str().is_empty() {
+            // 空窗口开局：别在顶栏留一片空白
+            "未打开文件".to_string()
         } else {
             self.media
                 .file_name()
@@ -763,6 +823,13 @@ impl PlayerApp {
         // 顺序很重要：egui 采样的是纹理，纹理里得已经有画面。
         let video_img = self.prepare_video();
 
+        let wb_state = self.workbench.as_ref().and_then(|w| w.state());
+        // 只有真正在跑的阶段才显示进度条：转录完/翻译完停在 100% 没意义
+        let wb_running = matches!(
+            wb_state.map(|s| s.status.as_str()),
+            Some("running") | Some("translating")
+        );
+
         let st = UiState {
             media_name,
             engine_desc: self.engine_desc.clone(),
@@ -784,6 +851,12 @@ impl PlayerApp {
             } else {
                 None
             },
+            workbench_progress: if wb_running {
+                wb_state.map(|s| s.progress as f32)
+            } else {
+                None
+            },
+            workbench_stage: wb_state.map(|s| s.stage.clone()).unwrap_or_default(),
             video: video_img,
         };
 
@@ -845,6 +918,7 @@ impl PlayerApp {
                 UiAction::ToggleFullscreen => self.toggle_fullscreen(),
                 UiAction::TogglePlaylist => self.show_playlist = !self.show_playlist,
                 UiAction::PlayIndex(i) => self.play_index(i),
+                UiAction::NewJob => self.new_job(),
             }
         }
 
@@ -1380,16 +1454,25 @@ fn main() -> Result<()> {
         println!("{}", caps::manifest("").to_json());
         return Ok(());
     }
-    // AI 接入模式可以不指定媒体：等命令来了再开
-    if args.workbench.is_none() && args.control.is_none() && !args.media.exists() {
+    // AI 接入模式、工作台模式、或者干脆没给文件（开空窗口等用户点「新建转录」）
+    if args.workbench.is_none()
+        && args.control.is_none()
+        && !args.media.as_os_str().is_empty()
+        && !args.media.exists()
+    {
         return Err(anyhow!("文件不存在：{}", args.media.display()));
     }
 
     let dll = mpv::find_dll()?;
     eprintln!("libmpv: {}", dll.display());
+    let media_desc = if args.media.as_os_str().is_empty() {
+        "（无）".to_string()
+    } else {
+        args.media.display().to_string()
+    };
     eprintln!(
         "参数：媒体={} 字幕={:?} 静音={} 起播={:?}",
-        args.media.display(),
+        media_desc,
         args.subtitle.as_ref().map(|p| p.display().to_string()),
         args.mute,
         args.start
@@ -1438,10 +1521,14 @@ fn main() -> Result<()> {
         subtitle: args.subtitle.clone(),
         mute: args.mute,
         pause: args.pause,
-        title: format!(
-            "subtrans 播放器 — {}",
-            args.media.file_name().unwrap_or_default().to_string_lossy()
-        ),
+        title: if args.media.as_os_str().is_empty() {
+            "subtrans 播放器".to_string()
+        } else {
+            format!(
+                "subtrans 播放器 — {}",
+                args.media.file_name().unwrap_or_default().to_string_lossy()
+            )
+        },
         last_print: Instant::now(),
         last_line: String::new(),
         pending_seek: args.start,

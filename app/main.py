@@ -376,6 +376,10 @@ def job_state(job_id: str):
         "sub_offset": round(job.sub_offset, 3),
         "source_name": job.source_name,
         "has_translation": any(s.get("translation") or "" for s in segs),
+        # 进度与阶段：播放器顶栏要显示「转录中 62%」，
+        # 这两个字段本来就跟着 job 走，塞进这个轻量接口比再拉一次 /api/jobs 划算
+        "progress": round(float(job.progress or 0.0), 4),
+        "stage": job.stage or "",
         # 跳句指令：播放器看到时间戳变了就跳
         "seek_seq": job.seek_seq,
         "seek_time": job.seek_time,

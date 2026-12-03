@@ -30,6 +30,10 @@ pub struct UiState {
     pub toast: Option<String>,
     /// 工作台联动状态（独立播放时为空）
     pub workbench_status: Option<String>,
+    /// 转录/翻译进度 0.0~1.0（没有任务在跑时为空）
+    pub workbench_progress: Option<f32>,
+    /// 阶段文案，例如「转录中 80/128」
+    pub workbench_stage: String,
     /// 画面（render API 模式）
     pub video: Option<VideoImage>,
 }
@@ -45,4 +49,6 @@ pub enum UiAction {
     TogglePlaylist,
     /// 播放列表里点第几项
     PlayIndex(usize),
+    /// 新建转录任务（弹文件选择框）
+    NewJob,
 }

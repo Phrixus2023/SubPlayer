@@ -45,6 +45,10 @@ pub struct WorkbenchState {
     pub sub_offset: f64,
     pub source_name: String,
     pub has_translation: bool,
+    /// 进度 0.0 ~ 1.0（顶栏进度条用）
+    pub progress: f64,
+    /// 阶段文案（"转录中 12/128" 之类，直接显示给用户）
+    pub stage: String,
     /// 跳句指令序号：比已确认的大就说明工作台又点了新的一句
     pub seek_seq: u64,
     /// 跳句目标（媒体时间轴的秒数）
@@ -270,6 +274,8 @@ fn parse_state(json: &str) -> Option<WorkbenchState> {
     st.segments = json_number(json, "segments").unwrap_or(0.0) as usize;
     st.sub_offset = json_number(json, "sub_offset").unwrap_or(0.0);
     st.has_translation = json_bool(json, "has_translation").unwrap_or(false);
+    st.progress = json_number(json, "progress").unwrap_or(0.0).clamp(0.0, 1.0);
+    st.stage = json_string(json, "stage").unwrap_or_default();
     st.seek_seq = json_number(json, "seek_seq").unwrap_or(0.0).max(0.0) as u64;
     st.seek_time = json_number(json, "seek_time").unwrap_or(-1.0);
     st.seek_at = json_number(json, "seek_at").unwrap_or(0.0);
@@ -329,7 +335,7 @@ mod tests {
     fn parses_state_json() {
         let json = r#"{"id":"abc","status":"running","phase":"transcribe",
                        "segments":42,"sub_offset":1.25,"source_name":"a.mp4",
-                       "has_translation":false}"#;
+                       "has_translation":false,"progress":0.625,"stage":"转录中 80/128"}"#;
         let st = parse_state(json).unwrap();
         assert_eq!(st.status, "running");
         assert_eq!(st.phase, "transcribe");
@@ -337,6 +343,19 @@ mod tests {
         assert_eq!(st.sub_offset, 1.25);
         assert_eq!(st.source_name, "a.mp4");
         assert!(!st.has_translation);
+        assert!((st.progress - 0.625).abs() < 1e-9);
+        assert_eq!(st.stage, "转录中 80/128");
+    }
+
+    #[test]
+    fn progress_is_clamped_and_optional() {
+        // 后端偶尔会给出略超 100% 的估算值：进度条吃不下超过 1.0 的数
+        assert_eq!(parse_state(r#"{"progress":1.8}"#).unwrap().progress, 1.0);
+        assert_eq!(parse_state(r#"{"progress":-0.5}"#).unwrap().progress, 0.0);
+        // 老版本后端没有这两个字段：不能当成解析失败
+        let st = parse_state(r#"{"status":"running"}"#).unwrap();
+        assert_eq!(st.progress, 0.0);
+        assert_eq!(st.stage, "");
     }
 
     #[test]

@@ -294,6 +294,31 @@ pub const COMMANDS: &[Command] = &[
         mutating: true,
     },
     Command {
+        name: "job_start",
+        summary: "从本机文件新建转录任务（直接读原路径，不复制文件）",
+        params: &[
+            Param {
+                name: "path",
+                ty: "string",
+                required: true,
+                desc: "媒体文件的绝对路径",
+            },
+            Param {
+                name: "language",
+                ty: "string",
+                required: false,
+                desc: "源语言；auto 为自动识别",
+            },
+            Param {
+                name: "asr_engine",
+                ty: "string",
+                required: false,
+                desc: "识别引擎，默认 qwen3",
+            },
+        ],
+        mutating: true,
+    },
+    Command {
         name: "seek_to_cue",
         summary: "跳到某个任务的第 N 句字幕（按序号，不是时间）",
         params: &[
@@ -655,6 +680,31 @@ pub fn run(app: &mut crate::PlayerApp, name: &str, args: &Value) -> Result<Value
             let job_id = need_str(args, "job_id")?;
             let body = Value::object();
             wb_post(app, &format!("/api/jobs/{job_id}/resume"), &body)
+        }
+        "job_start" => {
+            let path = need_str(args, "path")?;
+            let mut body = Value::object();
+            body.set("path", Value::from(path));
+            body.set(
+                "language",
+                Value::from(
+                    args.get("language")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("auto"),
+                ),
+            );
+            body.set(
+                "asr_engine",
+                Value::from(
+                    args.get("asr_engine")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("qwen3"),
+                ),
+            );
+            // 和网页版一致：转录完成自动把字幕写到视频同目录
+            body.set("auto_save", Value::from(true));
+            body.set("save_fmt", Value::from("ass"));
+            wb_post(app, "/api/local", &body)
         }
         "seek_to_cue" => {
             let index = need_num(args, "index")?.round().max(0.0) as usize;

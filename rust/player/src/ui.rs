@@ -42,7 +42,7 @@ pub fn draw(ui: &mut egui::Ui, st: &UiState) -> (Vec<UiAction>, egui::Rect) {
     let mut actions = Vec::new();
 
     // ---- 顶栏 ----
-    egui::Panel::top("topbar")
+    let top = egui::Panel::top("topbar")
         .exact_size(TOPBAR_H)
         .resizable(false)
         .frame(
@@ -68,11 +68,6 @@ pub fn draw(ui: &mut egui::Ui, st: &UiState) -> (Vec<UiAction>, egui::Rect) {
                     );
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    // 工作台状态：联动模式下显示进度
-                    if let Some(wb) = &st.workbench_status {
-                        ui.label(RichText::new(wb).color(ACCENT).small());
-                        ui.separator();
-                    }
                     if ui
                         .selectable_label(st.show_playlist, "列表")
                         .on_hover_text("播放列表 (L)")
@@ -80,9 +75,51 @@ pub fn draw(ui: &mut egui::Ui, st: &UiState) -> (Vec<UiAction>, egui::Rect) {
                     {
                         actions.push(UiAction::TogglePlaylist);
                     }
+                    ui.separator();
+                    // 新建转录：拖放只管本地播放，要建任务走这个按钮
+                    if ui
+                        .add(egui::Button::new(RichText::new("新建转录…").size(12.0)))
+                        .on_hover_text("选一个视频/音频，交给本机管线转录")
+                        .clicked()
+                    {
+                        actions.push(UiAction::NewJob);
+                    }
+                    // 转录/翻译中显示百分比 + 阶段；空闲时显示任务状态
+                    if let Some(p) = st.workbench_progress {
+                        let pct = (p * 100.0).round() as i32;
+                        ui.label(
+                            RichText::new(format!("{pct}%")).color(ACCENT).small(),
+                        );
+                        if !st.workbench_stage.is_empty() {
+                            ui.label(
+                                RichText::new(&st.workbench_stage).color(TEXT_DIM).small(),
+                            );
+                        }
+                    } else if let Some(wb) = &st.workbench_status {
+                        ui.label(RichText::new(wb).color(ACCENT).small());
+                    }
                 });
             });
         });
+
+    // 转录进度线：顶栏只有 30px，塞不下进度条控件，就在底边画 2px。
+    // 用面板返回的矩形而不是自己算，省得跟内边距、DPI 缩放较劲。
+    if let Some(p) = st.workbench_progress {
+        let r = top.response.rect;
+        let y = r.bottom() - 2.0;
+        let painter = ui.painter();
+        painter.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(r.left(), y), egui::pos2(r.right(), y + 2.0)),
+            CornerRadius::ZERO,
+            Color32::from_rgb(50, 54, 62),
+        );
+        let w = r.width() * p.clamp(0.0, 1.0);
+        painter.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(r.left(), y), egui::pos2(r.left() + w, y + 2.0)),
+            CornerRadius::ZERO,
+            ACCENT,
+        );
+    }
 
     // ---- 底部控制栏 ----
     // 顺序很重要：先画面板（顶栏/底栏/侧栏），中央面板最后画，
@@ -302,8 +339,8 @@ pub fn draw(ui: &mut egui::Ui, st: &UiState) -> (Vec<UiAction>, egui::Rect) {
                 ui.painter().text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
-                    "把视频拖进来",
-                    egui::FontId::proportional(20.0),
+                    "拖入视频开始播放，或点右上角「新建转录…」",
+                    egui::FontId::proportional(18.0),
                     TEXT_DIM,
                 );
             }
