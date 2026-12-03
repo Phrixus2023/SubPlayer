@@ -318,4 +318,78 @@ finally:
     _jm._jobs.pop("wbempty", None)
     _jm.WORK_DIR = _real_workdir
 
+# ---- 重启恢复：进度、断点、取消态都不能丢 ----
+def _job_dir(root: str, jid: str, **fields) -> str:
+    d = os.path.join(root, jid)
+    os.makedirs(d, exist_ok=True)
+    data = {"id": jid, "source_name": "x.mp4", "source_path": "x.mp4", **fields}
+    with open(os.path.join(d, "job.json"), "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    return d
+
+
+_r = tempfile.mkdtemp()
+_seg = [{"start": 0.0, "end": 1.0, "text": "a"}, {"start": 1.0, "end": 2.0, "text": "b"}]
+_job_dir(_r, "cxl", status="cancelled", phase="transcribe", progress=0.62,
+         stage="转录已取消 · 可从断点继续", segments=_seg, offset=42.0)
+_job_dir(_r, "cxt", status="cancelled", phase="translate", progress=0.4,
+         stage="翻译已取消", segments=_seg)
+_job_dir(_r, "itp", status="interrupted", phase="transcribe", progress=0.55,
+         stage="上次运行中断", segments=_seg, offset=17.0)
+# 老格式：final 落盘只有 segments、没有 offset（续跑点得从最后一条的 end 推回来）
+_job_dir(_r, "old", status="cancelled", phase="transcribe", progress=0.3,
+         stage="转录已取消", segments=_seg)
+_workdir = jobs_mod.WORK_DIR
+jobs_mod.WORK_DIR = _r
+jobs_mod._jobs.clear()
+try:
+    jobs_mod.load_persisted_jobs()
+    _cxl, _cxt, _itp = (jobs_mod._jobs[k] for k in ("cxl", "cxt", "itp"))
+    _oldfmt = jobs_mod._jobs["old"]
+finally:
+    jobs_mod.WORK_DIR = _workdir
+
+ok("取消(转录)恢复已识别字幕", len(_cxl.segments) == 2 and len(_cxl.ckpt_segments) == 2,
+   _cxl.to_dict(False))
+ok("取消(转录)恢复续跑点", abs(_cxl.ckpt_offset - 42.0) < 1e-6, _cxl.ckpt_offset)
+ok("取消(转录)仍可续跑", _cxl.to_dict(False)["resumable"] is True)
+ok("取消(翻译)保留完整字幕", len(_cxt.segments) == 2, len(_cxt.segments))
+ok("取消(翻译)不误标可续跑", _cxt.to_dict(False)["resumable"] is False)
+ok("中断任务恢复进度", abs(_itp.progress - 0.55) < 1e-6, _itp.progress)
+ok("老格式无 offset 时从字幕末条推算", abs(_oldfmt.ckpt_offset - 2.0) < 1e-6, _oldfmt.ckpt_offset)
+
+# 取消收尾走的是 final 分支：续跑点必须照样落盘，否则重启后从 0 重跑 + 字幕重复
+_pj = Job(id="cxl2", source_name="x.mp4", source_path="x.mp4",
+          status="cancelled", phase="transcribe")
+_pj.segments = list(_seg)
+_pj.ckpt_segments = list(_seg)
+_pj.ckpt_offset = 42.0
+jobs_mod.WORK_DIR = _r
+try:
+    jobs_mod._persist(_pj, final=True)
+    with open(os.path.join(_r, "cxl2", "job.json"), encoding="utf-8") as _f:
+        _disk2 = json.load(_f)
+finally:
+    jobs_mod.WORK_DIR = _workdir
+ok("取消后落盘仍带续跑点", abs(_disk2.get("offset", 0) - 42.0) < 1e-6, _disk2.get("offset"))
+ok("取消后落盘字幕完整", len(_disk2.get("segments") or []) == 2, _disk2.get("segments"))
+
+# ---- 7 天清理：按「目录里最新文件」判断，不按目录 mtime ----
+_sw = tempfile.mkdtemp()
+_old_t = time.time() - 8 * 86400
+_now_t = time.time()
+_keep = _job_dir(_sw, "keepme", status="done")
+_drop = _job_dir(_sw, "dropme", status="done")
+os.utime(os.path.join(_keep, "job.json"), (_now_t, _now_t))
+os.utime(_keep, (_old_t, _old_t))      # 目录很老，但 job.json 刚刚改过（改偏移/翻译完成）
+os.utime(os.path.join(_drop, "job.json"), (_old_t, _old_t))
+os.utime(_drop, (_old_t, _old_t))
+jobs_mod.WORK_DIR = _sw
+try:
+    jobs_mod._sweep_work_dir()
+finally:
+    jobs_mod.WORK_DIR = _workdir
+ok("仍在使用的老任务不被清理", os.path.isdir(_keep))
+ok("真正过期的任务被清理", not os.path.isdir(_drop))
+
 print(f"\n{PASS} 项全部通过")

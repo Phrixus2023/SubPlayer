@@ -286,13 +286,17 @@ def _persist(job: Job, final: bool = False) -> None:
 
     final=True 写入正式 segments（阶段完成/提交翻译时），
     否则写检查点（ckpt_segments + ckpt_offset，转录进行中/中断态）。
+
+    ``offset`` **两种情况都要写**：取消时收尾走的是 final 分支，
+    以前只在检查点分支写，结果 job.json 里没有续跑点——重启后只能从 0 重跑，
+    还会把旧前缀叠在新结果前面（字幕重复）。
     """
     d = job.to_dict(with_segments=False)
     if final:
         d["segments"] = job.segments
     else:
         d["segments"] = job.ckpt_segments
-        d["offset"] = job.ckpt_offset
+    d["offset"] = job.ckpt_offset
     _write_job_json(job, d)
 
 
@@ -309,16 +313,31 @@ def persist_meta(job: Job) -> None:
 
 
 def _sweep_work_dir() -> None:
-    """work 目录保留 PERSIST_DAYS 天，过期整目录清理（含历史 job.json 与遗留音频）。"""
+    """work 目录保留 PERSIST_DAYS 天，过期整目录清理（含历史 job.json 与遗留音频）。
+
+    判据是**目录里最新文件的 mtime**，不是目录本身的 mtime：
+    改写一个已存在的 job.json 不会更新父目录的 mtime，按目录算会把
+    「建了很久、但昨天还在调偏移/刚翻完」的任务误删。
+    """
     cutoff = time.time() - PERSIST_DAYS * 86400
     try:
-        for name in os.listdir(WORK_DIR):
-            d = os.path.join(WORK_DIR, name)
-            if os.path.isdir(d) and os.path.getmtime(d) < cutoff:
-                shutil.rmtree(d, ignore_errors=True)
-                log.info("swept old work dir: %s", name)
-    except Exception:  # noqa: BLE001
-        pass
+        names = os.listdir(WORK_DIR)
+    except OSError:
+        return
+    for name in names:
+        d = os.path.join(WORK_DIR, name)
+        if not os.path.isdir(d):
+            continue
+        try:
+            newest = max(
+                (os.path.getmtime(os.path.join(d, f)) for f in os.listdir(d)),
+                default=os.path.getmtime(d),
+            )
+        except OSError:
+            continue
+        if newest < cutoff:
+            shutil.rmtree(d, ignore_errors=True)
+            log.info("swept old work dir: %s", name)
 
 
 def load_persisted_jobs() -> None:
@@ -369,13 +388,23 @@ def load_persisted_jobs() -> None:
         job.status = status
         job.stage = stage
         job.phase = data.get("phase", "transcribe")
+        # 进度也要还原：中断的任务本来就在半路上，界面不该显示 0%
+        job.progress = float(data.get("progress") or 0.0)
         segs = data.get("segments") or []
-        if status == "interrupted":
-            # 断点数据：resume 时从这里继续；界面上先显示已识别的部分
-            job.ckpt_segments = segs
-            job.ckpt_offset = data.get("offset", 0.0)
+        # 转录阶段被取消 = 可续跑（和 interrupted 同等对待）。
+        # 以前漏了这一支：重启后 segments / 断点 / 进度全空，但 resumable 还是 true，
+        # 点「继续转录」其实从 0 重跑整部片子。
+        if status in ("interrupted", "cancelled") and job.phase == "transcribe":
+            job.ckpt_segments = list(segs)
+            ckpt_offset = float(data.get("offset") or 0.0)
+            if not ckpt_offset and segs:
+                # 老版本 job.json 的 final 分支没写 offset：拿最后一条的结束时间兜底。
+                # 不给兜底的话续跑会从 0 重来，再把已有前缀叠一遍（字幕重复）。
+                ckpt_offset = max(float(s.get("end") or 0.0) for s in segs)
+            job.ckpt_offset = ckpt_offset
             job.segments = list(segs)
-        elif status in ("transcribed", "done"):
+        elif status in ("transcribed", "done", "cancelled"):
+            # 翻译阶段取消：字幕是完整的，重新提交翻译即可
             job.segments = segs
         with _lock:
             _jobs[job.id] = job
