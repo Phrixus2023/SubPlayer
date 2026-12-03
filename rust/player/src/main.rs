@@ -15,10 +15,13 @@
 //! 渲染后端选 OpenGL 而不是 wgpu：wgpu 在 Windows 上走 DXGI flip-model，
 //! 那种交换链和子 HWND 的合成会打架；OpenGL 走 GDI 合成路径，和子窗口共存是成熟方案。
 
+mod caps;
+mod control;
 mod engine;
 mod fonts;
 mod host;
 mod http;
+mod json;
 mod mpv;
 mod positions;
 mod subs;
@@ -53,6 +56,12 @@ fn usage() -> String {
     "用法：subtrans-player <视频文件> [--sub <字幕文件>]\n\
      \x20      subtrans-player --workbench <任务id> [--workbench-url 主机:端口]\n\
      \n\
+     AI 接入：\n\
+     \x20   --describe            打印能力清单（JSON）后退出\n\
+     \x20   --control stdio       JSON 控制通道：一行一条命令\n\
+     \x20   --mcp                 以 MCP 服务器方式启动（stdio）\n\
+     \x20   --no-window           不开窗口（只做控制与查询，不出声）\n\
+     \n\
      也可以直接把文件拖进窗口。\n\
      \x20 环境变量：\n\
      \x20   SUBT_MPV_DLL   指定 libmpv-2.dll 的路径（默认在 vendor/mpv/ 找）\n"
@@ -71,6 +80,12 @@ struct Args {
     workbench_url: String,
     /// 画面怎么显示
     video_mode: VideoMode,
+    /// 只打印能力清单然后退出
+    describe: bool,
+    /// AI 接入通道（控制通道 / MCP）
+    control: Option<control::Mode>,
+    /// 不开窗口
+    no_window: bool,
 }
 
 fn parse_args() -> Result<Option<Args>> {
@@ -86,6 +101,9 @@ fn parse_args() -> Result<Option<Args>> {
     let mut workbench: Option<String> = None;
     let mut workbench_url = "127.0.0.1:8765".to_string();
     let mut video_mode = VideoMode::RenderApi;
+    let mut describe = false;
+    let mut control: Option<control::Mode> = None;
+    let mut no_window = false;
     let mut i = 0;
     while i < raw.len() {
         match raw[i].as_str() {
@@ -93,6 +111,19 @@ fn parse_args() -> Result<Option<Args>> {
             "--mute" => mute = true,
             "--pause" => pause = true,
             "--legacy-video" => video_mode = VideoMode::Legacy,
+            "--describe" => describe = true,
+            "--no-window" => no_window = true,
+            "--mcp" => control = Some(control::Mode::Mcp),
+            "--control" => {
+                i += 1;
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--control 后面要跟通道名（目前支持 stdio）"))?;
+                if v != "stdio" {
+                    return Err(anyhow!("--control 只支持 stdio（收到的是 {v}）"));
+                }
+                control = Some(control::Mode::Control);
+            }
             "--workbench" => {
                 i += 1;
                 let v = raw
@@ -143,6 +174,9 @@ fn parse_args() -> Result<Option<Args>> {
         workbench,
         workbench_url,
         video_mode,
+        describe,
+        control,
+        no_window,
     }))
 }
 
@@ -216,6 +250,14 @@ struct PlayerApp {
     video_mode: VideoMode,
     /// HUD 什么时候消失
     hud_until: Option<Instant>,
+    /// AI 接入通道（None = 不接受外部命令）
+    control: Option<control::Channel>,
+    /// 通道类型
+    control_mode: Option<control::Mode>,
+    /// 外部命令要求退出
+    exit_requested: bool,
+    /// 不开窗口（无界面模式）
+    no_window: bool,
 }
 
 /// glutin 的窗口 surface（类型别名太长，藏起来）
@@ -352,6 +394,63 @@ impl PlayerApp {
             let name = media.file_name().unwrap_or_default().to_string_lossy();
             let _ = w.set_title(&format!("subtrans 播放器 — {name}"));
         }
+    }
+
+    /// 加载最开始那份媒体（工作台模式拉后端流，独立模式用命令行给的文件）
+    fn load_initial_media(&mut self) -> Result<(), String> {
+        // ---- 工作台模式：视频直接拉后端的流式媒体，字幕靠轮询 ----
+        if let Some(wb) = self.workbench.as_ref() {
+            let url = wb.media_url();
+            eprintln!("工作台模式：视频 {url}");
+            if let Some(p) = self.player.as_mut() {
+                p.open_url(&url)
+                    .map_err(|e| format!("加载工作台视频失败：{e:#}"))?;
+            }
+            self.media = PathBuf::from(url);
+            self.title = format!("subtrans 播放器 — 工作台 {}", wb.job_id());
+            // 工作台任务的断点按任务 id 记
+            self.position_key = positions::job_key(wb.job_id());
+            if let Some(w) = self.window.as_ref() {
+                let _ = w.set_title(&self.title);
+            }
+        } else if self.media.as_os_str().is_empty() {
+            // 没有媒体：AI 接入模式下常见的开局，等命令来开文件
+            eprintln!("没有媒体文件，等命令");
+        } else {
+            // 走统一入口，字幕才会被安排上
+            // 命令行给的文件也进播放列表，这样列表里能看到它、能切回去
+            let media = self.media.clone();
+            let sub = self.subtitle.clone();
+            self.playlist.push(PlaylistItem {
+                media: media.clone(),
+                subtitle: sub.clone(),
+            });
+            self.current = 0;
+            self.open_media(media, sub);
+        }
+        Ok(())
+    }
+
+    /// 处理外部（AI）发来的命令：取出来、执行、写回应答
+    fn drain_control(&mut self) {
+        let Some(ch) = self.control.take() else {
+            return;
+        };
+        let Some(mode) = self.control_mode else {
+            self.control = Some(ch);
+            return;
+        };
+        for inc in ch.take() {
+            if matches!(&inc, control::Incoming::Eof) {
+                // 对端把 stdin 关了：没得聊了，退出
+                self.exit_requested = true;
+                continue;
+            }
+            if let Some(line) = control::respond(mode, self, inc) {
+                ch.write_line(&line);
+            }
+        }
+        self.control = Some(ch);
     }
 
     /// 切到播放列表里的第 i 项
@@ -835,7 +934,26 @@ fn find_sibling_subtitle(media: &Path) -> Option<PathBuf> {    let stem = media.
 
 impl ApplicationHandler for PlayerApp {
     fn resumed(&mut self, elwt: &ActiveEventLoop) {
-        if self.window.is_some() {
+        if self.player.is_some() {
+            return;
+        }
+        // 无界面模式：只建引擎，不开窗口。给 AI 驱动的场景用，
+        // 不占屏幕也不出声。
+        if self.no_window {
+            let player = match MpvEngine::new_null(&self.dll) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("初始化 mpv 失败：{e:#}");
+                    elwt.exit();
+                    return;
+                }
+            };
+            self.engine_desc = player.describe();
+            eprintln!("{}", self.engine_desc);
+            self.player = Some(player);
+            if self.load_initial_media().is_err() {
+                elwt.exit();
+            }
             return;
         }
         let attrs = Window::default_attributes()
@@ -918,42 +1036,17 @@ impl ApplicationHandler for PlayerApp {
             }
         };
         self.engine_desc = player.describe();
-        println!("{}", self.engine_desc);
+        // stdout 上只能有协议内容，日志一律走 stderr
+        eprintln!("{}", self.engine_desc);
 
         // 先加载一次命令行给的媒体
         self.player = Some(player);
         self.window = Some(window);
         self.gui = Some(gui);
 
-        // ---- 工作台模式：视频直接拉后端的流式媒体，字幕靠轮询 ----
-        if let Some(wb) = self.workbench.as_ref() {
-            let url = wb.media_url();
-            eprintln!("工作台模式：视频 {url}");
-            if let Some(p) = self.player.as_mut() {
-                if let Err(e) = p.open_url(&url) {
-                    eprintln!("加载工作台视频失败：{e:#}");
-                    elwt.exit();
-                    return;
-                }
-            }
-            self.media = PathBuf::from(url);
-            self.title = format!("subtrans 播放器 — 工作台 {}", wb.job_id());
-            // 工作台任务的断点按任务 id 记
-            self.position_key = positions::job_key(wb.job_id());
-            if let Some(w) = self.window.as_ref() {
-                let _ = w.set_title(&self.title);
-            }
-        } else {
-            // 走统一入口，字幕才会被安排上
-            // 命令行给的文件也进播放列表，这样列表里能看到它、能切回去
-            let media = self.media.clone();
-            let sub = self.subtitle.clone();
-            self.playlist.push(PlaylistItem {
-                media: media.clone(),
-                subtitle: sub.clone(),
-            });
-            self.current = 0;
-            self.open_media(media, sub);
+        if self.load_initial_media().is_err() {
+            elwt.exit();
+            return;
         }
 
         if self.mute {
@@ -1015,6 +1108,13 @@ impl ApplicationHandler for PlayerApp {
     }
 
     fn about_to_wait(&mut self, elwt: &ActiveEventLoop) {
+        // ---- 外部命令（AI 接入）----
+        self.drain_control();
+        if self.exit_requested {
+            elwt.exit();
+            return;
+        }
+
         // ---- 处理拖放 ----
         if !self.pending_drop.is_empty() {
             let files: Vec<PathBuf> = std::mem::take(&mut self.pending_drop);
@@ -1241,7 +1341,13 @@ fn main() -> Result<()> {
             std::process::exit(2);
         }
     };
-    if args.workbench.is_none() && !args.media.exists() {
+    if args.describe {
+        // 能力清单：一份机器可读的自述，打完就走
+        println!("{}", caps::manifest("").to_json());
+        return Ok(());
+    }
+    // AI 接入模式可以不指定媒体：等命令来了再开
+    if args.workbench.is_none() && args.control.is_none() && !args.media.exists() {
         return Err(anyhow!("文件不存在：{}", args.media.display()));
     }
 
@@ -1275,6 +1381,15 @@ fn main() -> Result<()> {
         .as_ref()
         .map(|s| Subtitles::load(s))
         .unwrap_or_default();
+
+    // AI 接入通道：先起好，后台线程就开始收命令了
+    let channel = args.control.map(|mode| {
+        eprintln!("通道：{}", match mode {
+            control::Mode::Control => "JSON 控制通道（stdio）",
+            control::Mode::Mcp => "MCP 服务器（stdio）",
+        });
+        control::Channel::start()
+    });
 
     let event_loop = EventLoop::new()?;
     let mut app = PlayerApp {
@@ -1312,9 +1427,57 @@ fn main() -> Result<()> {
         last_position_save: Instant::now(),
         video_mode: args.video_mode,
         hud_until: None,
+        control: channel,
+        control_mode: args.control,
+        exit_requested: false,
+        no_window: args.no_window,
     };
     event_loop.run_app(&mut app).map_err(|e| anyhow!("事件循环退出：{e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+impl PlayerApp {
+    /// 造一个不带引擎的播放器：测命令分发用，不碰 mpv
+    fn test_app() -> PlayerApp {
+        PlayerApp {
+            window: None,
+            player: None,
+            video_host: None,
+            dll: PathBuf::new(),
+            media: PathBuf::new(),
+            subtitle: None,
+            mute: false,
+            pause: false,
+            title: String::new(),
+            last_print: Instant::now(),
+            last_line: String::new(),
+            pending_seek: None,
+            subtitles: Subtitles::default(),
+            playlist: Vec::new(),
+            current: 0,
+            gui: None,
+            pending_drop: Vec::new(),
+            toast: None,
+            fullscreen: false,
+            show_playlist: false,
+            engine_desc: String::new(),
+            pending_subtitle: None,
+            workbench: None,
+            wb_status: String::new(),
+            wb_source: String::new(),
+            media_loaded: false,
+            positions: Positions::default(),
+            position_key: String::new(),
+            last_position_save: Instant::now(),
+            video_mode: VideoMode::RenderApi,
+            hud_until: None,
+            control: None,
+            control_mode: None,
+            exit_requested: false,
+            no_window: false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1337,5 +1500,34 @@ mod tests {
         assert_eq!(hms(378.0), "00:06:18");
         assert_eq!(hms(8268.0), "02:17:48");
         assert_eq!(hms(-1.0), "00:00");
+    }
+
+    #[test]
+    fn caps_state_reports_position() {
+        let mut app = PlayerApp::test_app();
+        let v = caps::run(&mut app, "state", &json::Value::object()).unwrap();
+        assert_eq!(v.get("position").unwrap().as_f64(), Some(0.0));
+        assert!(v.get("workbench").is_some());
+    }
+
+    #[test]
+    fn caps_rejects_unknown_command() {
+        let mut app = PlayerApp::test_app();
+        let e = caps::run(&mut app, "没有这个", &json::Value::object()).unwrap_err();
+        assert!(e.contains("没有这个命令"));
+    }
+
+    #[test]
+    fn caps_seek_needs_a_target() {
+        let mut app = PlayerApp::test_app();
+        let e = caps::run(&mut app, "seek", &json::Value::object()).unwrap_err();
+        assert!(e.contains("time"));
+    }
+
+    #[test]
+    fn caps_quit_raises_exit_flag() {
+        let mut app = PlayerApp::test_app();
+        caps::run(&mut app, "quit", &json::Value::object()).unwrap();
+        assert!(app.exit_requested);
     }
 }

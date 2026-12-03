@@ -145,6 +145,29 @@ impl MpvEngine {
             render: Some(render),
         })
     }
+
+    /// 无界面模式：不开窗口，也不出声。
+    ///
+    /// 给 AI 驱动的场景用：只做「播、跳、查状态」这些事，
+    /// 不占屏幕也不出声。画面和声音都交给 mpv 的 null 输出。
+    pub fn new_null(dll: &Path) -> Result<MpvEngine> {
+        let mpv = Mpv::load(dll)?;
+        mpv.set_option("config", "no")?;
+        mpv.set_option("vo", "null")?;
+        mpv.set_option("ao", "null")?;
+        mpv.set_option("keep-open", "yes")?;
+        mpv.set_option("osd-level", "0")?;
+        mpv.set_option("input-default-bindings", "no")?;
+        if let Ok(p) = std::env::var("SUBT_MPV_LOG") {
+            let _ = mpv.set_option("log-file", &p);
+        }
+        mpv.initialize()?;
+        Ok(MpvEngine {
+            mpv,
+            events: Vec::new(),
+            render: None,
+        })
+    }
 }
 
 impl Engine for MpvEngine {

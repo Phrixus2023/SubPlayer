@@ -43,6 +43,20 @@ impl Subtitles {
         subs
     }
 
+    /// 某一时刻正在显示的那句的序号（AI 想知道「现在是第几句」时用）
+    pub fn cue_index_at(&self, t: f64) -> Option<usize> {
+        let idx = self.cues.partition_point(|c| c.start <= t);
+        if idx == 0 {
+            return None;
+        }
+        let c = &self.cues[idx - 1];
+        if t <= c.end {
+            Some(idx - 1)
+        } else {
+            None
+        }
+    }
+
     /// 某一时刻正在显示的句子
     pub fn cue_at(&self, t: f64) -> Option<&Cue> {
         // 二分找：cues 已按 start 排序

@@ -109,11 +109,41 @@ libmpv 的 DLL 放在 `vendor/mpv/`，程序按 `SUBT_MPV_DLL` → exe 目录 �
 - **中文字体运行时从系统找**（Windows 上是黑体），不往仓库里塞字体文件
 - mpv 的 OSD 关掉了——时间/进度由我们的界面显示，两个 OSD 打架
 
-### 后面几步
+### M2（已完成）：与工作台联动
 
-- **M2**：与工作台联动——后端加一个 `GET /api/jobs/{id}/subtitles.ass`（实时生成不落盘），
-  播放器用 `sub-reload` 热重载；手机上开工作台，电脑这边当副屏
-- **M3**：render API 悬浮 HUD（画面上叠自己的 UI，而不是子窗口）、断点记忆
+后端加 `GET /api/jobs/{id}/subtitles.ass`（实时生成不落盘），播放器用 `sub-reload` 热重载；
+手机开工作台、电脑这边当副屏。字幕内容变了就地替换，不打断播放。
+
+### M3（已完成）：render API 悬浮 HUD + 断点记忆
+
+画面用 mpv render API 画进我们的纹理，UI 直接叠在画面上（鼠标进画面出现、离开 2.5 秒消失）。
+断点记在 `%APPDATA%\subtrans\positions.json`：看满 5 秒才记、距片尾不足 10 秒不记、30 天过期、看完了删断点。
+
+### M4（已完成）：工作台 ↔ 播放器双向联动
+
+- 播放器把播放位置报回后端（`POST /api/jobs/{id}/playback`），网页端表格高亮跟着挪
+- 网页端点某一句 → 后端下 `seek` 指令 → 播放器跳过去（指令用**时间戳**确认，不是序号：
+  后端重启后序号会归零，用序号会让播放器误判「已执行过」而永远不跳；指令 30 秒过期）
+- 两端统一以**媒体时间轴**为准，跳转时刻由发起方算好，后端不碰偏移
+
+### M5（已完成）：功能声明 + 被 AI 调用
+
+播放器的全部对外能力收在一张表里（`rust/player/src/caps.rs`），三种接入方式都从它派生：
+
+| 入口 | 命令 | 说明 |
+|---|---|---|
+| `--describe` | — | 打印 JSON 能力清单（功能声明），打完就退出 |
+| `--control stdio` | `{"id":1,"cmd":"seek","args":{"time":378}}` | JSON 控制通道，一行一条命令 |
+| `--mcp` | MCP `tools/list` + `tools/call` | 标准 MCP 服务器（stdio, JSON-RPC 2.0） |
+
+- 15 条命令：`describe` `state` `play` `pause` `toggle` `seek` `set_volume` `set_mute`
+  `load_media` `load_subtitle` `reload_subtitle` `list_jobs` `set_workbench_job` `fullscreen` `quit`
+- **加一个动作只改一张表**：三种出口自动同步，不会各写各的
+- 命令实现全部落在 `Engine` trait 之后——界面按的键、AI 发的命令、工作台下发的跳句指令走同一条路
+- `--no-window` 模式不开窗口也不出声（`vo=null`/`ao=null`），给纯脚本/CI 用
+- 通道跑在 stdin/stdout 上，**日志一律走 stderr**——stdout 上混进一行日志就把协议流冲坏了
+- 注册成 MCP 服务器后（stdio，命令指向 exe，参数 `--mcp`），Claude Code / MCode 等就能直接调用：
+  「打开任务 4e97e035f2a1 的视频」「跳到第 120 句」「列出所有任务」
 
 ## 识别引擎
 
@@ -167,6 +197,9 @@ rust/player/    Rust 桌面播放器（libmpv 内核 + 自建界面，跨端路�
   src/ui.rs       egui 界面（控制栏、刻度进度条、播放列表、提示浮层）
   src/subs.rs     ASS / SRT 解析（只取时间轴和文本：刻度 + 当前行）
   src/fonts.rs    中文字体（运行时找系统字体，不往仓库塞字体文件）
+  src/caps.rs     能力表：命令清单 + 分发（--describe / 控制通道 / MCP 的唯一事实源）
+  src/control.rs  stdio 通道：JSON 控制通道（NDJSON）与 MCP（JSON-RPC 2.0）
+  src/json.rs     迷你 JSON 读写（不引 serde_json）
   src/main.rs     winit 事件循环、OpenGL 上下文、命令行参数、快捷键
 scripts/        启动、模型下载与测试脚本（test_units.py 单元测试 / test_e2e.py 端到端）
 work/           每个任务一个目录：job.json（任务状态+字幕，重启后恢复历史）
