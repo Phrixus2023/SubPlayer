@@ -26,6 +26,7 @@ mod http;
 mod json;
 mod mpv;
 mod positions;
+mod prefs;
 mod style;
 mod subs;
 mod table;
@@ -43,6 +44,7 @@ use std::time::{Duration, Instant};
 use engine::{Engine, EngineEvent, MpvEngine};
 use host::{HostRect, VideoHost};
 use positions::Positions;
+use prefs::Prefs;
 use subs::Subtitles;
 use ui_types::{Caption, UiAction, UiState, VideoImage};
 use video::VideoSurface;
@@ -402,6 +404,8 @@ struct PlayerApp {
     media_loaded: bool,
     /// 断点记忆：各片子的播放位置
     positions: Positions,
+    /// 用户偏好（存盘格式/内容类型这些要跨次启动记住的）
+    prefs: Prefs,
     /// 当前媒体的断点键（路径或 job:<id>）
     position_key: String,
     /// 上次存断点的时间
@@ -936,7 +940,11 @@ impl PlayerApp {
     /// 把一个任务的字幕表载进来（切换任务时调）
     fn load_table(&mut self, job_id: &str) {
         match table::SegTable::load(&self.backend, job_id) {
-            Ok(t) => {
+            Ok(mut t) => {
+                // 存盘格式/内容沿用上次的选择（表自己的默认是 ASS + 双语）
+                t.save_fmt = table::norm_fmt(self.prefs.get_or("save_fmt", table::SAVE_FMT_DEFAULT));
+                t.save_kind =
+                    table::norm_kind(self.prefs.get_or("save_kind", table::SAVE_KIND_DEFAULT));
                 eprintln!("字幕表已载入：{} 句（{}）", t.rows.len(), t.status);
                 self.table = Some(t);
                 // 挂了任务就把表打开：用户点「新建转录」之后想看的就是这个
@@ -1016,12 +1024,19 @@ impl PlayerApp {
     }
 
     /// 存到源文件同目录
+    ///
+    /// 格式和内容都由表格头部的两个下拉决定（ASS/SRT/VTT/TTML/JSON/Markdown ×
+    /// 双语/译文/原文）。后端 `save_subtitle` 是同一条路，所以「播完后顺手存一份
+    /// 给别处用」不用再开网页。
     fn save_subtitle(&mut self) {
-        let Some((job_id, empty)) = self
-            .table
-            .as_ref()
-            .map(|t| (t.job_id.clone(), t.rows.is_empty()))
-        else {
+        let Some((job_id, empty, fmt, kind)) = self.table.as_ref().map(|t| {
+            (
+                t.job_id.clone(),
+                t.rows.is_empty(),
+                t.save_fmt.clone(),
+                t.save_kind.clone(),
+            )
+        }) else {
             return;
         };
         if empty {
@@ -1032,8 +1047,15 @@ impl PlayerApp {
             self.toast(format!("改动没存上，没写文件：{e}"));
             return;
         }
+        // 顺手记一下这次的选择：用户选过 VTT，下次开播放器还是 VTT
+        self.prefs.set("save_fmt", &fmt);
+        self.prefs.set("save_kind", &kind);
+        self.prefs.save();
+
         let mut args = json::Value::object();
         args.set("job_id", json::Value::from(job_id));
+        args.set("kind", json::Value::from(kind.clone()));
+        args.set("fmt", json::Value::from(fmt.clone()));
         match caps::run(self, "job_save", &args) {
             Ok(v) => {
                 let path = v
@@ -1377,6 +1399,12 @@ impl PlayerApp {
                 UiAction::ToggleTable => self.show_table = !self.show_table,
                 UiAction::TranslateJob(lang) => self.submit_translate(lang),
                 UiAction::SaveToMedia => self.save_subtitle(),
+                // 下拉改了就落盘：不落的话下次启动又回到 ASS，用户会以为没记住
+                UiAction::ExportChoice { fmt, kind } => {
+                    self.prefs.set("save_fmt", &fmt);
+                    self.prefs.set("save_kind", &kind);
+                    self.prefs.save();
+                }
                 UiAction::ReloadTable => self.reload_table(),
                 UiAction::Toast(msg) => self.toast(msg),
                 UiAction::ToggleStyle => {
@@ -2159,6 +2187,7 @@ fn run() -> Result<()> {
         last_style_try: Instant::now() - Duration::from_secs(10),
         media_loaded: false,
         positions: Positions::load_default(),
+        prefs: Prefs::load_default(),
         position_key: String::new(),
         last_position_save: Instant::now(),
         last_seek_at: None,
@@ -2220,6 +2249,7 @@ impl PlayerApp {
             last_style_try: Instant::now() - Duration::from_secs(10),
             media_loaded: false,
             positions: Positions::default(),
+            prefs: Prefs::default(),
             position_key: String::new(),
             last_position_save: Instant::now(),
             last_seek_at: None,
@@ -2358,6 +2388,8 @@ mod tests {
             current: None,
             sel: None,
             target_lang: "zh".into(),
+            save_fmt: table::SAVE_FMT_DEFAULT.into(),
+            save_kind: table::SAVE_KIND_DEFAULT.into(),
             find: Default::default(),
             focus_row: None,
         };

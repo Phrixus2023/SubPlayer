@@ -57,6 +57,7 @@
 | M14 | 纯音频也能看字幕 | `Engine::video_stream()` 读 `track-list` 判有无视频轨（不看 `vid`——那是选项值），连续两次才切换（FileLoaded 瞬间 track-list 可能还空）；无画面时视频区变「字幕舞台」，egui 自绘双语当前句，句子空隙不画东西；`--legacy-video` 下把 mpv 子窗口 `SW_HIDE` 掉 |
 | M15 | 时间两端可拖 | 时间列拆成「起点 → 终点」两个 62px 把手，拖动改单端（50pt=1 秒，Shift 精细十倍）；`drag_edge` 只夹紧三条底线：起点不越过上一句起点、不越过自己终点（留 0.05s）、终点不越过下一句终点（允许句间重叠）；拖动每帧只 `note_time_edit` 不重扫查找 |
 | M16 | 导出格式扩到六种 | ASS / SRT / VTT / TTML / JSON / Markdown × 原文/译文/双语。`FORMAT_META` 一处定义扩展名/MIME/BOM；VTT 挡 `-->` 与空行、TTML 转义 XML、JSON 不折行不消毒、MD 出审校表格；网页导出改「格式下拉 + 三个内容按钮」 |
+| M17 | 播放器也能选存盘格式 | 字幕表头两个下拉（内容 + 格式）挨着「存到同目录」；选择落 `prefs.txt` 下次沿用；`job_save`/`job_export` 命令收 `kind`/`fmt`，认不出的值报错而不是回落 ASS |
 
 ### AI 接入的三层模型（**这是这个项目的设计核心，务必理解**）
 
@@ -67,10 +68,10 @@ MCP      = 接口标准    --mcp，标准 JSON-RPC 2.0（stdio）
 ```
 
 - **唯一事实源**：`rust/player/src/caps.rs` 里的 `COMMANDS` 表。改一个动作只改这张表，三种出口自动同步。
-- **24 条命令**：播放器侧 15 条（`describe` `state` `play` `pause` `toggle` `seek` `set_volume`
+- **26 条命令**：播放器侧 16 条（`describe` `state` `play` `pause` `toggle` `seek` `set_volume`
   `set_mute` `load_media` `load_subtitle` `reload_subtitle` `list_jobs` `set_workbench_job`
-  `fullscreen` `quit`）+ 工作台侧 9 条（`job_info` `job_segments` `job_translate` `job_export`
-  `job_save` `job_offset` `job_cancel` `job_resume` `seek_to_cue`）。
+  `subtitle_style` `fullscreen` `quit`）+ 工作台侧 10 条（`job_info` `job_segments` `job_translate`
+  `job_export` `job_save` `job_offset` `job_cancel` `job_resume` `job_start` `seek_to_cue`）。
 - **MCP 宿主放在 Rust 播放器侧**（stdio），**没有**写 Python 侧的 MCP server——零新依赖，符合项目调性。
   工作台侧能力靠播放器已有的手写 HTTP 客户端打后端。
 - **命令实现全部落在 `Engine` trait 之后**：界面按的键、AI 发的命令、工作台下发的跳句指令走同一条路。
@@ -83,16 +84,17 @@ MCP      = 接口标准    --mcp，标准 JSON-RPC 2.0（stdio）
 
 | 文件 | 行数 | 职责 |
 |---|---|---|
-| `caps.rs` | 1234 | **能力表 + 分发**（`COMMANDS` / `manifest()` / `tool_json()` / `run()`）。改命令先看这里 |
-| `main.rs` | 2199 | `PlayerApp` 状态机、`parse_args`、事件循环、`create_gui`、`teardown()` 析构顺序。启动侧还有：`hide_own_console()`（双击时藏掉独占的控制台）、`report_fatal()`（失败弹窗 + 落 `player-error.log`）、`last_job.txt`（双击续上次任务） |
-| `table.rs` | 744 | 字幕表：载入/防抖落盘、查找、**按行微调（`nudge` 整句平移 / `drag_edge` 单端伸缩）** |
+| `caps.rs` | 1266 | **能力表 + 分发**（`COMMANDS` / `manifest()` / `tool_json()` / `run()`）。改命令先看这里 |
+| `main.rs` | 2416 | `PlayerApp` 状态机、`parse_args`、事件循环、`create_gui`、`teardown()` 析构顺序。启动侧还有：`hide_own_console()`（双击时藏掉独占的控制台）、`report_fatal()`（失败弹窗 + 落 `player-error.log`）、`last_job.txt`（双击续上次任务） |
+| `table.rs` | 862 | 字幕表：载入/防抖落盘、查找、**按行微调（`nudge` 整句平移 / `drag_edge` 单端伸缩）**；存盘选项表 `SAVE_FMTS` / `SAVE_KINDS`（与后端 `FORMAT_META` 对应） |
+| `prefs.rs` | 178 | 用户偏好（`%APPDATA%\subtrans\prefs.txt`，一行一个 `key=value`）：存盘格式与内容类型 |
 | `style.rs` | 194 | 字幕样式：从后端读写 `/api/subtitle-style`（唯一真源在后端） |
 | `json.rs` | 477 | 手写迷你 JSON（`Value` / `parse` / `to_json`），**解析前剥 BOM** |
 | `engine.rs` | 371 | `Engine` trait + `MpvEngine`。⚠️ 字段声明顺序有讲究，见第六节 |
 | `subs.rs` | 445 | 字幕解析：`parse_ass` / `parse_srt` / `parse_vtt`；`cue_at` / `cue_index_at` |
 | `positions.rs` | 395 | 断点记忆（`%APPDATA%\subtrans\positions.json`） |
 | `workbench.rs` | 392 | 工作台联动（HTTP 用 absolute-form） |
-| `ui.rs` | 1740 | egui 界面：顶栏、控制栏、字幕表、查找栏、样式面板、纯音频字幕舞台。只管摆放，**颜色/圆角/间距在 `theme.rs`**。`TOPBAR_H` 40、`CONTROLS_H` 74 都是算出来的（8+8 内边距 + 20 进度条 + 6 间距 + 30 按钮行），加控件要同步改 |
+| `ui.rs` | 1777 | egui 界面：顶栏、控制栏、字幕表、查找栏、样式面板、纯音频字幕舞台。只管摆放，**颜色/圆角/间距在 `theme.rs`**。`TOPBAR_H` 40、`CONTROLS_H` 74 都是算出来的（8+8 内边距 + 20 进度条 + 6 间距 + 30 按钮行），加控件要同步改 |
 | `theme.rs` | 308 | 主题：调色板、`Visuals`/`Spacing`/`TextStyle`、胶囊标签、次级/主按钮、卡片、1px 分隔线 |
 | `http.rs` | 305 | 手写 HTTP 客户端（无 reqwest/tokio），GET/POST/PUT |
 | `mpv/` | 557 | FFI 封装：`mod.rs`（动态加载）、`render.rs`（render API）、`ffi.rs` |
@@ -284,6 +286,11 @@ timeout_ms  = 30000
   `Alt+←/→` 调选中行；保持时长、起点有序（不越过下一句起点），走 800ms 防抖落盘
 - ~~**字幕样式原生滑杆**~~ **已完成**（M13）：顶栏「样式」四个滑杆 + 恢复默认，
   停手 400ms `PUT /api/subtitle-style`；`caps.rs` 的 `subtitle_style` 命令让 AI 也能读写
+- ~~**播放器端只能存 ASS**~~ **已完成（M17）**：字幕表头「存到同目录」旁边加了两个下拉——
+  内容（双语/译文/原文）和格式（ASS/SRT/VTT/TTML/JSON/Markdown），走的是后端同一条
+  `save_subtitle`，所以存出来的文件与网页导出完全一致。选择落 `%APPDATA%\subtrans\prefs.txt`，
+  下次启动沿用；`caps.rs` 的 `job_save` / `job_export` 也收 `kind` / `fmt`（给错值直接报错，
+  不悄悄回落成 ASS——AI 要 VTT 却拿到 ASS 是最难查的那种错）
 - **播放列表管理**（现在只是 `L` 键切列表，没有增删排序）、**书签**、**截图**、**变速**、**多字幕轨**
 - **拖放白名单**（`main.rs:884`）现在是硬编码扩展名表，建议改成「交给 mpv 探测」
 - **音频文件拖进来会被忽略**（命令行能播）——拖放路径没处理音频

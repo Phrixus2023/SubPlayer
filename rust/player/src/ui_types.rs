@@ -79,6 +79,8 @@ pub enum UiAction {
     TranslateJob(String),
     /// 把当前字幕存到源文件同目录
     SaveToMedia,
+    /// 存盘格式 / 内容类型换了（记住这一项，下次启动还用同一个）
+    ExportChoice { fmt: String, kind: String },
     /// 丢掉本地改动，重新从后端载入整表
     ReloadTable,
     /// 弹一条右下角提示（表格里的批量操作没法直接碰 main 的 toast）

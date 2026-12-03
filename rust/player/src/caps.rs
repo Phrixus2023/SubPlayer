@@ -218,7 +218,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "job_export",
-        summary: "导出字幕内容（ass/srt，双语/原文/译文）",
+        summary: "导出字幕内容（ass/srt/vtt/ttml/json/md，双语/原文/译文）",
         params: &[
             Param {
                 name: "job_id",
@@ -236,7 +236,7 @@ pub const COMMANDS: &[Command] = &[
                 name: "fmt",
                 ty: "string",
                 required: false,
-                desc: "ass / srt（默认 ass）",
+                desc: "ass / srt / vtt / ttml / json / md（默认 ass）",
             },
         ],
         mutating: true,
@@ -244,12 +244,26 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "job_save",
         summary: "把字幕存到源文件同目录（同名，带 .bak 备份）",
-        params: &[Param {
-            name: "job_id",
-            ty: "string",
-            required: true,
-            desc: "任务 id",
-        }],
+        params: &[
+            Param {
+                name: "job_id",
+                ty: "string",
+                required: true,
+                desc: "任务 id",
+            },
+            Param {
+                name: "kind",
+                ty: "string",
+                required: false,
+                desc: "bilingual / target / source（默认 bilingual）",
+            },
+            Param {
+                name: "fmt",
+                ty: "string",
+                required: false,
+                desc: "ass / srt / vtt / ttml / json / md（默认 ass）",
+            },
+        ],
         mutating: true,
     },
     Command {
@@ -667,18 +681,8 @@ pub fn run(app: &mut crate::PlayerApp, name: &str, args: &Value) -> Result<Value
         "job_export" => {
             let job_id = need_str(args, "job_id")?;
             let mut body = Value::object();
-            body.set(
-                "kind",
-                Value::from(
-                    args.get("kind")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("bilingual"),
-                ),
-            );
-            body.set(
-                "fmt",
-                Value::from(args.get("fmt").and_then(|v| v.as_str()).unwrap_or("ass")),
-            );
+            body.set("kind", Value::from(save_kind_arg(args)?));
+            body.set("fmt", Value::from(save_fmt_arg(args)?));
             let r = wb_post(app, &format!("/api/jobs/{job_id}/export"), &body)?;
             // 导出返回的是字幕文件本身，不是 JSON
             let content = r
@@ -697,8 +701,8 @@ pub fn run(app: &mut crate::PlayerApp, name: &str, args: &Value) -> Result<Value
         "job_save" => {
             let job_id = need_str(args, "job_id")?;
             let mut body = Value::object();
-            body.set("kind", Value::from("bilingual"));
-            body.set("fmt", Value::from("ass"));
+            body.set("kind", Value::from(save_kind_arg(args)?));
+            body.set("fmt", Value::from(save_fmt_arg(args)?));
             wb_post(app, &format!("/api/jobs/{job_id}/save"), &body)
         }
         "job_offset" => {
@@ -1050,6 +1054,29 @@ fn need_str(args: &Value, key: &str) -> Result<String, String> {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .ok_or_else(|| format!("要给 {key}（字符串）"))
+}
+
+/// 导出/存盘的内容类型：不给就是双语，给了认不出的值就报错。
+///
+/// 这里**不复用 table::norm_kind 的回落**：回落只适合读偏好文件（那是用户手改的），
+/// 命令参数给错就得说清楚——否则 AI 要 VTT 却拿到 ASS，还看不出哪儿错了。
+fn save_kind_arg(args: &Value) -> Result<String, String> {
+    match args.get("kind").and_then(|v| v.as_str()) {
+        None => Ok(crate::table::SAVE_KIND_DEFAULT.to_string()),
+        Some(k) if crate::table::valid_kind(k) => Ok(k.to_string()),
+        Some(k) => Err(format!("kind 只能是 bilingual / target / source，收到 {k}")),
+    }
+}
+
+/// 导出/存盘的格式：不给就是 ASS，认不出的值报错
+fn save_fmt_arg(args: &Value) -> Result<String, String> {
+    match args.get("fmt").and_then(|v| v.as_str()) {
+        None => Ok(crate::table::SAVE_FMT_DEFAULT.to_string()),
+        Some(f) if crate::table::valid_fmt(f) => Ok(f.to_string()),
+        Some(f) => Err(format!(
+            "fmt 只能是 ass / srt / vtt / ttml / json / md，收到 {f}"
+        )),
+    }
 }
 
 /// 成功时的返回值

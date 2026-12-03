@@ -30,6 +30,78 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// ASS/SRT 导出出空行，`row_covering` 也就永远命中不了。
 const MIN_DUR: f64 = 0.05;
 
+/// 能存到视频同目录的格式：`(给后端的值, 界面上的字)`。
+///
+/// 值必须和 `app/subtitles.py` 的 `FORMAT_META` 键一致——那边是唯一真源，
+/// 这里只是下拉框要显示的东西。写错后端会 422，播放器界面上直接弹错。
+pub const SAVE_FMTS: &[(&str, &str)] = &[
+    ("ass", "ASS"),
+    ("srt", "SRT"),
+    ("vtt", "VTT"),
+    ("ttml", "TTML"),
+    ("json", "JSON"),
+    ("md", "Markdown"),
+];
+
+/// 存盘内容：`(给后端的值, 界面上的字)`
+pub const SAVE_KINDS: &[(&str, &str)] = &[
+    ("bilingual", "双语"),
+    ("target", "译文"),
+    ("source", "原文"),
+];
+
+/// 默认存盘格式（老版本一直存 ASS，保持这个默认）
+pub const SAVE_FMT_DEFAULT: &str = "ass";
+/// 默认内容（双语）
+pub const SAVE_KIND_DEFAULT: &str = "bilingual";
+
+/// 值是不是支持的格式
+pub fn valid_fmt(fmt: &str) -> bool {
+    SAVE_FMTS.iter().any(|(v, _)| *v == fmt)
+}
+
+/// 值是不是支持的内容类型
+pub fn valid_kind(kind: &str) -> bool {
+    SAVE_KINDS.iter().any(|(v, _)| *v == kind)
+}
+
+/// 认不出的格式回落到默认（读偏好文件时用：文件是用户手改得动的，
+/// 里面写了 `save_fmt=docx` 也不该让界面崩）
+pub fn norm_fmt(fmt: &str) -> String {
+    if valid_fmt(fmt) {
+        fmt.to_string()
+    } else {
+        SAVE_FMT_DEFAULT.to_string()
+    }
+}
+
+/// 认不出的内容类型回落到默认
+pub fn norm_kind(kind: &str) -> String {
+    if valid_kind(kind) {
+        kind.to_string()
+    } else {
+        SAVE_KIND_DEFAULT.to_string()
+    }
+}
+
+/// 格式在界面上显示成什么（下拉框的选中文字、按钮提示）
+pub fn fmt_label(fmt: &str) -> &str {
+    SAVE_FMTS
+        .iter()
+        .find(|(v, _)| *v == fmt)
+        .map(|(_, l)| *l)
+        .unwrap_or(fmt)
+}
+
+/// 内容类型在界面上显示成什么
+pub fn kind_label(kind: &str) -> &str {
+    SAVE_KINDS
+        .iter()
+        .find(|(v, _)| *v == kind)
+        .map(|(_, l)| *l)
+        .unwrap_or(kind)
+}
+
 /// 时间轴上的哪一头（拖拽把手用）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Edge {
@@ -76,6 +148,10 @@ pub struct SegTable {
     pub sel: Option<usize>,
     /// 翻译目标语言
     pub target_lang: String,
+    /// 存到视频同目录时用哪种格式（ASS/SRT/VTT/…，见 `SAVE_FMTS`）
+    pub save_fmt: String,
+    /// 存到视频同目录时写哪一份内容（双语/译文/原文）
+    pub save_kind: String,
     /// 查找/替换状态（跟着这张表走，换任务就重置）
     pub find: FindState,
     /// 上一帧有输入焦点的行（「只看匹配」时要把它留下）
@@ -109,6 +185,8 @@ impl SegTable {
             scroll_to: None,
             current: None,
             target_lang: "zh".to_string(),
+            save_fmt: SAVE_FMT_DEFAULT.to_string(),
+            save_kind: SAVE_KIND_DEFAULT.to_string(),
             find: FindState::default(),
             focus_row: None,
             sel: None,
@@ -465,6 +543,8 @@ mod tests {
             scroll_to: None,
             current: None,
             target_lang: "zh".into(),
+            save_fmt: SAVE_FMT_DEFAULT.into(),
+            save_kind: SAVE_KIND_DEFAULT.into(),
             find: FindState::default(),
             focus_row: None,
             sel: None,
@@ -593,6 +673,44 @@ mod tests {
         assert_eq!(t.drag_edge(0, Edge::Start, 0.5), None);
         assert_eq!(t.drag_edge(0, Edge::End, 0.5), None);
         assert_eq!((t.rows[0].start, t.rows[0].end), (1.0, 2.0));
+    }
+
+    #[test]
+    fn save_choices_cover_every_backend_format() {
+        // 值写错了后端会 422：这里把它们钉住，改格式表时先来这里看
+        for f in ["ass", "srt", "vtt", "ttml", "json", "md"] {
+            assert!(valid_fmt(f), "{f} 该被认成合法格式");
+        }
+        for k in ["bilingual", "target", "source"] {
+            assert!(valid_kind(k), "{k} 该被认成合法内容");
+        }
+        assert!(!valid_fmt("docx"), "没这个格式");
+        assert!(!valid_kind("both"), "别把双语写成 both");
+    }
+
+    #[test]
+    fn unknown_values_fall_back_to_default() {
+        // 偏好文件是用户手改得动的：写了个不存在的格式也不能让界面崩
+        assert_eq!(norm_fmt("docx"), SAVE_FMT_DEFAULT);
+        assert_eq!(norm_kind("both"), SAVE_KIND_DEFAULT);
+        assert_eq!(norm_fmt("ttml"), "ttml", "认识的就不该被改掉");
+        assert_eq!(norm_kind("target"), "target");
+    }
+
+    #[test]
+    fn labels_show_the_ui_text() {
+        assert_eq!(fmt_label("ass"), "ASS");
+        assert_eq!(fmt_label("md"), "Markdown", "md 的界面文字是 Markdown");
+        assert_eq!(kind_label("bilingual"), "双语");
+        // 认不出的就把原值吐回去，至少还能看出是什么
+        assert_eq!(fmt_label("weird"), "weird");
+    }
+
+    #[test]
+    fn new_table_starts_with_ass_bilingual() {
+        let t = table(vec![]);
+        assert_eq!(t.save_fmt, "ass");
+        assert_eq!(t.save_kind, "bilingual");
     }
 
     #[test]

@@ -25,7 +25,7 @@
 use egui::{Align, Color32, CornerRadius, FontId, Layout, RichText, Stroke};
 
 use crate::find::Scope;
-use crate::table::{Edge, SegTable};
+use crate::table::{self, Edge, SegTable};
 use crate::theme::{
     self, ACCENT, BG, BORDER, OK, PANEL, ROW_CUR, ROW_HIT, ROW_HIT_CUR, ROW_ZEBRA, SURFACE, TEXT,
     TEXT_DIM, TEXT_FAINT, WARN,
@@ -702,6 +702,9 @@ fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
             ui.label(RichText::new("转录进行中 · 暂时只读").size(11.0).color(WARN));
         }
 
+        // 存盘选项的初值：下拉改过就要告诉 main 记下来（下次启动还用这个）
+        let choice_before = (tbl.save_fmt.clone(), tbl.save_kind.clone());
+
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
                 .add(theme::ghost_button("收起"))
@@ -721,13 +724,37 @@ fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
                     ui.ctx().memory_mut(|m| m.request_focus(qid));
                 }
             }
+            // 存到视频同目录：内容（双语/译文/原文）+ 格式（ASS/SRT/VTT/…）都在旁边选。
+            // 按钮不写死格式——写死过一次，用户选了 VTT 还存出 ASS。
             if ui
-                .add(theme::ghost_button("存到视频同目录"))
-                .on_hover_text("按当前内容写 ASS 到源文件旁（带 .bak 备份）")
+                .add(theme::ghost_button("存到同目录"))
+                .on_hover_text(format!(
+                    "按「{}」写成 {} 到源文件旁（带 .bak 备份）",
+                    table::kind_label(&tbl.save_kind),
+                    table::fmt_label(&tbl.save_fmt)
+                ))
                 .clicked()
             {
                 actions.push(UiAction::SaveToMedia);
             }
+            // 格式下拉：宽度按最长的「Markdown」留，换格式时按钮不会被挤动
+            egui::ComboBox::from_id_salt("tbl_save_fmt")
+                .selected_text(RichText::new(table::fmt_label(&tbl.save_fmt)).size(12.0))
+                .width(84.0)
+                .show_ui(ui, |ui| {
+                    for (code, label) in table::SAVE_FMTS {
+                        ui.selectable_value(&mut tbl.save_fmt, code.to_string(), *label);
+                    }
+                });
+            // 内容下拉
+            egui::ComboBox::from_id_salt("tbl_save_kind")
+                .selected_text(RichText::new(table::kind_label(&tbl.save_kind)).size(12.0))
+                .width(56.0)
+                .show_ui(ui, |ui| {
+                    for (code, label) in table::SAVE_KINDS {
+                        ui.selectable_value(&mut tbl.save_kind, code.to_string(), *label);
+                    }
+                });
             // 重载：后端说「字幕已变化」时用它拉回最新的一份。
             // 有未落盘的改动时不给按——那等于把用户刚改的东西扔掉。
             let can_reload = !tbl.dirty;
@@ -765,6 +792,14 @@ fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
             ui.checkbox(&mut tbl.follow, RichText::new("跟随播放").size(12.0))
                 .on_hover_text("播放到哪一句就把表格滚到那儿（正在输入时自动让路）");
         });
+
+        // 下拉改过：让 main 落到偏好文件里（不落的话下次启动又变回 ASS）
+        if (tbl.save_fmt.clone(), tbl.save_kind.clone()) != choice_before {
+            actions.push(UiAction::ExportChoice {
+                fmt: tbl.save_fmt.clone(),
+                kind: tbl.save_kind.clone(),
+            });
+        }
     });
 
     ui.add_space(2.0);
@@ -1330,6 +1365,8 @@ mod tests {
             current: None,
             sel: None,
             target_lang: "zh".into(),
+            save_fmt: table::SAVE_FMT_DEFAULT.into(),
+            save_kind: table::SAVE_KIND_DEFAULT.into(),
             find: Default::default(),
             focus_row: None,
         }
