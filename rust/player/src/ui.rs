@@ -22,7 +22,7 @@
 //! `Panel::top(id)` / `.exact_size(h)` / `.show(ui, ...)`，
 //! 面板尺寸是**外框**尺寸（含边框和 margin）。
 
-use egui::{Align, Color32, CornerRadius, Layout, RichText, Stroke};
+use egui::{Align, Color32, CornerRadius, FontId, Layout, RichText, Stroke};
 
 use crate::find::Scope;
 use crate::table::SegTable;
@@ -353,43 +353,23 @@ pub fn draw(
             let rect = ui.available_rect_before_wrap();
             video_rect_points = rect;
 
-            // 画面
-            if let Some(v) = &st.video {
+            if st.audio_only {
+                // 纯音频：没有帧可铺，视频区改当字幕舞台（见 audio_stage）
+                audio_stage(ui, rect, st);
+            } else if let Some(v) = &st.video {
+                // 画面
                 let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
                 ui.painter()
                     .image(v.texture_id, rect, uv, egui::Color32::WHITE);
             }
 
             // 没在播的时候给个提示：一块居中的卡片，比一行干巴巴的文字好认
-            if st.video.is_none() && st.duration <= 0.0 {
-                let card = egui::Rect::from_center_size(rect.center(), egui::vec2(360.0, 96.0));
-                let p = ui.painter();
-                p.rect_filled(card, CornerRadius::same(10), theme::SURFACE);
-                p.rect_stroke(
-                    card,
-                    CornerRadius::same(10),
-                    Stroke::new(1.0, BORDER),
-                    egui::StrokeKind::Inside,
-                );
-                // 左侧强调色小竖条，和顶栏那个呼应
-                p.rect_filled(
-                    egui::Rect::from_min_size(card.left_top() + egui::vec2(0.0, 20.0), egui::vec2(3.0, 56.0)),
-                    CornerRadius::same(2),
-                    ACCENT,
-                );
-                p.text(
-                    card.center() - egui::vec2(0.0, 12.0),
-                    egui::Align2::CENTER_CENTER,
+            if !st.audio_only && st.video.is_none() && st.duration <= 0.0 {
+                hint_card(
+                    ui.painter(),
+                    rect,
                     "拖入视频开始播放",
-                    egui::FontId::proportional(16.0),
-                    TEXT,
-                );
-                p.text(
-                    card.center() + egui::vec2(0.0, 14.0),
-                    egui::Align2::CENTER_CENTER,
                     "或点右上角「新建转录…」交给本机管线",
-                    egui::FontId::proportional(12.0),
-                    TEXT_DIM,
                 );
             }
         });
@@ -430,6 +410,123 @@ pub fn draw(
     // 顺序保证中央面板拿到的矩形已经扣掉了顶栏/底栏/侧栏，
     // 所以这里不用再手动减控制栏高度。
     (actions, video_rect_points)
+}
+
+/// 纯音频的「字幕舞台」：没有画面可铺，就在中央把当前这句画出来。
+///
+/// 为什么非得自己画：mpv 挂的 ASS 是 libass 画在**视频帧**上的，
+/// 纯音频没有帧，libass 什么都不输出——声音在放，屏幕上却一个字都没有。
+/// 所以这里用 egui 补一份，内容和字幕表同源（改表里的字，画面立刻跟着变）。
+///
+/// 排版约定：
+/// - 字号跟着视频区高度走（5.2%），窗口拉大就变大，但卡在 18~44；
+/// - 副行与主行的比例沿用字幕样式里的 `fs_sub / fs_main`，和导出看到的一致；
+/// - 长句按 78% 宽度折行，不压到两侧边缘。
+fn audio_stage(ui: &egui::Ui, rect: egui::Rect, st: &UiState) {
+    let p = ui.painter();
+    let center = rect.center();
+
+    // 中心一团很淡的蓝光：整块近黑底上只有文字会显得空。
+    // 同心圆叠出来，不做动画——播放器平时是按需重绘，动画会逼着它一直刷新。
+    for k in 0..5 {
+        let r = rect.height() * (0.44 - k as f32 * 0.07);
+        if r > 8.0 {
+            p.circle_filled(center, r, ACCENT.gamma_multiply(0.004 + k as f32 * 0.004));
+        }
+    }
+
+    // 左上角一枚小胶囊：解释「为什么没有画面」，省得以为播放器坏了
+    let tag = "纯音频 · 无画面";
+    let gal = p.layout_no_wrap(tag.to_string(), FontId::proportional(11.0), TEXT_DIM);
+    let pad = egui::vec2(9.0, 3.0);
+    let tag_rect =
+        egui::Rect::from_min_size(rect.min + egui::vec2(14.0, 12.0), gal.size() + pad * 2.0);
+    p.rect_filled(tag_rect, CornerRadius::same(9), theme::SURFACE);
+    p.galley(tag_rect.min + pad, gal, TEXT_DIM);
+
+    let main_size = (rect.height() * 0.052).clamp(18.0, 44.0);
+    let ratio = ((st.sub_style.fs_sub / st.sub_style.fs_main.max(1.0)).clamp(0.55, 1.0)) as f32;
+    let wrap_w = (rect.width() * 0.78).max(160.0);
+
+    match &st.caption {
+        Some(c) => {
+            let main = p.layout(
+                c.main.clone(),
+                FontId::proportional(main_size),
+                TEXT,
+                wrap_w,
+            );
+            let sub = (!c.sub.trim().is_empty()).then(|| {
+                p.layout(
+                    c.sub.clone(),
+                    FontId::proportional(main_size * ratio),
+                    TEXT_DIM,
+                    wrap_w,
+                )
+            });
+            let gap = (main_size * 0.5).max(8.0);
+            let total = main.size().y + gap + sub.as_ref().map(|g| g.size().y).unwrap_or(0.0);
+            // 稍微偏上：视觉重心在几何中心之上才稳，压到正中间会显得往下掉
+            let mut y = center.y - total * 0.5 - rect.height() * 0.02;
+            let x = center.x - main.size().x * 0.5;
+            p.galley(egui::pos2(x, y), main.clone(), TEXT);
+            y += main.size().y + gap;
+            if let Some(g) = sub {
+                let x = center.x - g.size().x * 0.5;
+                p.galley(egui::pos2(x, y), g, TEXT_DIM);
+            }
+        }
+        // 一句字幕都没有：给个空状态，说明不是界面坏了
+        None if st.subtitle_cues == 0 => {
+            hint_card(
+                p,
+                rect,
+                "纯音频",
+                "这份媒体还没有字幕，转录完会在这里逐句显示",
+            );
+        }
+        // 句子之间的空隙：什么都不画。
+        // 这里千万别塞提示卡片——每句话之间都会闪一下，比空着难看得多。
+        None => {}
+    }
+}
+
+/// 中央空状态卡片：标题 + 说明，左边一条强调色竖条。
+///
+/// 空视频区和纯音频共用同一套样式，省得两处各调一遍圆角描边。
+fn hint_card(p: &egui::Painter, rect: egui::Rect, title: &str, sub: &str) {
+    let w = (rect.width() - 48.0).clamp(200.0, 380.0);
+    let card = egui::Rect::from_center_size(rect.center(), egui::vec2(w, 96.0));
+    p.rect_filled(card, CornerRadius::same(10), theme::SURFACE);
+    p.rect_stroke(
+        card,
+        CornerRadius::same(10),
+        Stroke::new(1.0, BORDER),
+        egui::StrokeKind::Inside,
+    );
+    // 左侧强调色小竖条，和顶栏那个呼应
+    p.rect_filled(
+        egui::Rect::from_min_size(
+            card.left_top() + egui::vec2(0.0, 20.0),
+            egui::vec2(3.0, 56.0),
+        ),
+        CornerRadius::same(2),
+        ACCENT,
+    );
+    p.text(
+        card.center() - egui::vec2(0.0, 12.0),
+        egui::Align2::CENTER_CENTER,
+        title,
+        FontId::proportional(16.0),
+        TEXT,
+    );
+    p.text(
+        card.center() + egui::vec2(0.0, 14.0),
+        egui::Align2::CENTER_CENTER,
+        sub,
+        FontId::proportional(12.0),
+        TEXT_DIM,
+    );
 }
 
 /// 进度条（带字幕刻度）。
@@ -1111,6 +1208,8 @@ mod tests {
             sub_style: Default::default(),
             style_open: false,
             video: None,
+            audio_only: false,
+            caption: None,
         }
     }
 
@@ -1286,6 +1385,141 @@ mod tests {
         for _ in 0..2 {
             run(&ctx, &st, &mut tbl);
         }
+    }
+
+    /// 纯音频的字幕得真的画在视频区中央、不越界、主行在译文上面。
+    ///
+    /// 断言走 FullOutput 里的 text shape：位置和尺寸都是排版结果，
+    /// 比肉眼看「好像居中」可靠，也省得截图。
+    #[test]
+    fn audio_caption_is_centered_and_inside() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut st = state(false);
+        st.audio_only = true;
+        st.subtitle_cues = 1;
+        let main_text = "今日はいい天気ですね、散歩でもしませんか";
+        let sub_text = "今天天气真好，要不要去散散步";
+        st.caption = Some(crate::ui_types::Caption {
+            main: main_text.into(),
+            sub: sub_text.into(),
+        });
+        let mut tbl = table(vec![seg("x")]);
+
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1280.0, 800.0),
+        ));
+        let mut video = egui::Rect::NOTHING;
+        let mut texts: Vec<(String, egui::Rect)> = Vec::new();
+        for i in 0..8 {
+            input.time = Some(i as f64 * 0.1);
+            let mut out = ctx.run_ui(input.clone(), |ui| {
+                let (_, r) = draw(ui, &st, Some(&mut tbl));
+                video = r;
+            });
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) => Some((
+                        t.galley.text().to_string(),
+                        egui::Rect::from_min_size(t.pos, t.galley.size()),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            out.textures_delta.clear();
+        }
+
+        let find = |needle: &str| {
+            texts
+                .iter()
+                .find(|(t, _)| t == needle)
+                .map(|(_, r)| *r)
+                .unwrap_or_else(|| panic!("没画出「{needle}」"))
+        };
+        let main = find(main_text);
+        let sub = find(sub_text);
+
+        // 水平居中（允许 1px 的去整误差）
+        assert!(
+            (main.center().x - video.center().x).abs() <= 1.0,
+            "主行没居中：{} vs {}",
+            main.center().x,
+            video.center().x
+        );
+        assert!((sub.center().x - video.center().x).abs() <= 1.0, "译文没居中");
+        // 不出界：上下左右都在视频区里
+        for (name, r) in [("主行", main), ("译文", sub)] {
+            assert!(
+                video.contains_rect(r),
+                "{name}跑出视频区了：{r:?} / {video:?}"
+            );
+        }
+        // 折行宽度不超过 78%：长句不能贴到边
+        assert!(
+            main.width() <= video.width() * 0.8,
+            "主行没折行：宽 {} / 可用 {}",
+            main.width(),
+            video.width()
+        );
+        // 主行在上、译文在下
+        assert!(main.bottom() <= sub.top(), "译文跑到主行上面了");
+
+        // 句子之间的空隙：不留任何字幕文字（也不该蹦出空状态卡片）
+        st.caption = None;
+        let mut out = ctx.run_ui(input.clone(), |ui| {
+            let _ = draw(ui, &st, Some(&mut tbl));
+        });
+        let leftover: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .filter(|t| t == main_text || t == sub_text || t == "纯音频")
+            .collect();
+        assert!(leftover.is_empty(), "空隙里不该再画字幕/卡片");
+        out.textures_delta.clear();
+    }
+
+
+    /// 纯音频的三种画面都得画得出来：有当前句、句子之间空隙、一句字幕都没有。
+    /// 这几条走的都是自绘 galley 的路子，最容易在无窗口帧里踩到折行/空文本。
+    #[test]
+    fn frames_render_audio_stage() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut tbl = table(vec![seg("今日はいい天気ですね")]);
+
+        // 有当前句（主行 + 译文）
+        let mut st = state(true);
+        st.audio_only = true;
+        st.subtitle_cues = 1;
+        st.caption = Some(crate::ui_types::Caption {
+            main: "今日はいい天気ですね、散歩でもしませんか".into(),
+            sub: "今天天气真好，要不要去散散步".into(),
+        });
+        run(&ctx, &st, &mut tbl);
+
+        // 句子之间的空隙：caption 是空，但整份字幕是有句子的——不能蹦出空状态卡片
+        st.caption = None;
+        run(&ctx, &st, &mut tbl);
+
+        // 一句字幕都没有：走空状态卡片
+        st.subtitle_cues = 0;
+        run(&ctx, &st, &mut tbl);
+
+        // 只有主行（独立播放的外挂字幕，没有译文）
+        st.subtitle_cues = 1;
+        st.caption = Some(crate::ui_types::Caption {
+            main: "外挂字幕示例".into(),
+            sub: String::new(),
+        });
+        run(&ctx, &st, &mut tbl);
     }
 
     /// 布局的硬约束：顶栏 + 控制栏不能把画面吃掉。

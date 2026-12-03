@@ -30,6 +30,10 @@ const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
 const WM_DESTROY: u32 = 0x0002;
 const WM_NCCREATE: u32 = 0x0081;
 
+const SW_HIDE: i32 = 0;
+/// 显示但不激活：别每帧把键盘焦点从 egui 那儿抢回来
+const SW_SHOWNA: i32 = 8;
+
 /// 窗口过程：只处理销毁消息，其余交回 DefWindowProc
 extern "system" fn container_wndproc(
     hwnd: HWND,
@@ -83,6 +87,7 @@ extern "system" {
         uFlags: u32,
     ) -> bool;
     fn DestroyWindow(hwnd: HWND) -> bool;
+    fn ShowWindow(hwnd: HWND, nCmdShow: i32) -> i32;
     fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
 }
 #[repr(C)]
@@ -195,6 +200,17 @@ impl VideoHost {
                 r.h,
                 0x0004 | 0x0010, // NOZORDER | NOACTIVATE
             );
+        }
+    }
+
+    /// 显示 / 隐藏容器。
+    ///
+    /// 纯音频时用得上：mpv 在这个子窗口里画不出任何东西，但它照样盖着
+    /// 主窗口的一块——egui 想让字幕占那块地方，就得把它藏起来。
+    /// 显示用 SW_SHOWNA（不激活），免得每帧把焦点抢回来。
+    pub fn show(&self, visible: bool) {
+        unsafe {
+            ShowWindow(self.hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
         }
     }
 }

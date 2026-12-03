@@ -6,6 +6,18 @@ pub struct VideoImage {
     pub texture_id: egui::TextureId,
 }
 
+/// 画面中央要显示的当前这一句
+///
+/// 只有「没有视频轨」时才用得上：ASS 是画在视频帧上的，纯音频没有帧，
+/// libass 什么都不显示，字幕得由 egui 自己画。
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Caption {
+    /// 主行（原文）
+    pub main: String,
+    /// 副行（译文），没翻译时是空串
+    pub sub: String,
+}
+
 /// 这一帧要画的东西
 pub struct UiState {
     pub media_name: String,
@@ -42,6 +54,10 @@ pub struct UiState {
     pub style_open: bool,
     /// 画面（render API 模式）
     pub video: Option<VideoImage>,
+    /// 当前媒体没有视频轨：视频区改成「字幕舞台」，铺不了画面
+    pub audio_only: bool,
+    /// 这一刻该显示的那一句（没有就空着）
+    pub caption: Option<Caption>,
 }
 
 /// UI 上要响应的事件

@@ -291,6 +291,19 @@ impl SegTable {
         self.rows.get(i).map(|_| i)
     }
 
+    /// 这一刻**正在显示**的是哪一行：必须落在 `start..=end` 里。
+    ///
+    /// 和 `row_at` 的区别是句子之间的空隙：高亮（"播到哪儿了"）算在上一句上，
+    /// 显示（"现在该出哪句字幕"）空隙就该空着，否则上一句会一直挂在画面上。
+    pub fn row_covering(&self, pos: f64) -> Option<usize> {
+        let i = self
+            .rows
+            .partition_point(|r| r.start <= pos)
+            .checked_sub(1)?;
+        let r = self.rows.get(i)?;
+        (pos <= r.end).then_some(i)
+    }
+
     /// 整句平移 delta 秒（微调用），返回新的起点；动不了就返回 None。
     ///
     /// 三条约束：
@@ -455,8 +468,26 @@ mod tests {
         assert_eq!(t.rows[1].end, 1.5);
     }
 
+    /// 显示用的定位要求「落在 start..=end 之内」：句子之间的空隙不能
+    /// 继续挂着上一句（音频没画面的时候，那就是屏幕上唯一的字）。
+    #[test]
+    fn row_covering_skips_the_gaps() {
+        let t = table(vec![row(1.0, 2.0, "a"), row(3.0, 4.0, "b")]);
+        assert_eq!(t.row_covering(0.5), None, "第一句之前不该有字幕");
+        assert_eq!(t.row_covering(1.0), Some(0));
+        assert_eq!(t.row_covering(1.99), Some(0));
+        assert_eq!(t.row_covering(2.0), Some(0), "端点算在句内");
+        assert_eq!(t.row_covering(2.5), None, "两句之间的空隙要空着");
+        assert_eq!(t.row_covering(3.5), Some(1));
+        assert_eq!(t.row_covering(9.0), None, "最后一句之后不该有字幕");
+        // 和高亮用的 row_at 是两件事：空隙里 row_at 仍然指向上一条
+        assert_eq!(t.row_at(2.5), Some(0));
+        assert_eq!(t.row_covering(2.5), None);
+    }
+
     #[test]
     fn nudge_is_blocked_while_transcribing() {
+
         let mut t = table(vec![row(1.0, 2.0, "a")]);
         t.status = "running".into();
         assert_eq!(t.nudge(0, 0.1), None);

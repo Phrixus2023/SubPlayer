@@ -56,6 +56,11 @@ pub trait Engine {
     fn reload_subtitle(&mut self, path: &Path) -> Result<()>;
     /// 把当前帧画进 FBO（render API 模式用）
     fn render_into(&mut self, fbo: &mpv::render::MpvOpenGlFbo);
+    /// 有没有视频轨。
+    ///
+    /// `None` = 还看不出来（文件没加载完、`track-list` 还没出来），
+    /// 别拿它当「没有视频」用——刚打开文件那一瞬会误判成纯音频。
+    fn video_stream(&self) -> Option<bool>;
     /// 取走积压的事件
     fn poll(&mut self) -> Vec<EngineEvent>;
     /// 引擎的描述信息（版本等），给界面显示用
@@ -300,6 +305,37 @@ impl Engine for MpvEngine {
         // 不用 mpv 的 flip_y：实测 mpv 画进 FBO 时 v=0 就是图像顶端，
         // 正好和 egui 的贴图方向一致；再翻一次反而倒了
         render.render(api.render_context_render, *fbo, true, false);
+    }
+
+    /// 扫一遍 `track-list` 看有没有视频轨。
+    ///
+    /// 为什么不用 `vid` 属性：它的值是**选项**（`auto` / `no` / 轨号），
+    /// 用户没动过就一直是 `auto`，跟这份文件到底有没有画面无关。
+    /// `track-list` 才是解出来的真实轨道。
+    ///
+    /// 封面图那种「视频轨」要排除：`audio-display=no` 已经不让 mpv 把它当画面播，
+    /// 但某些容器里它仍会留在轨道列表里（`albumart=yes`），当成视频就会白等画面。
+    fn video_stream(&self) -> Option<bool> {
+        let n: usize = self
+            .mpv
+            .get_string("track-list/count")?
+            .trim()
+            .parse()
+            .ok()?;
+        // 一条轨都没有：要么还没加载完，要么文件是空的，都还不够下结论
+        if n == 0 {
+            return None;
+        }
+        Some((0..n).any(|i| {
+            if self.mpv.get_string(&format!("track-list/{i}/type")).as_deref() != Some("video") {
+                return false;
+            }
+            // 没这个键（老版本 mpv）就当普通视频轨
+            self.mpv
+                .get_string(&format!("track-list/{i}/albumart"))
+                .as_deref()
+                != Some("yes")
+        }))
     }
 
     fn poll(&mut self) -> Vec<EngineEvent> {

@@ -44,7 +44,7 @@ use engine::{Engine, EngineEvent, MpvEngine};
 use host::{HostRect, VideoHost};
 use positions::Positions;
 use subs::Subtitles;
-use ui_types::{UiAction, UiState, VideoImage};
+use ui_types::{Caption, UiAction, UiState, VideoImage};
 use video::VideoSurface;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, WindowEvent};
@@ -410,6 +410,10 @@ struct PlayerApp {
     last_seek_at: Option<Instant>,
     /// 画面怎么显示
     video_mode: VideoMode,
+    /// 当前媒体有没有视频轨（纯音频时视频区改成字幕舞台）
+    has_video: bool,
+    /// 连续几次探测都说「没有视频轨」——判成纯音频要两次，见 `note_video_stream`
+    audio_misses: u8,
     /// AI 接入通道（None = 不接受外部命令）
     control: Option<control::Channel>,
     /// 通道类型
@@ -529,6 +533,39 @@ impl PlayerApp {
         }
     }
 
+    /// 收一次「有没有视频轨」的探测结果。
+    ///
+    /// 判成纯音频要连着两次看到「没有视频」：文件刚加载完那一瞬
+    /// `track-list` 可能还是空的，一次就信会让画面闪一下字幕舞台。
+    fn note_video_stream(&mut self, probe: Option<bool>) {
+        match probe {
+            Some(true) => {
+                if !self.has_video {
+                    eprintln!("检测到视频轨：恢复画面");
+                }
+                self.has_video = true;
+                self.audio_misses = 0;
+            }
+            Some(false) => {
+                self.audio_misses = self.audio_misses.saturating_add(1);
+                if self.audio_misses >= 2 && self.has_video {
+                    self.has_video = false;
+                    eprintln!("没有视频轨：按纯音频显示（字幕画在画面中央）");
+                }
+            }
+            // 还读不出来（没加载完）：保持原样，别拿「不知道」当「没有」
+            None => {}
+        }
+    }
+
+    /// 这一刻该显示的那一句：主行 + 译文。
+    ///
+    /// 工作台任务用字幕表（正文和译文都在那儿，改完立刻反映到画面）；
+    /// 独立播放只有外挂字幕的原文，译文留空。
+    fn current_caption(&self, pos: f64) -> Option<Caption> {
+        caption_at(self.table.as_ref(), &self.subtitles, pos)
+    }
+
     /// 打开一个文件（并挂上同名字幕）
     fn open_media(&mut self, media: PathBuf, subtitle: Option<PathBuf>) {
         let Some(p) = self.player.as_mut() else {
@@ -544,6 +581,9 @@ impl PlayerApp {
             .unwrap_or_default();
         // 新文件还没加载完：sub-add 要等 FileLoaded
         self.media_loaded = false;
+        // 换片子先按「有画面」算：视频文件不该在探到轨道之前闪一下字幕舞台
+        self.has_video = true;
+        self.audio_misses = 0;
         // 断点键换成这个片子的
         self.position_key = positions::media_key(&media);
         // 注意：不要清 pending_seek —— 命令行的 --start 是在 open_media 之前设好的，
@@ -573,6 +613,9 @@ impl PlayerApp {
             }
             self.media = PathBuf::from(url);
             self.title = format!("subtrans 播放器 — 工作台 {}", wb.job_id());
+            // 工作台任务的音频任务也要走纯音频逻辑：先按有画面算，探到再说
+            self.has_video = true;
+            self.audio_misses = 0;
             // 工作台任务的断点按任务 id 记
             self.position_key = positions::job_key(wb.job_id());
             if let Some(w) = self.window.as_ref() {
@@ -1227,7 +1270,14 @@ impl PlayerApp {
         let st = UiState {
             media_name,
             engine_desc: self.engine_desc.clone(),
-            subtitle_cues: self.subtitles.cues.len(),
+            // 工作台模式的句子在字幕表里，独立播放才看外挂字幕——
+            // 顶栏那个「N 句」和音频舞台的空状态都要靠它
+            subtitle_cues: self
+                .table
+                .as_ref()
+                .map(|t| t.rows.len())
+                .filter(|n| *n > 0)
+                .unwrap_or(self.subtitles.cues.len()),
             position,
             duration,
             volume,
@@ -1255,6 +1305,13 @@ impl PlayerApp {
             sub_style: self.sub_style.clone(),
             style_open: self.style_open,
             video: video_img,
+            audio_only: !self.has_video,
+            // 纯音频时字幕由界面自己画；有画面就交给 mpv 的 libass
+            caption: if self.has_video {
+                None
+            } else {
+                self.current_caption(position)
+            },
         };
 
         // 画 UI，拿到交互动作和视频区矩形
@@ -1357,6 +1414,9 @@ impl PlayerApp {
                     host.set_rect(rect);
                     self.gui.as_mut().unwrap().video_rect = rect;
                 }
+                // 纯音频时这个子窗口里什么都画不出来，但它照样盖着主窗口一块：
+                // 藏起来，让下面 egui 画的字幕舞台露出来
+                host.show(self.has_video);
             }
         }
 
@@ -1395,7 +1455,8 @@ fn classify_media(path: &Path) -> MediaKind {
 }
 
 /// 同目录找同名字幕（.ass/.srt）
-fn find_sibling_subtitle(media: &Path) -> Option<PathBuf> {    let stem = media.file_stem()?;
+fn find_sibling_subtitle(media: &Path) -> Option<PathBuf> {
+    let stem = media.file_stem()?;
     let dir = media.parent()?;
     // ASS 优先（港片双语样式在那儿）
     for ext in ["ass", "srt", "ssa", "vtt"] {
@@ -1405,6 +1466,31 @@ fn find_sibling_subtitle(media: &Path) -> Option<PathBuf> {    let stem = media.
         }
     }
     None
+}
+
+/// 这一刻该显示的那一句（纯音频时画在画面中央）。
+///
+/// 优先用字幕表：工作台任务的正文和译文都在那儿，而且是**当前**的一份
+/// （表里改完字，画面立刻跟着变）；独立播放没有表，就用外挂字幕的原文。
+fn caption_at(
+    table: Option<&table::SegTable>,
+    subs: &Subtitles,
+    pos: f64,
+) -> Option<Caption> {
+    if let Some(t) = table {
+        if let Some(i) = t.row_covering(pos) {
+            let r = &t.rows[i];
+            return Some(Caption {
+                main: r.text.clone(),
+                sub: r.translation.clone(),
+            });
+        }
+    }
+    let i = subs.cue_index_at(pos)?;
+    Some(Caption {
+        main: subs.cues[i].text.clone(),
+        sub: String::new(),
+    })
 }
 
 impl ApplicationHandler for PlayerApp {
@@ -1635,6 +1721,9 @@ impl ApplicationHandler for PlayerApp {
                 EngineEvent::FileLoaded => {
                     eprintln!("文件已加载，开始播放");
                     self.media_loaded = true;
+                    // 这时候 track-list 才可靠：顺便定一下有没有画面
+                    let probe = self.player.as_ref().and_then(|p| p.video_stream());
+                    self.note_video_stream(probe);
                     // 字幕和跳转都得等文件真正加载完再做
                     if let Some(sub) = self.pending_subtitle.take() {
                         eprintln!("外挂字幕：{}", sub.display());
@@ -1685,6 +1774,9 @@ impl ApplicationHandler for PlayerApp {
         self.flush_style();
 
         // ---- 状态行 ----
+        // 顺便一秒探一次「有没有画面」：纯音频可能在 FileLoaded 之后才
+        // 被 demuxer 报出来（网络流尤其），只在加载那一刻看一次容易看漏。
+        let mut probe = None;
         if let Some(p) = self.player.as_mut() {
             if self.last_print.elapsed() >= Duration::from_secs(1) {
                 self.last_print = Instant::now();
@@ -1699,8 +1791,10 @@ impl ApplicationHandler for PlayerApp {
                     self.last_line = line.clone();
                     eprintln!("{line}");
                 }
+                probe = p.video_stream();
             }
         }
+        self.note_video_stream(probe);
 
         elwt.set_control_flow(ControlFlow::WaitUntil(
             Instant::now() + Duration::from_millis(33),
@@ -2069,6 +2163,8 @@ fn run() -> Result<()> {
         last_position_save: Instant::now(),
         last_seek_at: None,
         video_mode: args.video_mode,
+        has_video: true,
+        audio_misses: 0,
         control: channel,
         control_mode: args.control,
         exit_requested: false,
@@ -2128,7 +2224,9 @@ impl PlayerApp {
             last_position_save: Instant::now(),
             last_seek_at: None,
             video_mode: VideoMode::RenderApi,
-                control: None,
+            has_video: true,
+            audio_misses: 0,
+            control: None,
             control_mode: None,
             exit_requested: false,
             no_window: false,
@@ -2139,6 +2237,7 @@ impl PlayerApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::subs::Cue;
 
     #[test]
     fn classifies_dropped_files() {
@@ -2187,8 +2286,91 @@ mod tests {
         assert!(app.exit_requested);
     }
 
+    /// 纯音频判定要「连着两次」：文件刚加载完那一瞬 track-list 可能还是空的，
+    /// 一次就信会让画面闪一下字幕舞台再跳回来。
+    #[test]
+    fn audio_only_needs_two_misses() {
+        let mut app = PlayerApp::test_app();
+        assert!(app.has_video, "默认按有画面算，别在没探之前就改界面");
+
+        app.note_video_stream(None);
+        assert!(app.has_video, "读不出来不是「没有」");
+
+        app.note_video_stream(Some(false));
+        assert!(app.has_video, "第一次说没有，先别信");
+
+        app.note_video_stream(Some(false));
+        assert!(!app.has_video, "连着两次没有才判纯音频");
+
+        // 换到有画面的文件：一次就恢复，不用等第二次
+        app.note_video_stream(Some(true));
+        assert!(app.has_video);
+        assert_eq!(app.audio_misses, 0, "恢复后计数要清零");
+    }
+
+    /// 纯音频时画面中央那句从哪儿来：优先字幕表（带译文），
+    /// 没有表就看外挂字幕（只有原文），两句之间要空着。
+    #[test]
+    fn caption_prefers_table_then_subtitles() {
+        let subs = Subtitles {
+            cues: vec![
+                Cue {
+                    start: 1.0,
+                    end: 2.0,
+                    text: "おはよう".into(),
+                },
+                Cue {
+                    start: 3.0,
+                    end: 4.0,
+                    text: "またね".into(),
+                },
+            ],
+        };
+        // 没有字幕表：用外挂字幕的原文，译文留空
+        let c = caption_at(None, &subs, 1.5).expect("这一句该显示");
+        assert_eq!(c.main, "おはよう");
+        assert_eq!(c.sub, "");
+        // 空隙里什么都不显示（不然上一句会一直挂在画面上）
+        assert!(caption_at(None, &subs, 2.5).is_none());
+        // 第一句之前、最后一句之后也空着
+        assert!(caption_at(None, &subs, 0.5).is_none());
+        assert!(caption_at(None, &subs, 9.0).is_none());
+
+        // 有字幕表时以表为准：译文跟着上，而且表里的时间和外挂字幕不一致
+        // 时也该听表的（表的才是用户正在校对的那一份）
+        let tb = table::SegTable {
+            job_id: "j".into(),
+            rows: vec![table::SegRow {
+                start: 1.0,
+                end: 2.0,
+                text: "表里的原文".into(),
+                translation: "表里的译文".into(),
+            }],
+            total: 1,
+            status: "transcribed".into(),
+            dirty: false,
+            last_edit: None,
+            saving: false,
+            saved_at: None,
+            error: None,
+            follow: true,
+            scroll_to: None,
+            current: None,
+            sel: None,
+            target_lang: "zh".into(),
+            find: Default::default(),
+            focus_row: None,
+        };
+        let c = caption_at(Some(&tb), &subs, 1.5).expect("表里这一句该显示");
+        assert_eq!(c.main, "表里的原文", "有字幕表时不能被外挂字幕顶掉");
+        assert_eq!(c.sub, "表里的译文");
+        // 表里没覆盖到的时候仍然可以回落到外挂字幕
+        assert_eq!(caption_at(Some(&tb), &subs, 3.5).unwrap().main, "またね");
+    }
+
     #[test]
     fn teardown_is_idempotent() {
+
         // 退出流程会被调两次（exiting() 一次、析构一次），
         // 而且必须能在没有引擎、没有窗口的空壳上跑——
         // 这里崩过一次，症状是退出时段的 0xC0000409。
