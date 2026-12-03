@@ -62,6 +62,24 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .result-head{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-bottom:12px}
 .exports{display:flex;gap:8px;flex-wrap:wrap}
 .exports button{padding:8px 12px;font-size:12px;background:#232833}
+/* 字幕查找 / 批量替换 */
+.findbar{display:flex;flex-direction:column;gap:8px;padding:10px 12px;margin-bottom:10px;
+  background:var(--panel2);border:1px solid var(--line);border-radius:10px}
+.findbar[hidden]{display:none}
+.findrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.findrow .grow{flex:1}
+.findrow input[type=search],.findrow input[type=text]{min-width:200px;padding:6px 10px;font:inherit;font-size:13px;
+  color:var(--text);background:#12151c;border:1px solid var(--line);border-radius:8px}
+.findrow input[type=search]:focus,.findrow input[type=text]:focus{border-color:var(--accent);outline:none}
+.findrow input[type=search]::-webkit-search-cancel-button{filter:invert(.6)}
+.findrow select{padding:6px 8px;font-size:12px;color:var(--text);background:#12151c;
+  border:1px solid var(--line);border-radius:8px}
+.chk{display:inline-flex;align-items:center;gap:4px;color:var(--muted);font-size:12px;cursor:pointer;user-select:none}
+.chk input{accent-color:var(--accent);margin:0}
+.findrow .minibtn:disabled{opacity:.45;cursor:default}
+#findCount{min-width:128px;text-align:center;font-variant-numeric:tabular-nums}
+tr.hit > td{background:rgba(76,141,255,.10)}
+tr.cur > td{background:rgba(76,141,255,.22);box-shadow:inset 2px 0 0 var(--accent)}
 table{width:100%;border-collapse:collapse;font-size:13px}
 th,td{padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
 th{text-align:left;color:var(--muted);font-weight:500;font-size:12px;position:sticky;top:0;background:var(--panel)}
@@ -246,6 +264,28 @@ td.t:hover{color:var(--accent)}
         <button id="saveVideo" class="primary">存到视频同目录</button>
       </div>
     </div>
+    <div class="findbar" id="findbar">
+      <div class="findrow">
+        <input type="search" id="findQ" placeholder="查找字幕…" autocomplete="off" spellcheck="false">
+        <select id="findField" title="查找范围">
+          <option value="text">原文</option>
+          <option value="translation">译文</option>
+          <option value="both">两者</option>
+        </select>
+        <label class="chk"><input type="checkbox" id="findCase">区分大小写</label>
+        <label class="chk"><input type="checkbox" id="findRegex">正则</label>
+        <button id="findPrev" class="minibtn" title="上一处 (Shift+Enter)">↑</button>
+        <span id="findCount" class="meta">—</span>
+        <button id="findNext" class="minibtn" title="下一处 (Enter)">↓</button>
+        <label class="chk"><input type="checkbox" id="findOnly">只看匹配</label>
+      </div>
+      <div class="findrow">
+        <input type="text" id="repQ" placeholder="替换为…（留空即删除）" autocomplete="off" spellcheck="false">
+        <button id="repOne" class="minibtn" disabled>替换本条</button>
+        <button id="repAll" class="minibtn" disabled>全部替换</button>
+        <span id="repCount" class="meta"></span>
+      </div>
+    </div>
     <table>
       <thead><tr><th>时间</th><th>原文（可编辑）</th><th>译文（可编辑）</th></tr></thead>
       <tbody id="tbody"></tbody>
@@ -260,6 +300,7 @@ td.t:hover{color:var(--accent)}
 const $ = (id) => document.getElementById(id);
 const S = { jobId: null, job: null, segments: [], name: "", langs: {},
             pollH: null, lastSaved: null,
+            rows: [], rowsJob: null,        // 行 DOM 引用（原地更新用，避免重渲染吃掉焦点）
             applied: new Set() };  // 已从服务端回填译文的行号（流式上屏用，之后不覆盖用户编辑）
 const DESK = window.subtransDesktop || null;
 if (DESK) $("pickBtn").textContent = "拖入文件，或点击选择";
@@ -477,7 +518,10 @@ function beginPolling(jobId, name) {
   // 点「提交翻译」还会把旧文本送回去。
   S.segments = [];
   S.segJob = null;
+  S.rows = [];
+  S.rowsJob = null;
   $("tbody").innerHTML = "";
+  resetFind();
   $("resName").textContent = "处理中：" + S.name;
   $("result").hidden = true;
   plAttach(jobId, S.name);   // 播放器立刻开起来，转录在后台跑
@@ -629,24 +673,187 @@ function updateMeta(j) {
   $("resMeta").textContent = parts.join(" · ");
 }
 function renderTable() {
-  const tb = $("tbody"); tb.innerHTML = "";
-  S.segments.forEach((s, i) => {
-    const tr = document.createElement("tr");
-    const t = document.createElement("td"); t.className = "t"; t.textContent = ts(s.start);
-    t.title = "点一下跳到这句";
-    t.addEventListener("click", () => plSeekSegment(i));
-    const src = document.createElement("td"); src.className = "src";
-    const sa = document.createElement("textarea"); sa.value = s.text || ""; sa.rows = 2;
-    sa.addEventListener("input", () => { s.text = sa.value; });
-    src.appendChild(sa);
-    const tgt = document.createElement("td"); tgt.className = "tgt";
-    const ta = document.createElement("textarea"); ta.value = s.translation || ""; ta.rows = 2;
-    ta.placeholder = "待翻译";
-    ta.addEventListener("input", () => { s.translation = ta.value; });
-    tgt.appendChild(ta);
-    tr.append(t, src, tgt); tb.appendChild(tr);
-  });
+  const tb = $("tbody");
+  // 行数没变就原地更新：翻译过程中每 1.2s 会重渲染一次，整表重建会吃掉
+  // 焦点和滚动位置——正在改原文或正翻到第 300 条时尤其明显
+  const same = S.rowsJob === S.jobId && S.rows.length > 0 && S.rows.length === S.segments.length;
+  if (same) {
+    S.segments.forEach((s, i) => {
+      const r = S.rows[i];
+      const tv = s.text || "", gv = s.translation || "";
+      // 正在输入的那个框不覆盖（用户的光标还在里面）
+      if (r.src.value !== tv && document.activeElement !== r.src) r.src.value = tv;
+      if (r.tgt.value !== gv && document.activeElement !== r.tgt) r.tgt.value = gv;
+    });
+  } else {
+    tb.innerHTML = "";
+    S.rows = [];
+    S.rowsJob = S.jobId;
+    S.segments.forEach((s, i) => {
+      const tr = document.createElement("tr");
+      const t = document.createElement("td"); t.className = "t"; t.textContent = ts(s.start);
+      t.title = "点一下跳到这句";
+      t.addEventListener("click", () => plSeekSegment(i));
+      const src = document.createElement("td"); src.className = "src";
+      const sa = document.createElement("textarea"); sa.value = s.text || ""; sa.rows = 2;
+      sa.addEventListener("input", () => { s.text = sa.value; scanFind(); });
+      src.appendChild(sa);
+      const tgt = document.createElement("td"); tgt.className = "tgt";
+      const ta = document.createElement("textarea"); ta.value = s.translation || ""; ta.rows = 2;
+      ta.placeholder = "待翻译";
+      ta.addEventListener("input", () => { s.translation = ta.value; scanFind(); });
+      tgt.appendChild(ta);
+      tr.append(t, src, tgt); tb.appendChild(tr);
+      S.rows.push({ tr, src: sa, tgt: ta });
+    });
+  }
+  scanFind();   // 内容变了就重算命中，保证高亮跟得上
 }
+
+// ---------- 字幕查找 / 批量替换 ----------
+// 纯逻辑（不碰 DOM）：scripts/test_units.py 会截取这两个标记之间的代码交给 node 断言。
+// ==FIND-PURE-START==
+function findEscape(s) {
+  // 用户输入的字面量里可能有 . * + ? ( ) [ ] { } | \ ^ $，全都要转义
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function findCompile(q, opts) {
+  const o = opts || {};
+  if (!q) return null;
+  try {
+    return new RegExp(o.regex ? q : findEscape(q), o.caseSensitive ? "g" : "gi");
+  } catch (e) {
+    return null;   // 正则写错了
+  }
+}
+function findCount(text, re) {
+  if (!text || !re) return 0;
+  re.lastIndex = 0;
+  let n = 0, m;
+  while ((m = re.exec(text)) !== null) {
+    n++;
+    if (m[0] === "") re.lastIndex++;   // 空匹配不推进 lastIndex，会死循环
+  }
+  return n;
+}
+function findReplace(text, re, rep, asRegex) {
+  if (!text || !re) return text || "";
+  re.lastIndex = 0;
+  // 非正则模式下 `$1` 是用户想打的字面量，不是分组引用，得先把 $ 转义成 $$
+  const r = asRegex ? rep : rep.replace(/\$/g, "$$$$");
+  return text.replace(re, r);
+}
+// ==FIND-PURE-END==
+
+const F = { hits: [], idx: -1, re: null, only: false };
+
+function findOpts() {
+  return { caseSensitive: $("findCase").checked, regex: $("findRegex").checked };
+}
+/** 重扫全表，维护命中列表 / 高亮 / 计数 */
+function scanFind() {
+  const q = $("findQ").value;
+  const mode = $("findField").value;
+  F.re = findCompile(q, findOpts());
+  F.hits = [];
+  if (F.re) {
+    const fields = mode === "both" ? ["text", "translation"] : [mode];
+    S.segments.forEach((s, i) => {
+      for (const f of fields) {
+        const n = findCount(s[f] || "", F.re);
+        if (n) F.hits.push({ i, field: f, n });
+      }
+    });
+  }
+  if (F.idx >= F.hits.length) F.idx = F.hits.length - 1;
+  markFind();
+  refreshFindUI(q);
+}
+function markFind(wantScroll) {
+  const rowsHit = new Set(F.hits.map(h => h.i));
+  const cur = F.idx >= 0 ? F.hits[F.idx] : null;
+  // 光标所在行不隐藏：开着「只看匹配」时把匹配词改没了，行不该在打字中途消失
+  const focusTr = document.activeElement && document.activeElement.closest
+    ? document.activeElement.closest("tr") : null;
+  for (let i = 0; i < S.rows.length; i++) {
+    const tr = S.rows[i].tr;
+    tr.classList.toggle("hit", rowsHit.has(i));
+    tr.classList.toggle("cur", !!cur && cur.i === i);
+    // 只看匹配：用 hidden 隐藏行，索引不变，时间列点跳和替换都不受影响
+    tr.hidden = F.only && !rowsHit.has(i) && tr !== focusTr;
+  }
+  // 只有主动按 ↑↓ 才滚动：轮询/打字时重扫也会走到这里，跟着滚会打断编辑
+  if (wantScroll && cur) S.rows[cur.i]?.tr.scrollIntoView({ block: "center", behavior: "smooth" });
+}
+function refreshFindUI(q) {
+  const total = F.hits.reduce((a, h) => a + h.n, 0);
+  const has = F.hits.length > 0;
+  let txt;
+  if (!q) txt = "—";
+  else if (!F.re) txt = "表达式无效";
+  else if (!has) txt = "无匹配";
+  else {
+    txt = `${F.idx >= 0 ? F.idx + 1 : "-"}/${F.hits.length}`;
+    if (total !== F.hits.length) txt += ` · ${total} 个匹配`;
+  }
+  $("findCount").textContent = txt;
+  $("findPrev").disabled = !has;
+  $("findNext").disabled = !has;
+  $("repOne").disabled = !has;
+  $("repAll").disabled = !has;
+  $("repCount").textContent = has ? `将替换 ${total} 个匹配` : "";
+}
+function gotoHit(delta) {
+  const n = F.hits.length;
+  if (!n) return;
+  F.idx = F.idx < 0 ? (delta > 0 ? 0 : n - 1) : (F.idx + delta + n) % n;
+  markFind(true);
+  refreshFindUI($("findQ").value);
+}
+function doReplace(one) {
+  const q = $("findQ").value;
+  if (!q) return toast("先输入要查找的内容");
+  if (!F.re) return toast("正则表达式无效");
+  const list = one ? (F.idx >= 0 ? [F.hits[F.idx]] : []) : F.hits.slice();
+  if (!list.length) return toast(one ? "先选中一处匹配（↑↓）" : "没有可替换的匹配");
+  const rep = $("repQ").value;
+  const asRegex = $("findRegex").checked;
+  let changed = 0;
+  for (const h of list) {
+    const s = S.segments[h.i];
+    const before = s[h.field] || "";
+    const after = findReplace(before, F.re, rep, asRegex);
+    if (after === before) continue;
+    s[h.field] = after;
+    changed++;
+    // 直接改现有的 textarea，不重渲染：保住滚动位置和正在编辑的光标
+    const r = S.rows[h.i];
+    const el = r && (h.field === "text" ? r.src : r.tgt);
+    if (el && el.value !== after) el.value = after;
+  }
+  scanFind();   // 索引越界由 scanFind 收敛
+  toast(changed ? `已替换 ${changed} 处` : "内容没有变化");
+}
+function resetFind() {
+  if (!$("findbar")) return;
+  F.hits = []; F.idx = -1; F.re = null; F.only = false;
+  $("findQ").value = ""; $("repQ").value = "";
+  $("findOnly").checked = false;
+  scanFind();
+}
+
+$("findQ").addEventListener("input", () => { F.idx = -1; scanFind(); });
+$("findQ").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); gotoHit(e.shiftKey ? -1 : 1); }
+  else if (e.key === "Escape") { e.target.value = ""; F.idx = -1; scanFind(); }
+});
+["findField", "findCase", "findRegex"].forEach(id =>
+  $(id).addEventListener("change", () => { F.idx = -1; scanFind(); }));
+$("findOnly").addEventListener("change", (e) => { F.only = e.target.checked; markFind(); });
+$("findPrev").addEventListener("click", () => gotoHit(-1));
+$("findNext").addEventListener("click", () => gotoHit(1));
+$("repOne").addEventListener("click", () => doReplace(true));
+$("repAll").addEventListener("click", () => doReplace(false));
 
 // ---------- 导出（统一走后端，编辑内容随请求带上） ----------
 async function exportSub(kind, fmt) {
@@ -738,7 +945,9 @@ $("resetBtn").addEventListener("click", () => {
   $("step1Num").classList.remove("done"); $("step2Num").classList.remove("done");
   $("localPath").value = ""; $("fileRow").hidden = true; $("startBtn").disabled = true;
   $("resName").textContent = "—"; $("resMeta").textContent = "";
+  S.rows = []; S.rowsJob = null;
   $("tbody").innerHTML = "";
+  resetFind();
   toast("已重置界面（后台任务不受影响，刷新页面可重新挂上）");
   window.scrollTo({ top: 0, behavior: "smooth" });
 });

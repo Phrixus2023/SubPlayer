@@ -392,4 +392,128 @@ finally:
 ok("仍在使用的老任务不被清理", os.path.isdir(_keep))
 ok("真正过期的任务被清理", not os.path.isdir(_drop))
 
+# ---- 字幕查找 / 替换的纯逻辑 ----
+# 实现在 web/index.html 内联脚本里（单文件前端，没有构建步骤），
+# 这里按标记截出纯函数段交给 node 跑断言——正则转义、替换里的 $ 这类
+# 细节最容易写错又最难手测，值得单独守住。
+import json as _json  # noqa: E402
+import re as _re  # noqa: E402
+import shutil as _shutil  # noqa: E402
+import subprocess as _sub  # noqa: E402
+import tempfile as _tmp  # noqa: E402
+
+
+def _find_js_source() -> str | None:
+    p = Path(__file__).resolve().parent.parent / "web" / "index.html"
+    m = _re.search(r"// ==FIND-PURE-START==(.*?)// ==FIND-PURE-END==",
+                   p.read_text(encoding="utf-8"), _re.S)
+    if not m:
+        return None
+    return m.group(1) + "\nmodule.exports = { findEscape, findCompile, findCount, findReplace };\n"
+
+
+_FIND_DRIVER = r'''
+const fs = require("fs");
+const L = require(process.argv[2]);
+const out = [];
+function eq(a, b, what) {
+  if (a !== b) {
+    throw new Error((what ? what + "：" : "") + "期望 " + JSON.stringify(b) + " 实得 " + JSON.stringify(a));
+  }
+  return true;
+}
+function t(name, fn) {
+  try { fn(); out.push({ name, pass: true, detail: "" }); }
+  catch (e) { out.push({ name, pass: false, detail: e.message }); }
+}
+
+t("字面量查询里的 . 不当作通配符", () => {
+  const re = L.findCompile("a.b", {});
+  eq(L.findCount("a.b", re), 1, "a.b");
+  eq(L.findCount("axb", re), 0, "axb");
+  return true;
+});
+t("字面量查询里的括号不报错", () => {
+  eq(L.findCount("（笑）(笑)", L.findCompile("(笑)", {})), 1);
+  return true;
+});
+t("默认忽略大小写", () => {
+  eq(L.findCount("Hello World", L.findCompile("hello", {})), 1);
+  return true;
+});
+t("可以改成区分大小写", () => {
+  eq(L.findCount("Hello World", L.findCompile("hello", { caseSensitive: true })), 0);
+  return true;
+});
+t("正则模式匹配数字", () => {
+  eq(L.findCount("第 12 句", L.findCompile("\\d+", { regex: true })), 1);
+  return true;
+});
+t("非法正则返回 null", () => {
+  eq(L.findCompile("(", { regex: true }), null);
+  return true;
+});
+t("空查询返回 null", () => {
+  eq(L.findCompile("", {}), null);
+  return true;
+});
+t("同一行多处匹配全部计数", () => {
+  eq(L.findCount("哈哈哈", L.findCompile("哈", {})), 3);
+  return true;
+});
+t("空匹配不死循环", () => {
+  const n = L.findCount("abc", L.findCompile("x*", { regex: true }));
+  eq(n <= 4, true, "n=" + n);
+  return true;
+});
+t("空文本计数为 0", () => {
+  eq(L.findCount("", L.findCompile("a", {})), 0);
+  return true;
+});
+t("非正则替换时 $1 是字面量", () => {
+  eq(L.findReplace("价格 1", L.findCompile("1", {}), "$1", false), "价格 $1");
+  return true;
+});
+t("非正则替换时 $& 是字面量", () => {
+  eq(L.findReplace("a", L.findCompile("a", {}), "$&", false), "$&");
+  return true;
+});
+t("正则替换支持分组引用", () => {
+  eq(L.findReplace("第12句", L.findCompile("(\\d+)", { regex: true }), "[$1]", true), "第[12]句");
+  return true;
+});
+t("替换覆盖一行内所有出现", () => {
+  eq(L.findReplace("a-a-a", L.findCompile("a", {}), "b", false), "b-b-b");
+  return true;
+});
+t("替换为空串即删除", () => {
+  eq(L.findReplace("嗯，你好", L.findCompile("嗯，", {}), "", false), "你好");
+  return true;
+});
+t("忽略大小写替换命中大小写变体", () => {
+  eq(L.findReplace("Hi hi", L.findCompile("HI", {}), "x", false), "x x");
+  return true;
+});
+
+fs.writeFileSync(process.argv[3], JSON.stringify(out));
+'''
+
+_node = _shutil.which("node")
+_src = _find_js_source()
+if not _src:
+    raise AssertionError("web/index.html 里找不到 FIND-PURE 标记，前端查找逻辑失去了测试覆盖")
+if not _node:
+    print("  --  跳过前端查找逻辑测试（本机没有 node）")
+else:
+    _dir = Path(_tmp.mkdtemp())
+    try:
+        (_dir / "findlib.js").write_text(_src, encoding="utf-8")
+        (_dir / "driver.js").write_text(_FIND_DRIVER, encoding="utf-8")
+        _sub.run([_node, str(_dir / "driver.js"), str(_dir / "findlib.js"),
+                  str(_dir / "out.json")], check=True, capture_output=True)
+        for _c in _json.loads((_dir / "out.json").read_text(encoding="utf-8")):
+            ok("前端 " + str(_c["name"]), bool(_c["pass"]), str(_c.get("detail") or ""))
+    finally:
+        _shutil.rmtree(_dir, ignore_errors=True)
+
 print(f"\n{PASS} 项全部通过")
