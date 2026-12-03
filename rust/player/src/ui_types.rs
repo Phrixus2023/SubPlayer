@@ -38,6 +38,10 @@ pub struct UiState {
     pub has_table: bool,
     /// 字幕表展开着吗
     pub show_table: bool,
+    /// 当前字幕样式（后端下发，面板上拖的就是它）
+    pub sub_style: crate::style::SubStyle,
+    /// 样式面板展开着吗
+    pub style_open: bool,
     /// 画面（render API 模式）
     pub video: Option<VideoImage>,
 }
@@ -65,4 +69,10 @@ pub enum UiAction {
     ReloadTable,
     /// 弹一条右下角提示（表格里的批量操作没法直接碰 main 的 toast）
     Toast(String),
+    /// 展开/收起字幕样式面板
+    ToggleStyle,
+    /// 样式被拖过了（整份带回来，main 负责防抖推给后端）
+    SetSubStyle(Box<crate::style::SubStyle>),
+    /// 把第 i 句的时间轴挪 delta 秒（±0.1）
+    NudgeCue(usize, f64),
 }

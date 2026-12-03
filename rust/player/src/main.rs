@@ -26,6 +26,7 @@ mod http;
 mod json;
 mod mpv;
 mod positions;
+mod style;
 mod subs;
 mod table;
 mod ui;
@@ -248,6 +249,16 @@ struct PlayerApp {
     table: Option<table::SegTable>,
     /// 字幕表展开着吗
     show_table: bool,
+    /// 字幕样式（后端是唯一真源，这里只是缓存 + 面板上的当前值）
+    sub_style: style::SubStyle,
+    /// 样式面板展开着吗
+    style_open: bool,
+    /// 样式改过、还没推回后端（防抖用）
+    style_edit_at: Option<Instant>,
+    /// 已经从后端拉到过样式了吗（启动时后端可能还没起，见 fetch_style）
+    style_loaded: bool,
+    /// 上次尝试拉样式的时间（失败后隔 5 秒再试，别每帧打后端）
+    last_style_try: Instant,
     /// 媒体已经加载完成（sub-add 必须等这个）
     media_loaded: bool,
     /// 断点记忆：各片子的播放位置
@@ -481,6 +492,70 @@ impl PlayerApp {
     /// 右下角弹个提示，3 秒后自动消失
     fn toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    /// 从后端拉一次字幕样式（后端没起就安静地失败，下次再试）
+    fn fetch_style(&mut self) {
+        let ep = self.backend.clone();
+        match style::SubStyle::load(&ep) {
+            Ok(s) => {
+                self.sub_style = s;
+                self.style_loaded = true;
+            }
+            Err(e) => {
+                if self.style_loaded {
+                    eprintln!("取字幕样式失败：{e}");
+                }
+            }
+        }
+    }
+
+    /// 样式改完停手 400ms 后推回后端（拖动时每帧都会改，不能每帧发请求）
+    fn flush_style(&mut self) {
+        let Some(t) = self.style_edit_at else {
+            return;
+        };
+        if t.elapsed() < Duration::from_millis(400) {
+            return;
+        }
+        self.style_edit_at = None;
+        let ep = self.backend.clone();
+        match style::SubStyle::save(&ep, &self.sub_style) {
+            Ok(s) => {
+                // 后端可能钳过数值：以它为准
+                self.sub_style = s;
+                self.style_loaded = true;
+            }
+            Err(e) => self.toast(format!("字幕样式保存失败：{e}")),
+        }
+    }
+
+    /// 整句平移 ±0.1 秒（键盘和表格里的按钮都走这儿）
+    fn nudge_cue(&mut self, row: usize, delta: f64) {
+        let Some(t) = self.table.as_mut() else {
+            return;
+        };
+        if t.nudge(row, delta).is_none() {
+            self.toast("这句挪不动了（到头了，或会盖到下一句开头）");
+            return;
+        }
+        self.toast(format!(
+            "第 {} 句{} 0.1 秒（未保存）",
+            row + 1,
+            if delta < 0.0 { "提前" } else { "推后" }
+        ));
+    }
+
+    /// Alt+←/→ 的目标：手动选中行 → 正在输入的行 → 当前播放句
+    fn nudge_selected(&mut self, delta: f64) {
+        let row = self
+            .table
+            .as_ref()
+            .and_then(|t| t.sel.or(t.focus_row).or(t.current));
+        match row {
+            Some(i) => self.nudge_cue(i, delta),
+            None => self.toast("先点一行（或播到某句），再用 Alt+←/→ 微调"),
+        }
     }
 
     /// 工作台轮询：字幕变了就热重载，状态变了就更新顶栏
@@ -1043,6 +1118,8 @@ impl PlayerApp {
             workbench_stage: wb_state.map(|s| s.stage.clone()).unwrap_or_default(),
             has_table: self.table.is_some(),
             show_table: self.show_table && self.table.is_some(),
+            sub_style: self.sub_style.clone(),
+            style_open: self.style_open,
             video: video_img,
         };
 
@@ -1111,6 +1188,18 @@ impl PlayerApp {
                 UiAction::SaveToMedia => self.save_subtitle(),
                 UiAction::ReloadTable => self.reload_table(),
                 UiAction::Toast(msg) => self.toast(msg),
+                UiAction::ToggleStyle => {
+                    self.style_open = !self.style_open;
+                    // 打开面板时顺手对齐一次后端（别的窗口可能改过）
+                    if self.style_open && !self.style_loaded {
+                        self.fetch_style();
+                    }
+                }
+                UiAction::SetSubStyle(s) => {
+                    self.sub_style = *s;
+                    self.style_edit_at = Some(Instant::now());
+                }
+                UiAction::NudgeCue(row, delta) => self.nudge_cue(row, delta),
             }
         }
 
@@ -1347,7 +1436,22 @@ impl ApplicationHandler for PlayerApp {
                 if event.state != ElementState::Pressed || event.repeat {
                     return;
                 }
-                // 带 Ctrl/Alt 的组合留给界面（Ctrl+F 查找等）：
+                // Alt+←/→：把选中那一句整体挪 0.1 秒。
+                // 正在输入框里打字时不抢（egui 那边 Alt+方向是词间跳）
+                if self.mods.alt_key() && !self.mods.control_key() {
+                    if let Some(g) = self.gui.as_ref() {
+                        if g.ctx.egui_wants_keyboard_input() {
+                            return;
+                        }
+                    }
+                    match event.logical_key {
+                        Key::Named(NamedKey::ArrowLeft) => self.nudge_selected(-0.1),
+                        Key::Named(NamedKey::ArrowRight) => self.nudge_selected(0.1),
+                        _ => {}
+                    }
+                    return;
+                }
+                // 带 Ctrl 的组合留给界面（Ctrl+F 查找等）：
                 // 不然 Ctrl+F 会顺手把全屏也切了
                 if self.mods.control_key() || self.mods.alt_key() {
                     return;
@@ -1437,6 +1541,14 @@ impl ApplicationHandler for PlayerApp {
 
         // ---- 字幕表：停手 800ms 后落盘 ----
         self.flush_table_edits();
+
+        // ---- 字幕样式：停手 400ms 后推回后端 ----
+        // 顺便补一次懒加载：启动时后端可能还没起来
+        if !self.style_loaded && self.last_style_try.elapsed() >= Duration::from_secs(5) {
+            self.last_style_try = Instant::now();
+            self.fetch_style();
+        }
+        self.flush_style();
 
         // ---- 状态行 ----
         if let Some(p) = self.player.as_mut() {
@@ -1756,6 +1868,11 @@ fn main() -> Result<()> {
         wb_source: String::new(),
         table: None,
         show_table: false,
+        sub_style: style::SubStyle::default(),
+        style_open: false,
+        style_edit_at: None,
+        style_loaded: false,
+        last_style_try: Instant::now() - Duration::from_secs(10),
         media_loaded: false,
         positions: Positions::load_default(),
         position_key: String::new(),
@@ -1810,6 +1927,11 @@ impl PlayerApp {
             wb_source: String::new(),
             table: None,
             show_table: false,
+            sub_style: style::SubStyle::default(),
+            style_open: false,
+            style_edit_at: None,
+            style_loaded: false,
+            last_style_try: Instant::now() - Duration::from_secs(10),
             media_loaded: false,
             positions: Positions::default(),
             position_key: String::new(),

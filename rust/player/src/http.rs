@@ -108,8 +108,28 @@ pub fn post_json(
     body: &str,
     timeout: Duration,
 ) -> Result<Response, String> {
+    send_json(ep, "POST", path, body, timeout)
+}
+
+/// 发一个 PUT 请求（改字幕样式用：同一个端点读是 GET、写是 PUT）
+pub fn put_json(
+    ep: &Endpoint,
+    path: &str,
+    body: &str,
+    timeout: Duration,
+) -> Result<Response, String> {
+    send_json(ep, "PUT", path, body, timeout)
+}
+
+fn send_json(
+    ep: &Endpoint,
+    method: &str,
+    path: &str,
+    body: &str,
+    timeout: Duration,
+) -> Result<Response, String> {
     let head = format!(
-        "POST {path} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: subtrans-player\r\nAccept: */*\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: subtrans-player\r\nAccept: */*\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         ep.host,
         ep.port,
         body.len()

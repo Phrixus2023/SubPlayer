@@ -14,7 +14,8 @@ from . import jobs as jobs_mod
 from .jobs import cue_index_at, near_index_at
 from .subtitles import (
     apply_offset, build_ass, build_srt, get_style, layout_segments,
-    load_style_file, reset_style, save_style_file, style_rev, update_style,
+    load_style_file, reset_style, save_style_file, segments_sig, style_rev,
+    update_style,
 )
 from .translator import LANG_NAMES, get_server
 
@@ -430,9 +431,11 @@ def job_subtitles_ass(job_id: str, request: Request, mode: str = "bilingual"):
         raise HTTPException(409, "还没有字幕内容")
     # 外部播放器不知道「偏移」这回事，时间轴在这里就校正好
     content = build_ass(apply_offset(segs, job.sub_offset), mode=mode)
-    # ETag 用字幕条数 + 状态 + 偏移 + 样式版本：
-    # 只改字号不改文本时 ETag 也得变，不然播放器一直回 304，样式改不动
-    etag = f'W/"{job_id}-{len(segs)}-{job.status}-{job.sub_offset:.3f}-s{style_rev()}"'
+    # ETag = 条数 + 状态 + 偏移 + 样式版本 + **内容签名**。
+    # 最后一项不能省：改一个错字、把某句挪 0.1 秒，前面几项都不变，
+    # 只有签名会让播放器重新拉一次（否则它一直收到 304，改了也看不见）。
+    etag = (f'W/"{job_id}-{len(segs)}-{job.status}-{job.sub_offset:.3f}'
+            f'-s{style_rev()}-h{segments_sig(segs):08x}"')
     if request.headers.get("if-none-match") == etag:
         return Response(status_code=304, headers={"ETag": etag})
     return Response(

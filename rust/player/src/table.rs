@@ -56,6 +56,8 @@ pub struct SegTable {
     pub scroll_to: Option<usize>,
     /// 当前播放到第几行（每帧由 main 算好，绘制时高亮）
     pub current: Option<usize>,
+    /// 手动选中的行（点了时间或输入框）：Alt+←/→ 微调的就是它
+    pub sel: Option<usize>,
     /// 翻译目标语言
     pub target_lang: String,
     /// 查找/替换状态（跟着这张表走，换任务就重置）
@@ -93,6 +95,7 @@ impl SegTable {
             target_lang: "zh".to_string(),
             find: FindState::default(),
             focus_row: None,
+            sel: None,
         };
         t.apply(&v);
         Ok(t)
@@ -288,6 +291,43 @@ impl SegTable {
         self.rows.get(i).map(|_| i)
     }
 
+    /// 整句平移 delta 秒（微调用），返回新的起点；动不了就返回 None。
+    ///
+    /// 三条约束：
+    /// - **保持时长**：起点终点一起挪，用户调的是「这句早了/晚了」；
+    /// - **保持有序**：起点不能超过下一句的起点（`row_at` 的二分靠它）；
+    /// - **不进负数**：0 秒之前没有东西可对。
+    pub fn nudge(&mut self, row: usize, delta: f64) -> Option<f64> {
+        if !self.editable() {
+            return None;
+        }
+        let r = self.rows.get(row)?;
+        let dur = (r.end - r.start).max(0.01);
+        let lo = if row > 0 { self.rows[row - 1].start } else { 0.0 };
+        let hi = self
+            .rows
+            .get(row + 1)
+            .map(|n| n.start)
+            .unwrap_or(f64::MAX);
+        let mut start = (r.start + delta).max(lo).max(0.0).min(hi);
+        // 撞到边界时至少保证还有一点时长，别把 end 压到 start 之前
+        if start < 0.0 {
+            start = 0.0;
+        }
+        // 已经被夹到原地（或反向）就当作动不了，别让界面看起来「按了没反应」
+        if (delta > 0.0 && start <= r.start + 1e-9) || (delta < 0.0 && start >= r.start - 1e-9) {
+            return None;
+        }
+        if (start - r.start).abs() < 1e-9 {
+            return None;
+        }
+        let r = &mut self.rows[row];
+        r.start = start;
+        r.end = start + dur;
+        self.note_edit();
+        Some(start)
+    }
+
     /// 播放位置变了：更新高亮行，跟着滚过去（返回要不要滚）
     pub fn set_position(&mut self, pos: f64) {
         let idx = self.row_at(pos);
@@ -340,6 +380,7 @@ mod tests {
             target_lang: "zh".into(),
             find: FindState::default(),
             focus_row: None,
+            sel: None,
         }
     }
 
@@ -382,6 +423,44 @@ mod tests {
         t.apply(&Value::parse(json2).unwrap());
         assert_eq!(t.rows.len(), 2);
         assert_eq!(t.total, 2);
+    }
+
+    #[test]
+    fn nudge_shifts_whole_cue() {
+        let mut t = table(vec![row(1.0, 2.0, "a"), row(2.0, 3.0, "b")]);
+        // 连着的一句话往后挪 0.1：起点顶到下一句的起点为止（允许短时重叠，
+        // 真实字幕本来就常有交叠；但起点顺序不能乱，二分定位靠它）
+        assert_eq!(t.nudge(0, 0.1), Some(1.1));
+        assert_eq!(t.rows[0].start, 1.1);
+        assert_eq!(t.rows[0].end, 2.1);
+        assert_eq!(t.nudge(0, -0.1), Some(1.0));
+        // 最后一句可以自由往后，时长保持不变
+        assert_eq!(t.nudge(1, 0.1), Some(2.1));
+        assert_eq!(t.rows[1].start, 2.1);
+        assert_eq!(t.rows[1].end, 3.1);
+        assert!(t.dirty, "微调也是改动，得走防抖落盘");
+        // 落盘请求体里必须已经是新时间，别只改内存
+        assert!(t.body_json().to_json().contains("\"start\":2.1"));
+    }
+
+    #[test]
+    fn nudge_keeps_order_and_non_negative() {
+        let mut t = table(vec![row(0.0, 1.0, "a"), row(1.0, 2.0, "b")]);
+        // 第一句已经贴 0 秒：再往前挪不动
+        assert_eq!(t.nudge(0, -0.1), None);
+        assert_eq!(t.rows[0].start, 0.0);
+        // 第二句往前挪 0.5：被第一句的起点挡住，停在 0.5 而不是穿过去
+        assert_eq!(t.nudge(1, -0.5), Some(0.5));
+        assert_eq!(t.rows[1].start, 0.5);
+        assert_eq!(t.rows[1].end, 1.5);
+    }
+
+    #[test]
+    fn nudge_is_blocked_while_transcribing() {
+        let mut t = table(vec![row(1.0, 2.0, "a")]);
+        t.status = "running".into();
+        assert_eq!(t.nudge(0, 0.1), None);
+        assert!(!t.dirty);
     }
 
     #[test]
@@ -494,7 +573,7 @@ mod tests {
         assert_eq!(t.rows[1].text, "a");
     }
 
-    /// 真连后端跑一遍「载入 → 落盘 → 再载入」。    ///
+    /// 真连后端跑一遍「载入 → 落盘 → 再载入」。
     /// 默认不跑（要后端在跑，而且会写真实任务）。手动验证：
     /// ```text
     /// SUBTRANS_TEST_JOB=<job_id> cargo test -- --ignored live_save_roundtrip

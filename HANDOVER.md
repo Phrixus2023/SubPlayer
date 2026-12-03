@@ -53,6 +53,7 @@
 | M10 | 字幕表（替换网页的核心一块） | 底部抽屉式表格：`show_rows` 虚拟滚动、原文/译文就地编辑、点时间跳句、当前句跟随高亮、停手 800ms 防抖落盘（`POST /api/jobs/{id}/segments`，带 total 乐观锁） |
 | M11 | 字幕表里查找 / 批量替换 | `find.rs` 只有字面量匹配（不引 crate，不写正则引擎）；Ctrl+F 开栏、Enter/Shift+Enter 跳、只看匹配（正在编辑的行不消失）、替换本条/全部替换。命中行淡蓝底、当前处左侧 3px 蓝边 |
 | M12 | 字幕样式一份真源 | 样式从 `app/subtitles.py:STYLE_DEFAULTS` 单点定义，`GET/PUT /api/subtitle-style` 下发并落盘 `work/subtitle_style.json`；网页播放器去掉自写常量，改为从接口取（样式面板可调主/副行字号、描边、贴底）；ASS 的 ETag 带样式版本号，改完样式 Rust 播放器 2 秒内热重载 |
+| M13 | 原生样式滑杆 + 按行微调 | 顶栏「样式」展开四个滑杆（主行/副行/描边/贴底）+ 恢复默认，停手 400ms PUT 回后端；`caps.rs` 加 `subtitle_style` 命令（无参读、有参写），AI 也能调。字幕表每行时间两侧加「−/+」整句平移 0.1 秒、`Alt+←/→` 调选中行；`nudge` 保持时长与起点有序，走原有 800ms 防抖落盘。ASS 的 ETag 补了**内容签名**，改字/改时间都会让播放器热重载（此前只改文本会一直 304） |
 
 ### AI 接入的三层模型（**这是这个项目的设计核心，务必理解**）
 
@@ -79,15 +80,17 @@ MCP      = 接口标准    --mcp，标准 JSON-RPC 2.0（stdio）
 
 | 文件 | 行数 | 职责 |
 |---|---|---|
-| `caps.rs` | 1039 | **能力表 + 分发**（`COMMANDS` / `manifest()` / `tool_json()` / `run()`）。改命令先看这里 |
-| `main.rs` | 1485 | `PlayerApp` 状态机、`parse_args`、事件循环、`create_gui`、`teardown()` 析构顺序 |
-| `json.rs` | 419 | 手写迷你 JSON（`Value` / `parse` / `to_json`），**解析前剥 BOM** |
-| `engine.rs` | 288 | `Engine` trait + `MpvEngine`。⚠️ 字段声明顺序有讲究，见第六节 |
-| `subs.rs` | 390 | 字幕解析：`parse_ass` / `parse_srt` / `parse_vtt`；`cue_at` / `cue_index_at` |
-| `positions.rs` | 342 | 断点记忆（`%APPDATA%\subtrans\positions.json`） |
-| `workbench.rs` | 311 | 工作台联动（HTTP 用 absolute-form） |
-| `ui.rs` | 284 | egui 界面。**进度条在 ~171 行**，拖动逻辑在那儿 |
-| `http.rs` | 244 | 手写 HTTP 客户端（无 reqwest/tokio），新请求用 origin-form |
+| `caps.rs` | 1234 | **能力表 + 分发**（`COMMANDS` / `manifest()` / `tool_json()` / `run()`）。改命令先看这里 |
+| `main.rs` | 2012 | `PlayerApp` 状态机、`parse_args`、事件循环、`create_gui`、`teardown()` 析构顺序 |
+| `table.rs` | 603 | 字幕表：载入/防抖落盘、查找、**按行微调（`nudge`）** |
+| `style.rs` | 194 | 字幕样式：从后端读写 `/api/subtitle-style`（唯一真源在后端） |
+| `json.rs` | 477 | 手写迷你 JSON（`Value` / `parse` / `to_json`），**解析前剥 BOM** |
+| `engine.rs` | 371 | `Engine` trait + `MpvEngine`。⚠️ 字段声明顺序有讲究，见第六节 |
+| `subs.rs` | 445 | 字幕解析：`parse_ass` / `parse_srt` / `parse_vtt`；`cue_at` / `cue_index_at` |
+| `positions.rs` | 395 | 断点记忆（`%APPDATA%\subtrans\positions.json`） |
+| `workbench.rs` | 392 | 工作台联动（HTTP 用 absolute-form） |
+| `ui.rs` | 1231 | egui 界面：顶栏、控制栏、字幕表、查找栏、样式面板 |
+| `http.rs` | 305 | 手写 HTTP 客户端（无 reqwest/tokio），GET/POST/PUT |
 | `mpv/` | 557 | FFI 封装：`mod.rs`（动态加载）、`render.rs`（render API）、`ffi.rs` |
 | `video.rs` | 115 | 画面落点（FBO + 纹理） |
 | `host.rs` | 182 | 老路线的 mpv 子窗口容器（WS_CHILD） |
@@ -249,7 +252,7 @@ timeout_ms  = 30000
 - ~~**字幕样式可调**~~ **已完成（M12，后端+网页）**：样式只在 `subtitles.STYLE_DEFAULTS`
   定义一次，`GET/PUT /api/subtitle-style` 下发、存 `work/subtitle_style.json`；网页播放器
   「样式」按钮里可调主/副行字号、描边、贴底，拖动即时上屏、停手 350ms 落盘；ASS 的 ETag
-  带样式版本号，所以 Rust 播放器不用改代码就能跟着变。**Rust 播放器还没有原生滑杆**（P2）。
+  带样式版本号，所以 Rust 播放器不用改代码就能跟着变；原生滑杆见 M13。
 - **导出格式扩展** —— 现在只有 ass/srt × source/target/bilingual，可加 VTT / TTML / JSON / Markdown
 
 ### P2 · Rust 播放器功能
@@ -257,9 +260,10 @@ timeout_ms  = 30000
 - ~~**字幕表：搜索 / 批量替换**~~ **已完成**（M11，`find.rs`）：字面量匹配、原文/译文/两者、
   区分大小写、↑↓、只看匹配、替换本条/全部替换。**没有正则**——本项目不引第三方 crate，
   自己写正则引擎的边界 bug 比功能价值高，真要用例再说
-- **字幕表：整句偏移微调**（按行 ±0.1s，现在只有整体 `job_offset`）
-- **字幕样式原生滑杆**：后端已经下发（M12），剩下在 egui 顶栏加一组 slider 调
-  `PUT /api/subtitle-style`，不用开网页也能改；顺带给 AI 加一条 `subtitle_style` 命令
+- ~~**字幕表：整句偏移微调**~~ **已完成**（M13）：每行时间两侧「−/+」平移 0.1 秒、
+  `Alt+←/→` 调选中行；保持时长、起点有序（不越过下一句起点），走 800ms 防抖落盘
+- ~~**字幕样式原生滑杆**~~ **已完成**（M13）：顶栏「样式」四个滑杆 + 恢复默认，
+  停手 400ms `PUT /api/subtitle-style`；`caps.rs` 的 `subtitle_style` 命令让 AI 也能读写
 - **播放列表管理**（现在只是 `L` 键切列表，没有增删排序）、**书签**、**截图**、**变速**、**多字幕轨**
 - **拖放白名单**（`main.rs:884`）现在是硬编码扩展名表，建议改成「交给 mpv 探测」
 - **音频文件拖进来会被忽略**（命令行能播）——拖放路径没处理音频

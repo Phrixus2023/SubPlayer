@@ -238,6 +238,27 @@ def apply_offset(segments: list[dict], offset: float) -> list[dict]:
     return out
 
 
+def segments_sig(segments: list[dict]) -> int:
+    """整表内容签名（FNV-1a 32 位）：文本、译文、时间任一改动都会变。
+
+    ASS 的 ETag 需要它。条数、状态、偏移都没变、只改了一个错字或把某句
+    挪了 0.1 秒时，没有签名的话播放器会一直收到 304，改完看不到效果。
+    """
+    h = 2166136261
+    for s in segments:
+        for ch in (s.get("text") or ""):
+            h = ((h ^ ord(ch)) * 16777619) & 0xFFFFFFFF
+        h = ((h ^ 0x1F) * 16777619) & 0xFFFFFFFF
+        for ch in (s.get("translation") or ""):
+            h = ((h ^ ord(ch)) * 16777619) & 0xFFFFFFFF
+        h = ((h ^ 0x1E) * 16777619) & 0xFFFFFFFF
+        for v in (s.get("start"), s.get("end")):
+            ms = int(round(float(v or 0.0) * 1000))
+            for i in range(4):
+                h = ((h ^ ((ms >> (i * 8)) & 0xFF)) * 16777619) & 0xFFFFFFFF
+    return h
+
+
 def build_srt(segments: list[dict], mode: str = "bilingual") -> str:
     """mode: source | target | bilingual（双语时译文在上、原文在下）
 

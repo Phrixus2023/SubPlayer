@@ -85,6 +85,15 @@ pub fn draw(
                     );
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    // 样式：调字号 / 描边 / 贴底。参数存在后端，网页和导出共用一份
+                    if ui
+                        .selectable_label(st.style_open, "样式")
+                        .on_hover_text("字幕字号 / 描边 / 贴底（存在后端，导出同步）")
+                        .clicked()
+                    {
+                        actions.push(UiAction::ToggleStyle);
+                    }
+                    ui.separator();
                     if ui
                         .selectable_label(st.show_playlist, "列表")
                         .on_hover_text("播放列表 (L)")
@@ -147,6 +156,21 @@ pub fn draw(
             CornerRadius::ZERO,
             ACCENT,
         );
+    }
+
+    // ---- 字幕样式面板 ----
+    // 展开时才占高度；参数保存在后端（work/subtitle_style.json），
+    // 改完 ASS 流的 ETag 会变，libass 下一轮热重载就是新字号。
+    if st.style_open {
+        egui::Panel::top("stylebar")
+            .exact_size(32.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::symmetric(10, 3)),
+            )
+            .show(ui, |ui| style_bar(ui, st, &mut actions));
     }
 
     // ---- 底部控制栏 ----
@@ -431,6 +455,47 @@ pub fn draw(
     (actions, video_rect_points)
 }
 
+/// 字幕样式面板：一行四个滑杆 + 恢复默认。
+///
+/// 只负责「拖」：拖动时把整份样式交给 main，落盘由 main 防抖处理
+/// （每拖一格发一次请求会把后端刷爆）。
+fn style_bar(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>) {
+    let mut s = st.sub_style.clone();
+    let mut changed = false;
+    ui.spacing_mut().slider_width = 88.0;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("字幕样式").color(TEXT_DIM).small());
+        changed |= ui
+            .add(egui::Slider::new(&mut s.fs_main, 20.0..=72.0).text("主行").step_by(1.0))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut s.fs_sub, 16.0..=72.0).text("副行").step_by(1.0))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut s.outline_main, 0.0..=4.0).text("描边").step_by(0.1))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut s.margin_v, 0.0..=120.0).text("贴底").step_by(2.0))
+            .changed();
+        if ui
+            .add(egui::Button::new(RichText::new("恢复默认").size(12.0)))
+            .on_hover_text("回到 36 / 30 / 1.8 / 30")
+            .clicked()
+        {
+            s = crate::style::SubStyle::default();
+            changed = true;
+        }
+        ui.label(
+            RichText::new("1080p 基准 · 停手自动保存，导出同步")
+                .color(TEXT_DIM)
+                .small(),
+        );
+    });
+    if changed {
+        actions.push(UiAction::SetSubStyle(Box::new(s)));
+    }
+}
+
 /// 字幕表：表头状态 + 工具栏 + 虚拟滚动的表格。
 ///
 /// 只画可见的那些行（`show_rows`）——一部片子几百到上千句，
@@ -558,7 +623,8 @@ fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
     // ---- 列宽：表头和行必须用同一套数字，否则窄一点就错位 ----
     let avail = ui.available_width();
     let idx_w = 40.0;
-    let time_w = 86.0;
+    // 时间列里塞了「−」「+」两个微调按钮，得比原来宽一些
+    let time_w = 120.0;
     let gap = 8.0;
     let rest = (avail - idx_w - time_w - gap * 3.0).max(160.0);
     let src_w = (rest * 0.5).floor();
@@ -625,6 +691,8 @@ fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
     let mut edited = false;
     let mut seek: Option<f64> = None;
     let mut focus_row: Option<usize> = None;
+    let mut picked: Option<usize> = None;
+    let mut nudges: Vec<(usize, f64)> = Vec::new();
     let filtering = visible.is_some();
     let rows = &mut tbl.rows;
 
@@ -673,19 +741,42 @@ fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
                             ),
                         );
                         let time = ui
-                            .add_sized(
-                                [time_w, ROW_H],
-                                egui::Label::new(
-                                    RichText::new(ts(r.start))
-                                        .small()
-                                        .monospace()
-                                        .color(if is_cur { ACCENT } else { TEXT_DIM }),
-                                )
-                                .sense(egui::Sense::click()),
-                            )
-                            .on_hover_text("点一下跳到这句");
+                            .scope(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                if editable {
+                                    if nudge_btn(ui, "−")
+                                        .on_hover_text("整句提前 0.1 秒")
+                                        .clicked()
+                                    {
+                                        nudges.push((i, -0.1));
+                                    }
+                                }
+                                let t = ui
+                                    .add_sized(
+                                        [time_w - 44.0, ROW_H],
+                                        egui::Label::new(
+                                            RichText::new(ts(r.start))
+                                                .small()
+                                                .monospace()
+                                                .color(if is_cur { ACCENT } else { TEXT_DIM }),
+                                        )
+                                        .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_text("点一下跳到这句；Alt+←/→ 微调 0.1 秒");
+                                if editable {
+                                    if nudge_btn(ui, "+")
+                                        .on_hover_text("整句推后 0.1 秒")
+                                        .clicked()
+                                    {
+                                        nudges.push((i, 0.1));
+                                    }
+                                }
+                                t
+                            })
+                            .inner;
                         if time.clicked() {
                             seek = Some(r.start);
+                            picked = Some(i);
                         }
 
                         if editable {
@@ -746,6 +837,13 @@ fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
     });
 
     tbl.focus_row = focus_row;
+    // 选中行：点了时间 / 正在输入的行，都能当 Alt+←/→ 的目标
+    if let Some(i) = picked.or(focus_row) {
+        tbl.sel = Some(i);
+    }
+    for (i, d) in nudges {
+        actions.push(UiAction::NudgeCue(i, d));
+    }
     if edited {
         tbl.note_edit();
     }
@@ -893,6 +991,14 @@ fn find_bar(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
 }
 
 /// 表格里的时间码：一秒精度就够（校对看的是"第几句"，不是帧）
+/// 表格行里的「−」「+」小按钮：整句平移 0.1 秒
+fn nudge_btn(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add_sized(
+        [18.0, ROW_H - 4.0],
+        egui::Button::new(RichText::new(label).size(12.0)).frame(false),
+    )
+}
+
 fn ts(t: f64) -> String {
     let t = t.max(0.0);
     let h = (t / 3600.0) as u64;
@@ -943,6 +1049,8 @@ mod tests {
             workbench_stage: String::new(),
             has_table,
             show_table: has_table,
+            sub_style: Default::default(),
+            style_open: false,
             video: None,
         }
     }
@@ -961,6 +1069,7 @@ mod tests {
             follow: true,
             scroll_to: None,
             current: None,
+            sel: None,
             target_lang: "zh".into(),
             find: Default::default(),
             focus_row: None,
@@ -1017,6 +1126,26 @@ mod tests {
         }
         // focus_row 每帧由真实焦点重算，没人点就归零；这里只确认没被画崩
         assert_eq!(tbl.find.hits.len(), 2);
+    }
+
+    /// 样式面板展开时也要能画：面板占一条顶栏下面的高度，
+    /// 视频区得跟着让位（这里只确认不 panic、动作不外溢）
+    #[test]
+    fn frames_render_with_style_panel() {
+        let ctx = egui::Context::default();
+        let mut st = state(true);
+        st.style_open = true;
+        st.sub_style = crate::style::SubStyle {
+            fs_main: 48.0,
+            fs_sub: 40.0,
+            margin_v: 60.0,
+            ..Default::default()
+        };
+        let mut tbl = table(vec![seg("你好")]);
+        for _ in 0..2 {
+            let acts = run(&ctx, &st, &mut tbl);
+            assert!(!acts.iter().any(|a| matches!(a, UiAction::SetSubStyle(_))));
+        }
     }
 
     /// 把一串事件灌进一帧（模拟键盘/输入）

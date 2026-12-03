@@ -319,6 +319,43 @@ pub const COMMANDS: &[Command] = &[
         mutating: true,
     },
     Command {
+        name: "subtitle_style",
+        summary: "字幕样式：不带参数读当前值；带参数则修改并落盘（网页、播放器、导出共用一份）",
+        params: &[
+            Param {
+                name: "fs_main",
+                ty: "number",
+                required: false,
+                desc: "主行（译文）字号，1080p 基准，20~72",
+            },
+            Param {
+                name: "fs_sub",
+                ty: "number",
+                required: false,
+                desc: "副行（原文）字号，16~72",
+            },
+            Param {
+                name: "outline_main",
+                ty: "number",
+                required: false,
+                desc: "主行描边粗细，0~8",
+            },
+            Param {
+                name: "margin_v",
+                ty: "number",
+                required: false,
+                desc: "距画面底边像素，0~200",
+            },
+            Param {
+                name: "reset",
+                ty: "boolean",
+                required: false,
+                desc: "恢复默认（36/30/1.8/30）",
+            },
+        ],
+        mutating: true,
+    },
+    Command {
         name: "seek_to_cue",
         summary: "跳到某个任务的第 N 句字幕（按序号，不是时间）",
         params: &[
@@ -705,6 +742,51 @@ pub fn run(app: &mut crate::PlayerApp, name: &str, args: &Value) -> Result<Value
             body.set("auto_save", Value::from(true));
             body.set("save_fmt", Value::from("ass"));
             wb_post(app, "/api/local", &body)
+        }
+        "subtitle_style" => {
+            // 不带参数 = 读；带参数 = 改。改完把后端生效的那份同步到本地缓存，
+            // 顶栏面板下次画就是新值（数值可能被后端钳过）。
+            let mut body = Value::object();
+            let mut any = false;
+            for key in ["fs_main", "fs_sub", "outline_main", "margin_v"] {
+                if let Some(v) = args.get(key).and_then(|x| x.as_f64()) {
+                    body.set(key, Value::from(v));
+                    any = true;
+                }
+            }
+            if args
+                .get("reset")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                body.set("reset", Value::from(true));
+                any = true;
+            }
+            if !any {
+                return wb_get(app, "/api/subtitle-style");
+            }
+            let ep = app.backend.clone();
+            let resp = http::put_json(
+                &ep,
+                "/api/subtitle-style",
+                &body.to_json(),
+                Duration::from_secs(10),
+            )
+            .map_err(|e| format!("连工作台失败：{e}"))?;
+            if !resp.is_ok() {
+                return Err(format!(
+                    "工作台返回 HTTP {}：{}",
+                    resp.status,
+                    detail_of(&resp.text())
+                ));
+            }
+            let text = resp.text();
+            let v = Value::parse(&text).ok_or_else(|| "样式接口返回的不是合法 JSON".to_string())?;
+            if let Some(s) = crate::style::SubStyle::from_json(&text) {
+                app.sub_style = s;
+                app.style_loaded = true;
+            }
+            Ok(v)
         }
         "seek_to_cue" => {
             let index = need_num(args, "index")?.round().max(0.0) as usize;

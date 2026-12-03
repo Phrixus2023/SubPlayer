@@ -72,6 +72,8 @@ python scripts\run_backend.py --stop      # 停掉（连后端一起）
   停手 350ms 存到 `work/subtitle_style.json`。这套参数由后端统一下发
   （`GET/PUT /api/subtitle-style`），网页、导出的 ASS、Rust 播放器用的是同一份；
   Rust 播放器拉 ASS 流时 ETag 带样式版本号，改完 2 秒内热重载
+- **整句微调**：Rust 播放器字幕表每行时间两侧有「−/+」，`Alt+←/→` 调选中行，
+  整句平移 0.1 秒（保持时长、不越过下一句起点），停手自动落盘
 - **点表格里的时间**跳到该句；播放时当前句在表格里高亮并自动带入视野
 - **字幕偏移滑杆**（±2 秒）：ASR 时间轴按字数比例分配，会有系统性早晚，用滑杆校正，值随任务存盘
 - **快捷键**：空格 播放/暂停 · ← → 跳 5 秒 · ↑ ↓ 上下句
@@ -203,6 +205,8 @@ libmpv 的 DLL 放在 `vendor/mpv/`，程序按 `SUBT_MPV_DLL` → exe 目录 �
 - `job_segments` 默认只给 20 句：AI 的上下文有限，424 句一次塞进去会撑爆
 - `seek_to_cue` 走的是**媒体时间轴**：句子起点 + 字幕偏移，和网页端、播放器内部完全一致
 - 后端报错会把 FastAPI 的 `detail` 原样带回来（「任务不存在」这类提示才有用）
+- M13 又补了一条 `subtitle_style`：不带参数读当前样式，带 `fs_main`/`fs_sub`/
+  `outline_main`/`margin_v`/`reset` 则改并落盘——AI 也能调字号
 
 ### M7（已完成）：VTT 解析器 + 进度条可拖动
 

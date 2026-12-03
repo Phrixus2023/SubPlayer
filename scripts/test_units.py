@@ -340,6 +340,23 @@ try:
         ok("回执记下了已执行的指令", _pb3["seek_ack_at"] == _at["at"], _pb3)
         ok("指令带下达时刻", _at["at"] > 0, _at)
 
+        # ---- 内容签名：改字 / 挪 0.1 秒都要让 ETag 变 ----
+        # 否则播放器一直收到 304，用户改了字幕却看不到变化
+        _base = _c.get("/api/jobs/wbtest/subtitles.ass").headers.get("etag", "")
+        _c.post("/api/jobs/wbtest/segments", json={
+            "total": 1,
+            "segments": [{"start": 1.0, "end": 2.0, "text": "Hello!", "translation": "你好"}]})
+        _r_text = _c.get("/api/jobs/wbtest/subtitles.ass")
+        ok("改文本后 ETag 变了", _r_text.headers.get("etag") != _base, _base)
+        ok("改文本后 ASS 跟着变", "Hello!" in _r_text.text)
+        _etag_text = _r_text.headers.get("etag", "")
+        _c.post("/api/jobs/wbtest/segments", json={
+            "total": 1,
+            "segments": [{"start": 1.1, "end": 2.1, "text": "Hello!", "translation": "你好"}]})
+        _r_nudge = _c.get("/api/jobs/wbtest/subtitles.ass")
+        ok("挪 0.1 秒后 ETag 变了", _r_nudge.headers.get("etag") != _etag_text, _etag_text)
+        ok("挪 0.1 秒后 ASS 时间变了", "0:00:01.10" in _r_nudge.text, _r_nudge.text[-300:])
+
         # ---- 字幕样式：一份真源，导出 / 网页 / Rust 播放器共用 ----
         import app.main as _main  # noqa: E402
         _real_style_file = _main.STYLE_FILE
