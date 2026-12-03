@@ -1,0 +1,376 @@
+"""识别后端：Qwen3-ASR（llama.cpp 侧车服务，唯一引擎）。
+
+模型不吐词级时间戳，所以统一走「silero VAD 切语音段 → 逐段识别 → 按标点分句」，
+分段按 60 秒块流式跑，不把整段音频读进内存（长片两小时也就 450MB，不能一次性吃进来）。
+VAD 用的是 faster-whisper 包里内置的 silero 模型（只取其 VAD，不做转录）。
+"""
+from __future__ import annotations
+
+import base64
+import io
+import json
+import logging
+import os
+import re
+import subprocess
+import time
+import urllib.error
+import urllib.request
+import wave
+
+import numpy as np
+
+log = logging.getLogger("subtrans.asr_ext")
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+VENDOR_LLAMA = os.path.join(ROOT, "vendor", "llama", "llama-server.exe")
+# 现役：日语优化微调版（minimalcorp/Qwen3-ASR-1.7B-JA，日 CER 8.2% vs 原版 11.5%）。
+# 原版权重保留在 models/qwen3-asr/ 供回滚（改回下面两个文件名即可）。
+QWEN_GGUF = os.path.join(ROOT, "models", "qwen3-asr-ja", "Qwen3-ASR-1.7B-JA-Q8_0.gguf")
+QWEN_MMPROJ = os.path.join(ROOT, "models", "qwen3-asr-ja", "mmproj-Qwen3-ASR-1.7B-JA-Q8_0.gguf")
+QWEN_PORT = int(os.environ.get("SUBT_ASR_PORT", "8091"))
+
+VAD_BLOCK_S = 60.0
+SENT_RE = re.compile(r"(?<=[。．！？!?…])\s*")
+
+# 源语言代码 → 英文全称。JA 微调版认「系统消息 + 英文语种名」的提示格式：
+# 实测这种喂法能同时锚定语种并保住标点；塞在用户消息里的中文提示会让它丢标点。
+_LANG_EN = {
+    "ja": "Japanese", "en": "English", "zh": "Mandarin Chinese", "yue": "Cantonese",
+    "ko": "Korean", "fr": "French", "de": "German", "es": "Spanish",
+    "ru": "Russian", "pt": "Portuguese", "it": "Italian", "ar": "Arabic",
+    "hi": "Hindi", "th": "Thai", "vi": "Vietnamese", "id": "Indonesian",
+    "uk": "Ukrainian", "sv": "Swedish", "cs": "Czech", "el": "Greek",
+    "he": "Hebrew", "hu": "Hungarian", "fi": "Finnish", "da": "Danish",
+    "no": "Norwegian", "nl": "Dutch", "pl": "Polish", "tr": "Turkish",
+}
+
+
+def _lang_hint(language: str | None) -> str | None:
+    """源语言 → 系统消息提示；自动检测(None)或未知代码不给提示。"""
+    name = _LANG_EN.get((language or "").lower())
+    if not name:
+        return None
+    return f"Language: {name}. Transcribe the audio verbatim in {name} with punctuation."
+
+
+def model_label() -> str:
+    """按实际加载的模型文件名生成显示名——界面能看出跑的是哪个版本，
+    换模型/回滚后无需改代码，标签自动跟随。"""
+    base = os.path.basename(QWEN_GGUF)
+    tag = "JA 日语优化" if "-JA-" in base else "原版"
+    return f"Qwen3-ASR 1.7B（{tag}）"
+
+
+def available() -> dict[str, bool]:
+    """模型文件在不在，前端用它决定引擎是否可选。"""
+    return {
+        "qwen3": os.path.exists(QWEN_GGUF) and os.path.exists(QWEN_MMPROJ),
+    }
+
+
+# ---------- 共用：VAD 切段 ----------
+
+def speech_segments(wav_path: str, sr: int = 16000, progress=None) -> list[tuple[float, float]]:
+    """返回 [(start, end)]，按 60 秒块跑 silero VAD，块边界处断开的两段合并。"""
+    import soundfile as sf
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+    opts = VadOptions(threshold=0.35, neg_threshold=0.25,
+                      min_speech_duration_ms=250, max_speech_duration_s=22.0,
+                      min_silence_duration_ms=500, speech_pad_ms=180)
+    total_frames = max(1, sf.info(wav_path).frames)
+    segs: list[tuple[float, float]] = []
+    block = int(VAD_BLOCK_S * sr)
+    pos = 0
+    with sf.SoundFile(wav_path) as f:
+        while True:
+            chunk = f.read(block, dtype="float32", always_2d=False)
+            if chunk is None or len(chunk) == 0:
+                break
+            if getattr(chunk, "ndim", 1) > 1:
+                chunk = chunk.mean(axis=1)
+            ts = get_speech_timestamps(np.ascontiguousarray(chunk, dtype=np.float32),
+                                       vad_options=opts, sampling_rate=sr)
+            base = pos / sr
+            for t in ts:
+                segs.append((base + t["start"] / sr, base + t["end"] / sr))
+            pos += len(chunk)
+            if progress:
+                progress(min(1.0, pos / total_frames))
+
+    out: list[tuple[float, float]] = []
+    for s, e in segs:
+        if out and s - out[-1][1] < 0.4:      # 被块边界切断的同一句
+            out[-1] = (out[-1][0], max(out[-1][1], e))
+        else:
+            out.append((s, e))
+    return out
+
+
+def read_slice(wav_path: str, start: float, end: float, sr: int = 16000) -> np.ndarray:
+    import soundfile as sf
+    with sf.SoundFile(wav_path) as f:
+        f.seek(int(start * sr))
+        data = f.read(max(1, int((end - start) * sr)), dtype="float32", always_2d=False)
+    if getattr(data, "ndim", 1) > 1:
+        data = data.mean(axis=1)
+    return np.ascontiguousarray(data, dtype=np.float32)
+
+
+def to_wav_bytes(samples: np.ndarray, sr: int = 16000) -> bytes:
+    pcm = (np.clip(samples, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(pcm)
+    return buf.getvalue()
+
+
+def split_text(text: str) -> list[str]:
+    text = (text or "").strip()
+    if not text:
+        return []
+    parts = [p.strip() for p in SENT_RE.split(text) if p.strip()]
+    return parts or [text]
+
+
+def distribute(parts: list[str], start: float, end: float) -> list[dict]:
+    """段内按字数比例分配时间，让一句台词不会霸占整段时长。"""
+    if not parts:
+        return []
+    weights = [max(1, len(p)) for p in parts]
+    total = sum(weights)
+    out, t0 = [], start
+    for p, w in zip(parts, weights):
+        dur = (end - start) * w / total
+        out.append({"start": round(t0, 2), "end": round(t0 + dur, 2), "text": p})
+        t0 += dur
+    return out
+
+
+def speech_windows(wav_path: str, target: float = 20.0, max_gap: float = 2.5,
+                   max_len: float = 32.0) -> list[tuple[float, float, list[tuple[float, float]]]]:
+    """把相邻语音段拼成 20 秒左右的窗口：一次请求喂一段连续的对话。
+
+    Qwen3-ASR 要 20-30 秒的上下文才稳，切成一两秒的小段反而既慢又容易听错。
+    返回 [(窗口起, 窗口止, 窗口内的 VAD 段)]，VAD 段用来做时间对齐。
+    """
+    segs = speech_segments(wav_path)
+    wins: list[list[tuple[float, float]]] = []
+    cur: list[tuple[float, float]] = []
+    for s, e in segs:
+        if cur and ((e - cur[0][0] > target) or (s - cur[-1][1] > max_gap) or (e - cur[0][0] > max_len)):
+            wins.append(cur)
+            cur = []
+        cur.append((s, e))
+        if e - cur[0][0] >= target:
+            wins.append(cur)
+            cur = []
+    if cur:
+        wins.append(cur)
+    return [(w[0][0], w[-1][1], w) for w in wins]
+
+
+def distribute_on_speech(parts: list[str], segs: list[tuple[float, float]]) -> list[dict]:
+    """按「语音时间轴」分配：静音不计入时长，句子落在真正有声音的位置。"""
+    if not parts:
+        return []
+    pauses = [(e - s) for s, e in segs]
+    total_speech = sum(pauses) or 0.05
+    weights = [max(1, len(p)) for p in parts]
+    wsum = sum(weights)
+
+    def real_time(x: float) -> float:
+        c = 0.0
+        for s, e in segs:
+            d = e - s
+            if x <= c + d:
+                return s + (x - c)
+            c += d
+        return segs[-1][1]
+
+    out = []
+    acc = 0.0
+    for p, w in zip(parts, weights):
+        a = acc / wsum * total_speech
+        acc += w
+        b = acc / wsum * total_speech
+        st = real_time(a)
+        en = real_time(b)
+        if en - st < 0.2:
+            en = min(st + 0.2, segs[-1][1])
+        out.append({"start": round(st, 2), "end": round(en, 2), "text": p})
+    return out
+
+
+def _run_common(backend, wav_path: str, duration: float | None, progress,
+                on_segment=None, should_cancel=None, start_offset: float = 0.0,
+                language: str | None = None) -> list[dict]:
+    from .textclean import collapse_repeats, is_filler_noise, split_long_line
+
+    wins = speech_windows(wav_path)
+    dur = duration or (wins[-1][1] if wins else 0.0)
+    out: list[dict] = []
+    for ws, we, inner in wins:
+        if should_cancel is not None and should_cancel():
+            from .errors import JobCancelled
+            raise JobCancelled()
+        if we <= start_offset or ws < start_offset:
+            # 断点续跑：offset 之前（以及骑跨 offset）的窗口已在检查点里，跳过防重复
+            if progress and dur:
+                progress(min(1.0, we / dur))
+            continue
+        text = None
+        for attempt in range(3):
+            try:
+                text = backend.ask_segment(read_slice(wav_path, ws, we), language=language)
+                break
+            except Exception as exc:  # noqa: BLE001
+                log.warning("window %.1f-%.1f attempt %d failed: %s", ws, we, attempt + 1, exc)
+                time.sleep(1.5)
+        if text is None:
+            # 重试仍失败：跳过该窗口（字幕出现缺口），绝不静默吞掉整个任务
+            log.warning("window %.1f-%.1f dropped after 3 retries", ws, we)
+            if progress and dur:
+                progress(min(1.0, we / dur))
+            continue
+        # 循环幻觉（呼吸声被复读成几百字）先折叠，再按句读切，超长的再硬切，
+        # 否则一条 500 字的行能把翻译的 max_tokens 撑爆
+        parts: list[str] = []
+        for p in split_text(collapse_repeats(text)):
+            parts.extend(split_long_line(p, 100))
+        for seg in distribute_on_speech(parts, inner):
+            if is_filler_noise(seg["text"]):
+                # 纯拟声行（呻吟/喘息的"嗯嗯啊啊"）对字幕是噪音，直接丢弃
+                continue
+            out.append(seg)
+            if on_segment is not None:
+                try:
+                    on_segment(seg)
+                except Exception:  # noqa: BLE001
+                    pass
+        if progress and dur:
+            progress(min(1.0, we / dur))
+    return out
+
+
+# ---------- Qwen3-ASR（llama.cpp server） ----------
+
+class Qwen3Asr:
+    name = "qwen3"
+    @property
+    def label(self) -> str:
+        return model_label()
+    device = "cuda"
+
+    def __init__(self):
+        self._proc: subprocess.Popen | None = None
+        self._log = None
+        self._neg_until = 0.0   # 健康检查失败短缓存（拒连在本机有 ~2s 延迟）
+
+    @property
+    def ready(self) -> bool:
+        return self._healthy()
+
+    def describe(self) -> dict:
+        return {
+            "engine": self.label, "device": self.device,
+            "compute_type": "GGUF Q8_0", "loaded": self.ready,
+            "model_dir": QWEN_GGUF, "model_file": os.path.basename(QWEN_GGUF),
+            "prefer": "",
+        }
+
+    def _healthy(self) -> bool:
+        if time.time() < self._neg_until:
+            return False
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{QWEN_PORT}/health", timeout=1.5) as r:
+                return b"ok" in r.read().lower()
+        except Exception:  # noqa: BLE001
+            self._neg_until = time.time() + 5.0
+            return False
+
+    def load(self, on_stage=None) -> None:
+        self._neg_until = 0.0   # 生命周期决策弃用缓存
+        if self._healthy():
+            return
+        for p in (VENDOR_LLAMA, QWEN_GGUF, QWEN_MMPROJ):
+            if not os.path.exists(p):
+                raise RuntimeError(f"缺少文件: {p}")
+        if on_stage:
+            on_stage("加载 Qwen3-ASR（约 2.4 GB 显存）")
+        # 翻译服务在跑的话先停掉，8GB 卡装不下两个 llama-server
+        from .translator import release_for_vram, set_low_priority
+
+        release_for_vram()
+        log.info("starting qwen3-asr server ...")
+        log_dir = os.path.join(ROOT, "logs")
+        os.makedirs(log_dir, exist_ok=True)
+        if self._log is None or self._log.closed:
+            self._log = open(os.path.join(log_dir, "asr-server.log"), "a", encoding="utf-8")
+        flags = 0x08000000 if os.name == "nt" else 0
+        self._proc = subprocess.Popen(
+            [VENDOR_LLAMA, "-m", QWEN_GGUF, "--mmproj", QWEN_MMPROJ, "--mmproj-offload",
+             "--jinja", "-ngl", "99", "-c", "4096", "-t", "6",
+             "--host", "127.0.0.1", "--port", str(QWEN_PORT), "--no-webui"],
+            stdout=self._log, stderr=subprocess.STDOUT, creationflags=flags,
+        )
+        set_low_priority(self._proc)
+        deadline = time.time() + 240
+        while time.time() < deadline:
+            if self._healthy():
+                log.info("qwen3-asr ready")
+                return
+            if self._proc.poll() is not None:
+                raise RuntimeError("Qwen3-ASR 启动失败，详见 logs/asr-server.log")
+            time.sleep(2)
+        raise RuntimeError("Qwen3-ASR 启动超时")
+
+    def unload(self) -> None:
+        proc = self._proc
+        if proc and proc.poll() is None:
+            flags = 0x08000000 if os.name == "nt" else 0
+            try:
+                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                               capture_output=True, creationflags=flags, timeout=10)
+            except Exception:  # noqa: BLE001
+                proc.terminate()
+        self._proc = None
+        log.info("qwen3-asr stopped")
+
+    def ask_segment(self, samples: np.ndarray, language: str | None = None) -> str:
+        b64 = base64.b64encode(to_wav_bytes(samples)).decode()
+        messages = []
+        hint = _lang_hint(language)
+        if hint:
+            # 系统消息 + 英文语种名：实测这种喂法能同时锚定语种并保住标点
+            #（塞在用户消息里的中文提示会让 JA 版丢标点）
+            messages.append({"role": "system", "content": hint})
+        messages.append({"role": "user", "content": [
+            {"type": "input_audio", "input_audio": {"data": b64, "format": "wav"}}]})
+        payload = {
+            "messages": messages,
+            "max_tokens": 512, "temperature": 0.0, "stream": False,
+        }
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{QWEN_PORT}/v1/chat/completions",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=120) as r:
+            body = json.loads(r.read())
+        text = (body["choices"][0]["message"].get("content") or "").strip()
+        if "<asr_text>" in text:      # 有的 build 会把语种写在前面
+            text = text.split("<asr_text>", 1)[1].strip()
+        return text
+
+    def transcribe(self, wav_path: str, duration: float | None = None,
+                   language: str | None = None, progress=None,
+                   on_segment=None, should_cancel=None, start_offset: float = 0.0) -> list[dict]:
+        self.load()
+        return _run_common(self, wav_path, duration, progress,
+                           on_segment=on_segment, should_cancel=should_cancel,
+                           start_offset=start_offset, language=language)

@@ -1,0 +1,13 @@
+{
+  "name": "subtrans-desktop",
+  "version": "1.0.0",
+  "description": "subtrans 桌面外壳：拖入本地文件即可拿到真实路径，不复制文件",
+  "main": "main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "latest"
+  }
+}

@@ -1,0 +1,1341 @@
+﻿//! subtrans 桌面播放器（M1：egui 自建界面）
+//!
+//! 这一版在 M0（能播片）之上加了一整套自建界面：
+//! - 底部控制栏：播放/暂停、进度条（带字幕刻度）、时间码、音量、全屏
+//! - 顶部信息条：当前文件名、字幕行数、引擎信息
+//! - 拖放打开文件、播放列表
+//! - 当前字幕行显示（读外挂字幕解析出的时间轴）
+//!
+//! 画面怎么和 UI 共处一个窗口：
+//! mpv 的 `wid` 会让它在目标窗口里自建一个铺满客户区的子窗口，
+//! 那样 egui 画的 UI 全被挡住。所以我们**自己**建一个 WS_CHILD 容器窗口
+//! （见 `host.rs`），把容器句柄交给 mpv，egui 算出视频区后再把容器挪过去/改大小。
+//! 视频区归 mpv，其余归 egui。
+//!
+//! 渲染后端选 OpenGL 而不是 wgpu：wgpu 在 Windows 上走 DXGI flip-model，
+//! 那种交换链和子 HWND 的合成会打架；OpenGL 走 GDI 合成路径，和子窗口共存是成熟方案。
+
+mod engine;
+mod fonts;
+mod host;
+mod http;
+mod mpv;
+mod positions;
+mod subs;
+mod ui;
+mod ui_types;
+mod video;
+mod workbench;
+
+use anyhow::{anyhow, Result};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use engine::{Engine, EngineEvent, MpvEngine};
+use host::{HostRect, VideoHost};
+use positions::Positions;
+use subs::Subtitles;
+use ui_types::{HudState, UiAction, UiState, VideoImage};
+use video::VideoSurface;
+use winit::application::ApplicationHandler;
+use winit::event::{ElementState, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key, NamedKey};
+use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawWindowHandle};
+use winit::window::{Window, WindowId};
+
+/// glutin 的 WGL 显示对象
+use glutin::api::wgl::display::Display as WglDisplay;
+use glutin::display::GlDisplay;
+
+fn usage() -> String {
+    "用法：subtrans-player <视频文件> [--sub <字幕文件>]\n\
+     \x20      subtrans-player --workbench <任务id> [--workbench-url 主机:端口]\n\
+     \n\
+     也可以直接把文件拖进窗口。\n\
+     \x20 环境变量：\n\
+     \x20   SUBT_MPV_DLL   指定 libmpv-2.dll 的路径（默认在 vendor/mpv/ 找）\n"
+        .to_string()
+}
+
+struct Args {
+    media: PathBuf,
+    subtitle: Option<PathBuf>,
+    mute: bool,
+    start: Option<f64>,
+    pause: bool,
+    /// 工作台模式：跟本机的 subtrans 工作台联动
+    workbench: Option<String>,
+    /// 工作台后端地址
+    workbench_url: String,
+    /// 画面怎么显示
+    video_mode: VideoMode,
+}
+
+fn parse_args() -> Result<Option<Args>> {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let mut media: Option<PathBuf> = None;
+    let mut subtitle: Option<PathBuf> = None;
+    let mut mute = false;
+    let mut pause = false;
+    let mut start: Option<f64> = None;
+    let mut workbench: Option<String> = None;
+    let mut workbench_url = "127.0.0.1:8765".to_string();
+    let mut video_mode = VideoMode::RenderApi;
+    let mut i = 0;
+    while i < raw.len() {
+        match raw[i].as_str() {
+            "-h" | "--help" => return Ok(None),
+            "--mute" => mute = true,
+            "--pause" => pause = true,
+            "--legacy-video" => video_mode = VideoMode::Legacy,
+            "--workbench" => {
+                i += 1;
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--workbench 后面要跟任务 id"))?;
+                workbench = Some(v.clone());
+            }
+            "--workbench-url" => {
+                i += 1;
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--workbench-url 后面要跟地址"))?;
+                workbench_url = v.clone();
+            }
+            "--start" => {
+                i += 1;
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--start 后面要跟秒数"))?
+                    .parse::<f64>()
+                    .map_err(|_| anyhow!("--start 要一个数字（秒）"))?;
+                start = Some(v);
+            }
+            "--sub" => {
+                i += 1;
+                let p = raw
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--sub 后面要跟字幕文件路径"))?;
+                subtitle = Some(PathBuf::from(p));
+            }
+            other => {
+                if media.is_some() {
+                    return Err(anyhow!("只能播一个文件（多余的参数：{other}）"));
+                }
+                media = Some(PathBuf::from(other));
+            }
+        }
+        i += 1;
+    }
+    // 工作台模式不需要给媒体文件：视频从后端拉
+    let media = media.unwrap_or_else(|| PathBuf::from(""));
+    Ok(Some(Args {
+        media,
+        subtitle,
+        mute,
+        start,
+        pause,
+        workbench,
+        workbench_url,
+        video_mode,
+    }))
+}
+
+/// 画面怎么显示
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VideoMode {
+    /// 老路子：mpv 自己开子窗口（画面是独立 HWND，UI 只能在窗口上「分带」）
+    Legacy,
+    /// 新路子：render API，画面画进纹理，UI 可以直接叠在画面上
+    RenderApi,
+}
+
+/// 播放列表里的一项
+#[derive(Clone)]
+struct PlaylistItem {
+    media: PathBuf,
+    subtitle: Option<PathBuf>,
+}
+
+/// 整个应用状态
+struct PlayerApp {
+    window: Option<Window>,
+    player: Option<MpvEngine>,
+    /// 给 mpv 画面的子窗口容器
+    video_host: Option<VideoHost>,
+    dll: PathBuf,
+    media: PathBuf,
+    subtitle: Option<PathBuf>,
+    mute: bool,
+    pause: bool,
+    title: String,
+    last_print: Instant,
+    last_line: String,
+    /// --start 指定的起播位置：等文件加载完再 seek
+    pending_seek: Option<f64>,
+    /// 解析出来的字幕时间轴（用于进度条刻度和当前行显示）
+    subtitles: Subtitles,
+    /// 播放列表
+    playlist: Vec<PlaylistItem>,
+    current: usize,
+    /// 当前索引在 playlist 里的下标；None 表示不在列表里（命令行直接开的）
+    /// egui 渲染器
+    gui: Option<Gui>,
+    /// 拖放进来的文件（等下一帧处理）
+    pending_drop: Vec<PathBuf>,
+    /// 界面消息（右下角浮层）
+    toast: Option<(String, Instant)>,
+    /// 窗口在全屏吗
+    fullscreen: bool,
+    /// 播放列表面板展开
+    show_playlist: bool,
+    /// 引擎描述
+    engine_desc: String,
+    /// 等文件加载完再挂上的字幕
+    pending_subtitle: Option<PathBuf>,
+    /// 工作台联动（None = 独立播放）
+    workbench: Option<workbench::Workbench>,
+    /// 工作台状态摘要，显示在顶栏
+    wb_status: String,
+    /// 工作台里的源文件名（顶栏显示用）
+    wb_source: String,
+    /// 媒体已经加载完成（sub-add 必须等这个）
+    media_loaded: bool,
+    /// 断点记忆：各片子的播放位置
+    positions: Positions,
+    /// 当前媒体的断点键（路径或 job:<id>）
+    position_key: String,
+    /// 上次存断点的时间
+    last_position_save: Instant,
+    /// 画面怎么显示
+    video_mode: VideoMode,
+    /// HUD 什么时候消失
+    hud_until: Option<Instant>,
+}
+
+/// glutin 的窗口 surface（类型别名太长，藏起来）
+type GlSurface = <WglDisplay as glutin::display::GlDisplay>::WindowSurface;
+/// glutin 的 GL 上下文
+type GlContext = <WglDisplay as glutin::display::GlDisplay>::NotCurrentContext;
+/// 当前（已绑定）的上下文
+type GlCurrent = <GlContext as glutin::context::NotCurrentGlContext>::PossiblyCurrentContext;
+
+/// GUI 相关的东西放一起，方便整体 drop
+struct Gui {
+    ctx: egui::Context,
+    egui_glow: egui_glow::EguiGlow,
+    /// GL 上下文本身。必须留着：它一掉，egui 的 painter 就没东西可画了
+    _gl: Arc<glow::Context>,
+    /// glutin 的窗口 surface
+    surface: GlSurface,
+    /// 当前上下文
+    context: GlCurrent,
+    /// 视频区（客户区坐标，物理像素）——老路子用来挪 mpv 的子窗口
+    video_rect: HostRect,
+    /// 画面落点（render API 模式）
+    video: VideoSurface,
+    /// 上一帧的视频区（点坐标）——用来算 FBO 该开多大
+    video_rect_pts: egui::Rect,
+    /// OpenGL 函数查找器：mpv 的 render API 要用，
+    /// 它必须活到 render context 销毁为止，所以放这儿不丢
+    gl_loader: Arc<GlLoader>,
+}
+
+/// OpenGL 函数指针的来源。
+///
+/// mpv 的 render API 需要一个 get_proc_address 回调，
+/// 我们把 glutin 的 WglDisplay 借出去。
+struct GlLoader {
+    display: WglDisplay,
+}
+
+impl GlLoader {
+    fn get_proc(&self, name: &str) -> *const std::ffi::c_void {
+        let c = std::ffi::CString::new(name).unwrap_or_default();
+        self.display.get_proc_address(&c)
+    }
+}
+
+/// mpv 通过它拿 OpenGL 函数指针
+unsafe extern "C" fn gl_get_proc_address(
+    ctx: *mut std::ffi::c_void,
+    name: *const std::ffi::c_char,
+) -> *mut std::ffi::c_void {
+    if ctx.is_null() || name.is_null() {
+        return std::ptr::null_mut();
+    }
+    let loader = &*(ctx as *const GlLoader);
+    let name = std::ffi::CStr::from_ptr(name);
+    loader.get_proc(name.to_str().unwrap_or("")) as *mut std::ffi::c_void
+}
+
+impl PlayerApp {
+    fn handle_key(&mut self, key: Key) {
+        let Some(p) = self.player.as_mut() else {
+            return;
+        };
+        match key {
+            Key::Named(NamedKey::Space) => {
+                let paused = p.is_paused();
+                let _ = p.set_pause(!paused);
+            }
+            Key::Named(NamedKey::ArrowLeft) => {
+                let _ = p.seek(p.position() - 5.0);
+            }
+            Key::Named(NamedKey::ArrowRight) => {
+                let _ = p.seek(p.position() + 5.0);
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                let _ = p.set_volume((p.volume() + 5.0).min(130.0));
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                let _ = p.set_volume((p.volume() - 5.0).max(0.0));
+            }
+            Key::Character(c) if c.as_str() == "m" || c.as_str() == "M" => {
+                let muted = p.is_muted();
+                let _ = p.set_mute(!muted);
+            }
+            Key::Character(c) if c.as_str() == "f" || c.as_str() == "F" => {
+                self.toggle_fullscreen();
+            }
+            Key::Character(c) if c.as_str() == "l" || c.as_str() == "L" => {
+                self.show_playlist = !self.show_playlist;
+            }
+            _ => {}
+        }
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        let Some(w) = self.window.as_ref() else {
+            return;
+        };
+        self.fullscreen = !self.fullscreen;
+        if self.fullscreen {
+            let _ = w.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+        } else {
+            let _ = w.set_fullscreen(None);
+        }
+    }
+
+    /// 打开一个文件（并挂上同名字幕）
+    fn open_media(&mut self, media: PathBuf, subtitle: Option<PathBuf>) {
+        let Some(p) = self.player.as_mut() else {
+            return;
+        };
+        // 同目录同名同扩展的字幕自动带上
+        let sub = subtitle.or_else(|| find_sibling_subtitle(&media));
+        self.media = media.clone();
+        self.subtitle = sub.clone();
+        self.subtitles = sub
+            .as_ref()
+            .map(|s| Subtitles::load(s))
+            .unwrap_or_default();
+        // 新文件还没加载完：sub-add 要等 FileLoaded
+        self.media_loaded = false;
+        // 断点键换成这个片子的
+        self.position_key = positions::media_key(&media);
+        // 注意：不要清 pending_seek —— 命令行的 --start 是在 open_media 之前设好的，
+        // 清掉它就丢了起播位置。切换文件时由 open_media 的调用方决定要不要重置。
+        if let Err(e) = p.open(&media) {
+            self.toast(format!("打开失败：{e:#}"));
+            return;
+        }
+        // 字幕要等文件加载完再挂（见 about_to_wait 里的 FileLoaded）
+        self.pending_subtitle = sub;
+        // 标题
+        if let Some(w) = self.window.as_ref() {
+            let name = media.file_name().unwrap_or_default().to_string_lossy();
+            let _ = w.set_title(&format!("subtrans 播放器 — {name}"));
+        }
+    }
+
+    /// 切到播放列表里的第 i 项
+    fn play_index(&mut self, i: usize) {
+        if i >= self.playlist.len() {
+            return;
+        }
+        self.current = i;
+        let item = self.playlist[i].clone();
+        self.open_media(item.media, item.subtitle);
+    }
+
+    /// 右下角弹个提示，3 秒后自动消失
+    fn toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    /// 工作台轮询：字幕变了就热重载，状态变了就更新顶栏
+    fn poll_workbench(&mut self) {
+        // 先把工作台对象拿出来：轮询过程中要改 self 的别的字段，
+        // 拿着 &mut self.workbench 的借用不放会撞车
+        let Some(mut wb) = self.workbench.take() else {
+            return;
+        };
+        if !wb.due() {
+            self.workbench = Some(wb);
+            return;
+        }
+        let updates = wb.poll();
+        for u in updates {
+            match u {
+                workbench::Update::SubtitleAdded(path) => {
+                    if self.media_loaded {
+                        eprintln!("工作台字幕已就绪，挂载：{}", path.display());
+                        self.attach_subtitle(&path);
+                    } else {
+                        // 文件还没加载完，sub-add 会失败——等 FileLoaded 再挂
+                        eprintln!("工作台字幕已就绪，等文件加载完再挂");
+                        self.pending_subtitle = Some(path);
+                    }
+                }
+                workbench::Update::SubtitleReloaded(path) => {
+                    // 只有之前真的挂上去了才能重载
+                    if self.media_loaded && self.subtitle.is_some() {
+                        eprintln!("工作台字幕有更新，热重载");
+                        if let Some(p) = self.player.as_mut() {
+                            if let Err(e) = p.reload_subtitle(&path) {
+                                eprintln!("热重载失败：{e:#}");
+                            }
+                        }
+                        self.subtitles = Subtitles::load(&path);
+                    }
+                }
+                workbench::Update::StateChanged => {
+                    // 具体内容在循环结束后统一刷新（状态字符串在下面格式化）
+                }
+                workbench::Update::SeekRequested(t) => {
+                    // 工作台点了某一句：跳过去
+                    if self.media_loaded {
+                        if let Some(p) = self.player.as_mut() {
+                            let _ = p.seek(t);
+                        }
+                        eprintln!("工作台跳转到 {t:.1}s");
+                        self.toast(format!("工作台跳转到 {}", hms(t)));
+                    }
+                }
+            }
+        }
+
+        // 状态摘要统一刷新：即使这一轮状态没变，句数等显示也要是最新的
+        if let Some(st) = wb.state() {
+            self.wb_source = st.source_name.clone();
+            self.wb_status = format!(
+                "{} · {} 句{}",
+                match st.status.as_str() {
+                    "running" => "转录中",
+                    "transcribed" => "待翻译",
+                    "translating" => "翻译中",
+                    "done" => "已完成",
+                    "cancelled" => "已取消",
+                    "interrupted" => "已中断",
+                    other => other,
+                },
+                st.segments,
+                if st.has_translation { " · 已翻译" } else { "" }
+            );
+        }
+        // 把播放位置报回工作台（联动的反向通道）：
+        // 网页端拿到这个位置就会把表格高亮跟着挪过来
+        if let Some(p) = self.player.as_mut() {
+            let (pos, dur, paused) = (p.position(), p.duration(), p.is_paused());
+            wb.report_playback(pos, paused, dur);
+        }
+        self.workbench = Some(wb);
+    }
+
+    /// 把字幕挂到当前播放的媒体上
+    fn attach_subtitle(&mut self, path: &Path) {
+        let Some(p) = self.player.as_mut() else {
+            return;
+        };
+        if let Err(e) = p.load_subtitle(path) {
+            eprintln!("挂字幕失败：{e:#}");
+            return;
+        }
+        // 本地字幕时间轴也更新一份，好让进度条有刻度
+        self.subtitles = Subtitles::load(path);
+        self.subtitle = Some(path.to_path_buf());
+    }
+
+    /// 该从哪儿续播（没有记录就 None）
+    fn resume_position(&self) -> Option<f64> {
+        if self.position_key.is_empty() {
+            return None;
+        }
+        self.positions.get(&self.position_key).map(|e| e.pos)
+    }
+
+    /// 定期把当前位置写进断点表
+    fn save_position(&mut self) {
+        if self.last_position_save.elapsed() < Duration::from_secs(5) {
+            return;
+        }
+        self.save_position_now();
+    }
+
+    /// 立刻把当前位置写进断点表（退出时用）
+    fn save_position_now(&mut self) {
+        self.last_position_save = Instant::now();
+        if self.position_key.is_empty() {
+            return;
+        }
+        let Some(p) = self.player.as_mut() else {
+            return;
+        };
+        let pos = p.position();
+        let dur = p.duration();
+        if pos <= 0.0 || dur <= 0.0 {
+            return;
+        }
+        let key = self.position_key.clone();
+        self.positions.set(&key, pos, dur);
+        self.positions.save();
+    }
+
+    /// render API 模式：把当前帧画进纹理，并算 HUD 该不该显示。
+    ///
+    /// 返回给界面的是「纹理 id」和「HUD 状态」。
+    fn prepare_video(
+        &mut self,
+        position: f64,
+        duration: f64,
+        volume: f64,
+        muted: bool,
+        paused: bool,
+    ) -> (Option<VideoImage>, Option<HudState>) {
+        if self.video_mode != VideoMode::RenderApi {
+            return (None, None);
+        }
+        let Some(gui) = self.gui.as_mut() else {
+            return (None, None);
+        };
+
+        // 画面区大小：上一帧的中央面板（差一帧，肉眼看不出来）
+        let rect = if gui.video_rect_pts == egui::Rect::NOTHING {
+            // 第一帧还没有布局结果，先拿整个窗口顶着
+            let size = self
+                .window
+                .as_ref()
+                .map(|w| w.inner_size())
+                .unwrap_or_default();
+            egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(size.width as f32, size.height as f32),
+            )
+        } else {
+            gui.video_rect_pts
+        };
+
+        let ppp = gui.ctx.pixels_per_point();
+        let w = (rect.width() * ppp).round() as u32;
+        let h = (rect.height() * ppp).round() as u32;
+        if w < 16 || h < 16 {
+            return (None, None);
+        }
+
+        // 尺寸变了要重建 FBO（纹理 id 保持不变，egui 那边不用改）
+        if gui
+            .video
+            .ensure_size(&gui._gl, &mut gui.egui_glow.painter, w, h)
+            .is_err()
+        {
+            return (None, None);
+        }
+
+        // 让 mpv 把当前帧画进 FBO
+        let fbo = gui.video.fbo();
+        if let Some(p) = self.player.as_mut() {
+            p.render_into(&fbo);
+        }
+
+        let Some(texture_id) = gui.video.texture_id() else {
+            return (None, None);
+        };
+
+        // ---- HUD：鼠标在画面上就显示，离开后 2.5 秒再消失 ----
+        let pointer = gui.ctx.pointer_latest_pos();
+        let hovering = pointer.map(|p| rect.contains(p)).unwrap_or(false);
+        if hovering {
+            self.hud_until = Some(Instant::now() + Duration::from_millis(2500));
+        }
+        let visible = hovering
+            || self
+                .hud_until
+                .map(|t| Instant::now() < t)
+                .unwrap_or(false);
+
+        (
+            Some(VideoImage { texture_id }),
+            Some(HudState {
+                visible,
+                position,
+                duration,
+                volume,
+                muted,
+                paused,
+            }),
+        )
+    }
+
+    /// 拖放进来的文件：视频进播放列表，字幕跟着视频走
+    fn handle_dropped(&mut self, files: &[PathBuf]) {
+        let mut added = 0;
+        for f in files {
+            match classify_media(f) {
+                MediaKind::Video => {
+                    let sub = find_sibling_subtitle(f);
+                    self.playlist.push(PlaylistItem {
+                        media: f.clone(),
+                        subtitle: sub,
+                    });
+                    added += 1;
+                }
+                MediaKind::Subtitle => {
+                    // 单独拖进来的字幕：挂到当前播放的文件上
+                    if let Some(p) = self.player.as_mut() {
+                        match p.load_subtitle(f) {
+                            Ok(()) => {
+                                self.subtitle = Some(f.clone());
+                                self.subtitles = Subtitles::load(f);
+                                let n = self.subtitles.cues.len();
+                                self.toast(format!("已载入字幕（{n} 句）"));
+                            }
+                            Err(e) => self.toast(format!("字幕加载失败：{e:#}")),
+                        }
+                    }
+                }
+                MediaKind::Other => {}
+            }
+        }
+        if added > 0 {
+            // 拖进来的第一个直接播
+            let idx = self.playlist.len() - added;
+            self.play_index(idx);
+            self.toast(format!("已加入 {added} 个文件"));
+        }
+    }
+
+    /// 画一帧 UI，并处理交互
+    fn draw_ui(&mut self) {
+        if self.gui.is_none() || self.window.is_none() {
+            return;
+        }
+
+        // 收集状态
+        let (position, duration, volume, muted, paused) = match self.player.as_mut() {
+            Some(p) => (
+                p.position(),
+                p.duration(),
+                p.volume(),
+                p.is_muted(),
+                p.is_paused(),
+            ),
+            None => (0.0, 0.0, 100.0, false, true),
+        };
+        let current_line = self
+            .subtitles
+            .cue_at(position)
+            .map(|c| c.text.replace('\n', "  "));
+        // 工作台模式显示源文件名；独立模式显示本地文件名
+        let media_name = if self.workbench.is_some() {
+            if self.wb_source.is_empty() {
+                "工作台".to_string()
+            } else {
+                self.wb_source.clone()
+            }
+        } else {
+            self.media
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string()
+        };
+        let toast = self
+            .toast
+            .as_ref()
+            .filter(|(_, t)| t.elapsed() < Duration::from_secs(3))
+            .map(|(m, _)| m.clone());
+        let playlist: Vec<(String, bool)> = self
+            .playlist
+            .iter()
+            .enumerate()
+            .map(|(i, it)| {
+                (
+                    it.media
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string(),
+                    i == self.current,
+                )
+            })
+            .collect();
+        let playlist_subs: Vec<Option<String>> = self
+            .playlist
+            .iter()
+            .map(|it| {
+                it.subtitle
+                    .as_ref()
+                    .map(|s| s.display().to_string())
+            })
+            .collect();
+        let tick_positions: Vec<f64> =
+            self.subtitles.cues.iter().map(|c| c.start).collect();
+
+        // ---- render API 模式：先把画面画进纹理，再让 egui 贴上去 ----
+        // 顺序很重要：egui 采样的是纹理，纹理里得已经有画面。
+        let (video_img, hud) = self.prepare_video(position, duration, volume, muted, paused);
+
+        let st = UiState {
+            media_name,
+            engine_desc: self.engine_desc.clone(),
+            subtitle_cues: self.subtitles.cues.len(),
+            position,
+            duration,
+            volume,
+            muted,
+            paused,
+            fullscreen: self.fullscreen,
+            show_playlist: self.show_playlist,
+            current_line,
+            playlist,
+            playlist_subs,
+            tick_positions,
+            toast,
+            workbench_status: if self.workbench.is_some() {
+                Some(self.wb_status.clone())
+            } else {
+                None
+            },
+            video: video_img,
+            hud,
+        };
+
+        // 画 UI，拿到交互动作和视频区矩形
+        // egui_glow.run 负责：取原始输入 -> 跑 UI -> 收集绘制指令
+        let mut actions: Vec<UiAction> = Vec::new();
+        let mut video_rect_pts = egui::Rect::NOTHING;
+        {
+            let window = self.window.as_ref().unwrap();
+            let gui = self.gui.as_mut().unwrap();
+            let st = &st;
+            gui.egui_glow.run(window, |ui| {
+                let (acts, rect) = ui::draw(ui, st);
+                actions.extend(acts);
+                video_rect_pts = rect;
+            });
+        }
+
+        // 处理交互
+        for act in actions {
+            match act {
+                UiAction::TogglePlay => {
+                    if let Some(p) = self.player.as_mut() {
+                        let _ = p.set_pause(!p.is_paused());
+                    }
+                }
+                UiAction::Seek(t) => {
+                    if let Some(p) = self.player.as_mut() {
+                        let _ = p.seek(t);
+                    }
+                }
+                UiAction::SetVolume(v) => {
+                    if let Some(p) = self.player.as_mut() {
+                        let _ = p.set_volume(v);
+                        if v > 0.0 && p.is_muted() {
+                            let _ = p.set_mute(false);
+                        }
+                    }
+                }
+                UiAction::ToggleMute => {
+                    if let Some(p) = self.player.as_mut() {
+                        let _ = p.set_mute(!p.is_muted());
+                    }
+                }
+                UiAction::ToggleFullscreen => self.toggle_fullscreen(),
+                UiAction::TogglePlaylist => self.show_playlist = !self.show_playlist,
+                UiAction::PlayIndex(i) => self.play_index(i),
+            }
+        }
+
+        // 视频区矩形换算成客户区物理像素，挪 mpv 的子窗口（老路子）
+        let ppp = self
+            .gui
+            .as_ref()
+            .map(|g| g.ctx.pixels_per_point())
+            .unwrap_or(1.0);
+        let rect = HostRect {
+            x: (video_rect_pts.min.x * ppp).round() as i32,
+            y: (video_rect_pts.min.y * ppp).round() as i32,
+            w: (video_rect_pts.width() * ppp).round() as i32,
+            h: (video_rect_pts.height() * ppp).round() as i32,
+        };
+        // 下限保护：尺寸非法时别去动 mpv 的子窗口。
+        // （展开/收起播放列表时矩形会瞬间变小，mpv 拿到 0 或负尺寸会出问题）
+        if self.video_mode == VideoMode::Legacy && rect.w >= 16 && rect.h >= 16 {
+            if let Some(host) = self.video_host.as_ref() {
+                if rect != self.gui.as_ref().unwrap().video_rect {
+                    host.set_rect(rect);
+                    self.gui.as_mut().unwrap().video_rect = rect;
+                }
+            }
+        }
+
+        // 记下这一帧的视频区：下一帧的 FBO 按它开多大
+        if let Some(gui) = self.gui.as_mut() {
+            gui.video_rect_pts = video_rect_pts;
+        }
+
+        // 画到屏幕上
+        let window = self.window.as_ref().unwrap();
+        let gui = self.gui.as_mut().unwrap();
+        gui.egui_glow.paint(window);
+        {
+            use glutin::surface::GlSurface;
+            let _ = gui.surface.swap_buffers(&gui.context);
+        }
+    }
+}
+
+/// 拖进来的文件属于哪一类
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaKind {
+    Video,
+    Subtitle,
+    Other,
+}
+
+/// 按扩展名判断文件类型
+fn classify_media(path: &Path) -> MediaKind {
+    match ext_of(path).as_str() {
+        "mp4" | "mkv" | "avi" | "mov" | "flv" | "webm" | "m4v" | "wmv" | "ts" | "mpg" | "mpeg"
+        | "m2ts" | "rmvb" | "3gp" => MediaKind::Video,
+        "ass" | "ssa" | "srt" | "vtt" => MediaKind::Subtitle,
+        _ => MediaKind::Other,
+    }
+}
+
+/// 同目录找同名字幕（.ass/.srt）
+fn find_sibling_subtitle(media: &Path) -> Option<PathBuf> {    let stem = media.file_stem()?;
+    let dir = media.parent()?;
+    // ASS 优先（港片双语样式在那儿）
+    for ext in ["ass", "srt", "ssa"] {
+        let p = dir.join(format!("{}.{}", stem.to_string_lossy(), ext));
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+impl ApplicationHandler for PlayerApp {
+    fn resumed(&mut self, elwt: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title(self.title.clone())
+            .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 800.0));
+        // 注：winit 0.30 的文件拖放是默认开启的，没有 with_drag_and_drop 这个选项
+        let window = match elwt.create_window(attrs) {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("创建窗口失败：{e}");
+                elwt.exit();
+                return;
+            }
+        };
+
+        // 窗口句柄：取 Win32 的 HWND
+        let handle = match window.window_handle() {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("拿不到窗口句柄：{e:?}");
+                elwt.exit();
+                return;
+            }
+        };
+        let hwnd = match handle.as_ref() {
+            RawWindowHandle::Win32(h) => h.hwnd.get() as *mut std::ffi::c_void,
+            _ => {
+                eprintln!("这个版本只支持 Windows");
+                elwt.exit();
+                return;
+            }
+        };
+
+        // ---- 建 OpenGL 上下文（egui 用）----
+        let gui = match create_gui(elwt, &window) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("初始化 OpenGL 失败：{e:#}");
+                elwt.exit();
+                return;
+            }
+        };
+
+        // ---- 建 mpv 引擎 ----
+        // 两种画面方案：
+        // - render API：画面画进我们自己的纹理，UI 能叠在画面上（悬浮 HUD）
+        // - 老路子：mpv 自己开子窗口，UI 只能在窗口上分带
+        let player = match self.video_mode {
+            VideoMode::RenderApi => {
+                let loader_ptr = Arc::as_ptr(&gui.gl_loader) as *mut std::ffi::c_void;
+                match MpvEngine::new_render_api(&self.dll, gl_get_proc_address, loader_ptr) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("初始化 mpv render API 失败：{e:#}");
+                        elwt.exit();
+                        return;
+                    }
+                }
+            }
+            VideoMode::Legacy => {
+                // ---- 建 mpv 的画面容器（子窗口）----
+                let video_host = match VideoHost::new(hwnd) {
+                    Some(v) => v,
+                    None => {
+                        eprintln!("创建视频容器窗口失败");
+                        elwt.exit();
+                        return;
+                    }
+                };
+                let p = match MpvEngine::new(&self.dll, video_host.hwnd()) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("初始化 mpv 失败：{e:#}");
+                        elwt.exit();
+                        return;
+                    }
+                };
+                self.video_host = Some(video_host);
+                p
+            }
+        };
+        self.engine_desc = player.describe();
+        println!("{}", self.engine_desc);
+
+        // 先加载一次命令行给的媒体
+        self.player = Some(player);
+        self.window = Some(window);
+        self.gui = Some(gui);
+
+        // ---- 工作台模式：视频直接拉后端的流式媒体，字幕靠轮询 ----
+        if let Some(wb) = self.workbench.as_ref() {
+            let url = wb.media_url();
+            eprintln!("工作台模式：视频 {url}");
+            if let Some(p) = self.player.as_mut() {
+                if let Err(e) = p.open_url(&url) {
+                    eprintln!("加载工作台视频失败：{e:#}");
+                    elwt.exit();
+                    return;
+                }
+            }
+            self.media = PathBuf::from(url);
+            self.title = format!("subtrans 播放器 — 工作台 {}", wb.job_id());
+            // 工作台任务的断点按任务 id 记
+            self.position_key = positions::job_key(wb.job_id());
+            if let Some(w) = self.window.as_ref() {
+                let _ = w.set_title(&self.title);
+            }
+        } else {
+            // 走统一入口，字幕才会被安排上
+            // 命令行给的文件也进播放列表，这样列表里能看到它、能切回去
+            let media = self.media.clone();
+            let sub = self.subtitle.clone();
+            self.playlist.push(PlaylistItem {
+                media: media.clone(),
+                subtitle: sub.clone(),
+            });
+            self.current = 0;
+            self.open_media(media, sub);
+        }
+
+        if self.mute {
+            if let Some(p) = self.player.as_mut() {
+                let _ = p.set_mute(true);
+            }
+        }
+        if self.pause {
+            if let Some(p) = self.player.as_mut() {
+                let _ = p.set_pause(true);
+            }
+        }
+    }
+
+    fn window_event(&mut self, elwt: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        // egui 的输入先吃一遍；它说需要重绘就记下来
+        let mut needs_repaint = false;
+        if let Some(g) = self.gui.as_mut() {
+            if let Some(w) = self.window.as_ref() {
+                needs_repaint = g.egui_glow.on_window_event(w, &event).repaint;
+            }
+        }
+        if needs_repaint {
+            if let Some(g) = self.gui.as_ref() {
+                g.ctx.request_repaint();
+            }
+        }
+        match event {
+            WindowEvent::CloseRequested => {
+                self.player.take();
+                elwt.exit();
+            }
+            WindowEvent::Resized(size) => {
+                // 尺寸变了，GL surface 要跟上
+                if let Some(g) = self.gui.as_mut() {
+                    use glutin::surface::GlSurface;
+                    let w = std::num::NonZeroU32::new(size.width.max(1)).unwrap();
+                    let h = std::num::NonZeroU32::new(size.height.max(1)).unwrap();
+                    g.surface.resize(&g.context, w, h);
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state != ElementState::Pressed || event.repeat {
+                    return;
+                }
+                // egui 想要焦点时不抢快捷键（比如正在输入框里打字）
+                if let Some(g) = self.gui.as_ref() {
+                    if g.ctx.egui_wants_keyboard_input() {
+                        return;
+                    }
+                }
+                self.handle_key(event.logical_key);
+            }
+            WindowEvent::DroppedFile(path) => {
+                self.pending_drop.push(path);
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, elwt: &ActiveEventLoop) {
+        // ---- 处理拖放 ----
+        if !self.pending_drop.is_empty() {
+            let files: Vec<PathBuf> = std::mem::take(&mut self.pending_drop);
+            self.handle_dropped(&files);
+        }
+
+        // ---- 工作台轮询：字幕热重载 + 状态更新 ----
+        self.poll_workbench();
+
+        // ---- 断点记忆：定期存一下当前位置 ----
+        self.save_position();
+
+        // ---- 取 mpv 事件 ----
+        let events = match self.player.as_mut() {
+            Some(p) => p.poll(),
+            None => Vec::new(),
+        };
+        for ev in events {
+            match ev {
+                EngineEvent::FileLoaded => {
+                    eprintln!("文件已加载，开始播放");
+                    self.media_loaded = true;
+                    // 字幕和跳转都得等文件真正加载完再做
+                    if let Some(sub) = self.pending_subtitle.take() {
+                        eprintln!("外挂字幕：{}", sub.display());
+                        self.attach_subtitle(&sub);
+                        let n = self.subtitles.cues.len();
+                        self.toast(format!("已载入字幕（{n} 句）"));
+                    }
+                    if let Some(t) = self.pending_seek.take() {
+                        if let Some(p) = self.player.as_mut() {
+                            let _ = p.seek(t);
+                            eprintln!("跳到 {t:.1}s");
+                        }
+                    } else if let Some(e) = self.resume_position() {
+                        // 断点续播：上次看到哪儿，这次接着看
+                        if let Some(p) = self.player.as_mut() {
+                            let _ = p.seek(e);
+                        }
+                        eprintln!("断点续播：{:.1}s", e);
+                        self.toast(format!("已续播到 {}", hms(e)));
+                    }
+                }
+                EngineEvent::EndFile => {
+                    eprintln!("播放结束");
+                    // 看完了就把断点删掉，下次从头开始
+                    if !self.position_key.is_empty() {
+                        let key = self.position_key.clone();
+                        self.positions.forget(&key);
+                        self.positions.save();
+                    }
+                }
+                EngineEvent::Idle => {}
+                EngineEvent::Error(msg) => eprintln!("引擎错误：{msg}"),
+            }
+        }
+
+        // ---- 画 UI ----
+        self.draw_ui();
+
+        // ---- 状态行 ----
+        if let Some(p) = self.player.as_mut() {
+            if self.last_print.elapsed() >= Duration::from_secs(1) {
+                self.last_print = Instant::now();
+                let line = format!(
+                    "  {} / {}  vol {:.0}  {}",
+                    hms(p.position()),
+                    hms(p.duration()),
+                    p.volume(),
+                    if p.is_paused() { "暂停" } else { "播放中" }
+                );
+                if line != self.last_line {
+                    self.last_line = line.clone();
+                    eprintln!("{line}");
+                }
+            }
+        }
+
+        elwt.set_control_flow(ControlFlow::WaitUntil(
+            Instant::now() + Duration::from_millis(33),
+        ));
+    }
+
+    fn exiting(&mut self, _elwt: &ActiveEventLoop) {
+        // 退出前把当前位置存下来（下次好续播）
+        self.save_position_now();
+        self.player.take();
+        if let Some(g) = self.gui.as_mut() {
+            g.egui_glow.destroy();
+        }
+    }
+}
+
+/// 建 OpenGL 上下文 + egui 渲染器
+fn create_gui(elwt: &ActiveEventLoop, window: &Window) -> Result<Gui> {
+    use glutin::config::ConfigTemplateBuilder;
+    use glutin::context::NotCurrentGlContext;
+    use glutin::display::GlDisplay;
+    use glutin::surface::{SurfaceAttributesBuilder, WindowSurface};
+
+    // glutin 0.32 全部走 trait：Display -> Config -> Context -> Surface
+    let raw_display = elwt
+        .display_handle()
+        .map_err(|e| anyhow!("拿不到 display handle：{e:?}"))?
+        .as_raw();
+    let raw_window = window.window_handle()?.as_raw();
+    // 安全：两个 handle 都由 winit 持有，生命周期覆盖整个事件循环
+    let display = unsafe { WglDisplay::new(raw_display, Some(raw_window)) }?;
+    // display 要活到 render context 销毁（mpv 的 get_proc_address 回调要用它），
+    // 所以放进 Arc 里，后面交给 Gui 持有
+    let loader = Arc::new(GlLoader { display });
+
+    // 找 OpenGL 配置。
+    // 关键：必须带上 compatible_with_native_window，
+    // 否则 glutin 拿到的像素格式和这个窗口对不上，SetPixelFormat 会失败
+    // （报 ERROR_INVALID_PIXEL_FORMAT）。
+    let mut configs: Vec<_> = {
+        let template = ConfigTemplateBuilder::new()
+            .with_alpha_size(8)
+            .with_depth_size(24)
+            .compatible_with_native_window(raw_window)
+            .build();
+        unsafe { loader.display.find_configs(template)? }
+            .collect()
+    };
+    if configs.is_empty() {
+        // 退一步：不要 alpha 也不要 depth
+        let template = ConfigTemplateBuilder::new()
+            .compatible_with_native_window(raw_window)
+            .build();
+        configs = unsafe { loader.display.find_configs(template)? }.collect();
+    }
+    let config = configs
+        .first()
+        .ok_or_else(|| anyhow!("找不到可用的 OpenGL 配置"))?;
+
+    // 上下文属性里带上窗口句柄：让 glutin 用窗口自己的 HDC 建上下文
+    // （不传的话会用 config 的临时 HDC，后面再设像素格式就会失败）
+    let attrs = glutin::context::ContextAttributesBuilder::new()
+        .build(Some(raw_window));
+    let not_current = unsafe { loader.display.create_context(&config, &attrs)? };
+    eprintln!("GL: 上下文已创建");
+
+    let size = window.inner_size();
+    let w = std::num::NonZeroU32::new(size.width.max(1)).unwrap();
+    let h = std::num::NonZeroU32::new(size.height.max(1)).unwrap();
+    let surface_attrs = SurfaceAttributesBuilder::<WindowSurface>::new().build(raw_window, w, h);
+    let surface = unsafe { loader.display.create_window_surface(&config, &surface_attrs)? };
+    eprintln!("GL: surface 已创建");
+    let current = not_current.make_current(&surface)?;
+    eprintln!("GL: 上下文已绑定");
+
+    // 安全：函数指针来自 glutin 加载的 opengl32.dll，进程存活期间一直有效
+    let loader_for_gl = loader.clone();
+    let gl = Arc::new(unsafe {
+        glow::Context::from_loader_function(move |s| loader_for_gl.get_proc(s))
+    });
+
+    let native_pixels_per_point = window.scale_factor() as f32;
+    let egui_glow = egui_glow::EguiGlow::new(
+        elwt,
+        gl.clone(),
+        None,
+        Some(native_pixels_per_point),
+        true,
+    );
+
+    // 中文字体：egui 自带的没有中文
+    let ctx = egui_glow.egui_ctx.clone();
+    match fonts::install_cjk(&ctx) {
+        Some(p) => eprintln!("界面字体：{p}"),
+        None => eprintln!("警告：没找到系统中文字体，界面中文可能显示为方框"),
+    }
+
+    Ok(Gui {
+        ctx,
+        egui_glow,
+        _gl: gl,
+        surface,
+        context: current,
+        video_rect: HostRect {
+            x: 0,
+            y: 0,
+            w: 16,
+            h: 16,
+        },
+        video: VideoSurface::new(),
+        video_rect_pts: egui::Rect::NOTHING,
+        gl_loader: loader,
+    })
+}
+
+/// 把秒数格式化成 时:分:秒
+pub fn hms(sec: f64) -> String {
+    if !sec.is_finite() || sec < 0.0 {
+        return "00:00".to_string();
+    }
+    let s = sec as u64;
+    format!("{:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+}
+
+/// 文件后缀（小写）
+pub fn ext_of(p: &Path) -> String {
+    p.extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+}
+
+fn main() -> Result<()> {
+    // 崩溃时把位置打出来，别只留一个静默退出
+    std::panic::set_hook(Box::new(|info| {
+        eprintln!("panic: {info}");
+        eprintln!("位置: {:?}", std::backtrace::Backtrace::force_capture());
+    }));
+
+    let args = match parse_args() {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            print!("{}", usage());
+            return Ok(());
+        }
+        Err(e) => {
+            eprintln!("参数错误：{e}\n\n{}", usage());
+            std::process::exit(2);
+        }
+    };
+    if args.workbench.is_none() && !args.media.exists() {
+        return Err(anyhow!("文件不存在：{}", args.media.display()));
+    }
+
+    let dll = mpv::find_dll()?;
+    eprintln!("libmpv: {}", dll.display());
+    eprintln!(
+        "参数：媒体={} 字幕={:?} 静音={} 起播={:?}",
+        args.media.display(),
+        args.subtitle.as_ref().map(|p| p.display().to_string()),
+        args.mute,
+        args.start
+    );
+
+    // 工作台模式：连上本机后端，后面靠轮询跟着转录进度跑
+    let (workbench, wb_status) = match args.workbench.as_deref() {
+        Some(job_id) => {
+            let ep = http::Endpoint::parse(&args.workbench_url)
+                .map_err(|e| anyhow!("工作台地址不对：{e}"))?;
+            eprintln!("工作台：{} @ {}:{}", job_id, ep.host, ep.port);
+            (
+                Some(workbench::Workbench::new(ep, job_id)),
+                "等待工作台…".to_string(),
+            )
+        }
+        None => (None, String::new()),
+    };
+
+    // 字幕先解析好，进度条刻度和当前行显示都要用
+    let subtitles = args
+        .subtitle
+        .as_ref()
+        .map(|s| Subtitles::load(s))
+        .unwrap_or_default();
+
+    let event_loop = EventLoop::new()?;
+    let mut app = PlayerApp {
+        window: None,
+        player: None,
+        video_host: None,
+        dll,
+        media: args.media.clone(),
+        subtitle: args.subtitle.clone(),
+        mute: args.mute,
+        pause: args.pause,
+        title: format!(
+            "subtrans 播放器 — {}",
+            args.media.file_name().unwrap_or_default().to_string_lossy()
+        ),
+        last_print: Instant::now(),
+        last_line: String::new(),
+        pending_seek: args.start,
+        subtitles,
+        playlist: Vec::new(),
+        current: 0,
+        gui: None,
+        pending_drop: Vec::new(),
+        toast: None,
+        fullscreen: false,
+        show_playlist: false,
+        engine_desc: String::new(),
+        pending_subtitle: None,
+        workbench,
+        wb_status,
+        wb_source: String::new(),
+        media_loaded: false,
+        positions: Positions::load_default(),
+        position_key: String::new(),
+        last_position_save: Instant::now(),
+        video_mode: args.video_mode,
+        hud_until: None,
+    };
+    event_loop.run_app(&mut app).map_err(|e| anyhow!("事件循环退出：{e}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_dropped_files() {
+        assert_eq!(classify_media(Path::new("a.mp4")), MediaKind::Video);
+        assert_eq!(classify_media(Path::new("a.MKV")), MediaKind::Video);
+        assert_eq!(classify_media(Path::new("a.ass")), MediaKind::Subtitle);
+        assert_eq!(classify_media(Path::new("a.srt")), MediaKind::Subtitle);
+        assert_eq!(classify_media(Path::new("a.txt")), MediaKind::Other);
+        assert_eq!(classify_media(Path::new("noext")), MediaKind::Other);
+    }
+
+    #[test]
+    fn hms_formats_time() {
+        assert_eq!(hms(0.0), "00:00:00");
+        assert_eq!(hms(378.0), "00:06:18");
+        assert_eq!(hms(8268.0), "02:17:48");
+        assert_eq!(hms(-1.0), "00:00");
+    }
+}

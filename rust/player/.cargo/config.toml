@@ -1,0 +1,12 @@
+# 本项目走 tuna 的 crates.io 稀疏索引。
+#
+# 原因：全局配置把 crates-io 指向 rsproxy.cn，它的下载节点当前一直 504；
+# tuna 的稀疏索引可用，而且它的 config.json 把下载指向官方 static.crates.io
+# （实测直连 200），两边都通。
+#
+# 只在项目内覆盖，不动全局 ~/.cargo/config.toml。
+[source.crates-io]
+replace-with = "tuna-sparse"
+
+[source.tuna-sparse]
+registry = "sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"

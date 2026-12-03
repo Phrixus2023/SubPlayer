@@ -1,0 +1,321 @@
+//! 播放引擎抽象。
+//!
+//! 把「播放器」和具体内核隔开：现在只有 libmpv 一个实现，
+//! 以后要换 libVLC / FFmpeg，只需再加一个实现，上层 UI 一行不用改。
+//!
+//! trait 的方法比 M0 用到的多，是给 M1 的界面（拖放、播放列表、进度条）预留的。
+#![allow(dead_code)]
+
+use anyhow::{anyhow, Result};
+use std::path::Path;
+
+use crate::mpv::{self, Mpv};
+
+/// 画面往哪儿显示。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoTarget {
+    /// 老路子：mpv 自己开一个子窗口（`wid`），画面是独立 HWND
+    ChildWindow(*mut std::ffi::c_void),
+    /// 新路子：render API，画面画进我们给的 FBO，UI 可以叠在画面上
+    RenderApi,
+}
+
+/// 引擎向上层汇报的事件。
+#[derive(Debug, Clone)]
+pub enum EngineEvent {
+    /// 文件已加载（可以开始显示了）
+    FileLoaded,
+    /// 播放到文件末尾
+    EndFile,
+    /// 空闲（没在播）
+    Idle,
+    /// 出错了
+    Error(String),
+}
+
+pub trait Engine {
+    fn open(&mut self, path: &Path) -> Result<()>;
+    /// 打开一个网络地址（http://…）——工作台模式用
+    fn open_url(&mut self, url: &str) -> Result<()>;
+    fn play(&mut self) -> Result<()>;
+    fn pause(&mut self) -> Result<()>;
+    fn set_pause(&mut self, paused: bool) -> Result<()>;
+    fn is_paused(&self) -> bool;
+    fn seek(&mut self, secs: f64) -> Result<()>;
+    /// 当前位置（秒）
+    fn position(&self) -> f64;
+    /// 总时长（秒）
+    fn duration(&self) -> f64;
+    fn set_volume(&mut self, v: f64) -> Result<()>;
+    fn volume(&self) -> f64;
+    fn set_mute(&mut self, muted: bool) -> Result<()>;
+    fn is_muted(&self) -> bool;
+    /// 加载外挂字幕（ASS/SRT）
+    fn load_subtitle(&mut self, path: &Path) -> Result<()>;
+    /// 热重载外挂字幕：字幕内容变了就地替换，不打断播放
+    fn reload_subtitle(&mut self, path: &Path) -> Result<()>;
+    /// 把当前帧画进 FBO（render API 模式用）
+    fn render_into(&mut self, fbo: &mpv::render::MpvOpenGlFbo);
+    /// 取走积压的事件
+    fn poll(&mut self) -> Vec<EngineEvent>;
+    /// 引擎的描述信息（版本等），给界面显示用
+    fn describe(&self) -> String;
+}
+
+/// libmpv 实现。
+pub struct MpvEngine {
+    mpv: Mpv,
+    events: Vec<EngineEvent>,
+    /// render API 模式的渲染上下文
+    render: Option<mpv::render::RenderContext>,
+}
+
+impl MpvEngine {
+    /// `hwnd` 是窗口句柄：mpv 用它把画面画到我们的窗口里。
+    pub fn new(dll: &Path, hwnd: *mut std::ffi::c_void) -> Result<MpvEngine> {
+        let mpv = Mpv::load(dll)?;
+        // 这些选项必须在 mpv_initialize 之前设
+        mpv.set_option("wid", &format!("{}", hwnd as usize))?;
+        mpv.set_option("force-window", "yes")?; // 用 wid 时必须显式开窗
+        mpv.set_option("config", "no")?; // M0 先用固定配置，不读用户 mpv.conf
+        mpv.set_option("hwdec", "auto-safe")?;
+        mpv.set_option("keep-open", "yes")?;
+        // OSD 关掉：时间/进度由我们自己的 egui 界面显示，
+        // mpv 的 OSD 会叠在画面左上角，和我们的 UI 打架
+        mpv.set_option("osd-level", "0")?;
+        // 画面填满容器：容器尺寸由 egui 布局决定，比例不对就裁掉，
+        // 不要留黑边（视频本身的比例我们按 ASS 的样式在字幕上处理）
+        mpv.set_option("keepaspect", "no")?;
+        mpv.set_option("audio-display", "no")?;
+        mpv.set_option("input-default-bindings", "no")?; // 按键我们自己处理
+        // 调试日志：SUBT_MPV_LOG=路径
+        if let Ok(p) = std::env::var("SUBT_MPV_LOG") {
+            let _ = mpv.set_option("log-file", &p);
+        }
+        mpv.initialize()?;
+        Ok(MpvEngine {
+            mpv,
+            events: Vec::new(),
+            render: None,
+        })
+    }
+
+    /// render API 模式：不设 `wid`，画面由我们自己画。
+    ///
+    /// `get_proc_address` 把 OpenGL 函数指针交给 mpv——mpv 不自己加载 GL 库，
+    /// 用的是我们这个上下文（这样画面和 egui 能在同一个 GL 上下文里画）。
+    pub fn new_render_api(
+        dll: &Path,
+        get_proc_address: unsafe extern "C" fn(
+            *mut std::ffi::c_void,
+            *const std::ffi::c_char,
+        ) -> *mut std::ffi::c_void,
+        proc_ctx: *mut std::ffi::c_void,
+    ) -> Result<MpvEngine> {
+        let mpv = Mpv::load(dll)?;
+        mpv.set_option("config", "no")?;
+        mpv.set_option("hwdec", "auto-safe")?;
+        mpv.set_option("keep-open", "yes")?;
+        mpv.set_option("osd-level", "0")?;
+        mpv.set_option("audio-display", "no")?;
+        mpv.set_option("input-default-bindings", "no")?;
+        // render API 只能用 libmpv 这个视频输出
+        mpv.set_option("vo", "libmpv")?;
+        if let Ok(p) = std::env::var("SUBT_MPV_LOG") {
+            let _ = mpv.set_option("log-file", &p);
+        }
+        mpv.initialize()?;
+
+        // render context 必须在开始播放之前建好，
+        // 否则 mpv 会退回到「自己开窗口」的老路子
+        let api = mpv.render_api();
+        let render = mpv::render::RenderContext::new(
+            api.render_context_create,
+            api.render_context_set_update_callback,
+            api.render_context_update,
+            api.render_context_free,
+            mpv.handle(),
+            get_proc_address,
+            proc_ctx,
+        )?;
+
+        Ok(MpvEngine {
+            mpv,
+            events: Vec::new(),
+            render: Some(render),
+        })
+    }
+}
+
+impl Engine for MpvEngine {
+    fn open(&mut self, path: &Path) -> Result<()> {
+        let p = path.to_string_lossy().to_string();
+        self.mpv.command(&["loadfile", &p, "replace"])?;
+        Ok(())
+    }
+
+    fn open_url(&mut self, url: &str) -> Result<()> {
+        // mpv 自己会发 HTTP Range 请求，后端 FileResponse 支持 206，
+        // 所以拖进度条精确跳转也没问题。
+        self.mpv.command(&["loadfile", url, "replace"])?;
+        Ok(())
+    }
+
+    fn play(&mut self) -> Result<()> {
+        self.mpv.set_flag("pause", false)
+    }
+
+    fn pause(&mut self) -> Result<()> {
+        self.mpv.set_flag("pause", true)
+    }
+
+    fn set_pause(&mut self, paused: bool) -> Result<()> {
+        self.mpv.set_flag("pause", paused)
+    }
+
+    fn is_paused(&self) -> bool {
+        self.mpv.get_flag("pause").unwrap_or(true)
+    }
+
+    fn seek(&mut self, secs: f64) -> Result<()> {
+        self.mpv.command(&["seek", &format!("{secs}"), "absolute"])
+    }
+
+    fn position(&self) -> f64 {
+        self.mpv.get_double("time-pos").unwrap_or(0.0)
+    }
+
+    fn duration(&self) -> f64 {
+        self.mpv.get_double("duration").unwrap_or(0.0)
+    }
+
+    fn set_volume(&mut self, v: f64) -> Result<()> {
+        self.mpv.set_double("volume", v)
+    }
+
+    fn volume(&self) -> f64 {
+        self.mpv.get_double("volume").unwrap_or(100.0)
+    }
+
+    fn set_mute(&mut self, muted: bool) -> Result<()> {
+        self.mpv.set_flag("mute", muted)
+    }
+
+    fn is_muted(&self) -> bool {
+        self.mpv.get_flag("mute").unwrap_or(false)
+    }
+
+    fn load_subtitle(&mut self, path: &Path) -> Result<()> {
+        let p = path.to_string_lossy().to_string();
+        // sub-add：外挂字幕；track 为 no 表示不自动选中
+        self.mpv.command(&["sub-add", &p, "select"])?;
+        Ok(())
+    }
+
+    fn reload_subtitle(&mut self, path: &Path) -> Result<()> {
+        let p = path.to_string_lossy().to_string();
+        // mpv 的 sub-reload 带路径时，要求路径和当初 sub-add 的那个**完全一致**，
+        // 对不上就回 invalid parameter（Windows 上 mpv 存的是规范化过的路径，
+        // 原始的 C:\... 往往对不上）。所以依次试三种写法：
+        //   ① 原路径  ② file:// URL  ③ 不带参数
+        // 不带参数时 mpv 的语义是「重载第一条外挂字幕轨」——工作台模式下就那一条。
+        let url = path_to_file_url(path);
+        let mut last: Option<anyhow::Error> = None;
+        for args in [
+            vec!["sub-reload", p.as_str()],
+            vec!["sub-reload", url.as_str()],
+            vec!["sub-reload"],
+        ] {
+            match self.mpv.command(&args) {
+                Ok(()) => return Ok(()),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| anyhow!("sub-reload 失败")))
+    }
+
+    /// 把当前帧画进 FBO。
+    ///
+    /// 只有 render API 模式才有画面可画；老路子画面在 mpv 自己的窗口里。
+    fn render_into(&mut self, fbo: &mpv::render::MpvOpenGlFbo) {
+        let Some(render) = self.render.as_ref() else {
+            return;
+        };
+        // mpv 文档要求：每次更新回调之后都要调一次 update
+        render.update();
+        // 每帧都画，不要只画「新帧」：
+        // 窗口大小变了要重建 FBO，重建后 mpv 手里没有新帧，
+        // 不主动画一次的话新 FBO 会一直是黑的。
+        let api = self.mpv.render_api();
+        // 不用 mpv 的 flip_y：实测 mpv 画进 FBO 时 v=0 就是图像顶端，
+        // 正好和 egui 的贴图方向一致；再翻一次反而倒了
+        render.render(api.render_context_render, *fbo, true, false);
+    }
+
+    fn poll(&mut self) -> Vec<EngineEvent> {
+        use mpv::ffi::*;
+        while let Some(ev) = self.mpv.poll_event() {
+            match ev.event_id {
+                MPV_EVENT_FILE_LOADED => self.events.push(EngineEvent::FileLoaded),
+                MPV_EVENT_END_FILE => self.events.push(EngineEvent::EndFile),
+                MPV_EVENT_IDLE => self.events.push(EngineEvent::Idle),
+                MPV_EVENT_LOG_MESSAGE => {
+                    // 调试用：mpv 的日志级别默认较高，只在出错时打
+                    if ev.error < 0 {
+                        self.events.push(EngineEvent::Error(format!(
+                            "mpv 错误 {}",
+                            self.mpv.error_string(ev.error)
+                        )));
+                    }
+                }
+                _ => {}
+            }
+        }
+        std::mem::take(&mut self.events)
+    }
+
+    fn describe(&self) -> String {
+        // mpv 的 client name 默认是 "main"，顶栏显示「客户端 main」对用户没意义，
+        // 换成 mpv 自己报的用户代理串（形如 "mpv 0.42.0"）。
+        if let Some(ua) = self.mpv.get_string("user-agent") {
+            if !ua.trim().is_empty() {
+                return ua;
+            }
+        }
+        format!("libmpv · 客户端 {}", self.mpv.client_name())
+    }
+}
+
+/// 把本地路径转成 file:// URL。
+///
+/// mpv 内部存外挂字幕路径时用的是规范化过的形式（Windows 上是
+/// `file:///C:/...`），拿原始的 `C:\...` 去 sub-reload 对不上。
+fn path_to_file_url(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    if s.starts_with('/') {
+        format!("file://{s}")
+    } else {
+        format!("file:///{s}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_path_to_file_url() {
+        assert_eq!(
+            path_to_file_url(Path::new(r"C:\Users\me\a.ass")),
+            "file:///C:/Users/me/a.ass"
+        );
+    }
+
+    #[test]
+    fn unix_path_to_file_url() {
+        assert_eq!(
+            path_to_file_url(Path::new("/tmp/a.ass")),
+            "file:///tmp/a.ass"
+        );
+    }
+}

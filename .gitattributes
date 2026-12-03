@@ -1,0 +1,24 @@
+# 仓库内统一按 LF 存，检出也用 LF——项目现有文件基本都是 LF，
+# 不受全局 core.autocrlf 影响（否则换台机器 clone 出来全变成 CRLF，diff 全是噪音）。
+
+# 文本：自动判断是不是文本
+* text=auto eol=lf
+# Windows 批处理 / PowerShell 用 CRLF 更稳
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+# 二进制：不做换行转换
+*.a binary
+*.png binary
+*.jpg binary
+*.gguf binary
+*.mp4 binary
+*.mkv binary
+*.wav binary
+*.mp3 binary
+*.exe binary
+*.zip binary
+# libmpv 的 DLL 走 git-lfs：98MB 超过 GitHub 单文件 100MB 硬限，LFS 是标准解法。
+# 必须放在上面的 binary 规则之后——.gitattributes 里后面的匹配项覆盖前面的。
+vendor/mpv/*.dll filter=lfs diff=lfs merge=lfs -text
+vendor/mpv/*.dll !text !filter !merge !diff

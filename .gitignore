@@ -1,0 +1,42 @@
+# ---- Python ----
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# ---- Node / Electron ----
+node_modules/
+npm-debug.log*
+
+# ---- Rust ----
+rust/player/target/
+**/*.rs.bk
+
+# ---- 模型（体积巨大，另有 scripts/dl_gguf.py 下载）----
+models/
+
+# ---- llama.cpp 的 CUDA 运行库 ----
+# 跟着 CUDA 版本走、体积 800MB+，不入库；需要时按 README「重新下载模型」一节自行放置
+vendor/llama/
+
+# ---- 运行时数据 ----
+# work/ 里是真实任务目录（媒体、字幕产物、job.json），是用户数据，绝不入库
+work/
+logs/
+*.log
+*.err
+
+# ---- 用不上的二进制 ----
+# libmpv 走 libloading 运行时动态加载，Cargo.toml 里没有任何 link 配置，
+# 这个 MinGW 导入库永远不会被用到
+vendor/mpv/*.dll.a
+
+# ---- 界面截图 ----
+# 只在本机留档：多张含影视画面，不入库
+ui-*.png
+
+# ---- 系统垃圾 ----
+Thumbs.db
+desktop.ini
+.DS_Store

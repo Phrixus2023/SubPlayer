@@ -1,0 +1,321 @@
+"""纯函数单元测试：字幕格式化、翻译解析、分句与时间分配。
+
+运行：.venv\\Scripts\\python.exe scripts\\test_units.py
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from app.subtitles import (ass_time, build_ass, build_srt, srt_time, wrap_text)  # noqa: E402
+from app.translator import _parse_numbered  # noqa: E402
+from app.asr_ext import distribute_on_speech, split_text  # noqa: E402
+from app.textclean import collapse_repeats, is_filler_noise, split_long_line  # noqa: E402
+
+PASS = 0
+
+
+def ok(name: str, cond: bool, detail: str = "") -> None:
+    global PASS
+    if not cond:
+        raise AssertionError(f"{name}: {detail}")
+    PASS += 1
+    print(f"  ok  {name}")
+
+
+# ---- 时间格式 ----
+ok("srt_time", srt_time(3661.5) == "01:01:01,500")
+ok("srt_time 负数钳零", srt_time(-1) == "00:00:00,000")
+ok("ass_time", ass_time(3661.234) == "1:01:01.23")
+ok("ass_time 负数钳零", ass_time(-0.5) == "0:00:00.00")
+
+# ---- SRT：双语时译文在上、原文在下 ----
+segs = [{"start": 1.0, "end": 2.0, "text": "Hello", "translation": "你好"}]
+srt = build_srt(segs, mode="bilingual")
+ok("SRT 双语顺序", "你好\nHello" in srt, srt)
+ok("SRT 译文模式", build_srt(segs, mode="target").splitlines()[2] == "你好")
+ok("SRT 原文模式", build_srt(segs, mode="source").splitlines()[2] == "Hello")
+long_segs = [{"start": 1.0, "end": 2.0,
+              "text": "这是一段特别长的中日韩混合字幕内容" * 4,
+              "translation": "A very long latin subtitle line " * 3}]
+srt_long = build_srt(long_segs, mode="bilingual")
+blocks = srt_long.strip().split("\n\n")[-1].split("\n")
+body_lines = blocks[2:]
+ok("SRT 长行按语种折行(最多两行/条)",
+   all(0 < len(x) <= 70 for x in body_lines) and len(body_lines) <= 4, srt_long)
+
+# ---- ASS：双语两段式 + 花括号消毒 ----
+ass = build_ass([{"start": 1.0, "end": 2.0, "text": "{x}Hi", "translation": "你好"}], mode="bilingual")
+ok("ASS 译文在上", "Dialogue: 0,0:00:01.00,0:00:02.00,Main,,0,0,0,,你好\\N{\\rSub}(x)Hi" in ass, ass)
+ok("ASS 花括号消毒", "{x}" not in ass and "(x)" in ass)
+ok("ASS 港片字号", "Style: Main,Microsoft YaHei,36," in ass and "Style: Sub,Microsoft YaHei,30," in ass)
+
+# ---- 折行 ----
+ok("折行 CJK 窄行宽", len(wrap_text("一" * 40).splitlines()) == 2)
+ok("折行 短文本不动", wrap_text("hello") == "hello")
+
+# ---- 翻译编号解析 ----
+got = _parse_numbered("1. 甲\n2. 乙\n3. 丙", 3)
+ok("编号解析", got == ["甲", "乙", "丙"], str(got))
+got = _parse_numbered("1. 甲\n2. 乙第二行\n续行\n3. 丙", 3)
+ok("折行并入上一条", got == ["甲", "乙第二行 续行", "丙"], str(got))
+got = _parse_numbered("上文不编号，应被忽略\n1. 甲\n2. 乙", 2)
+ok("编号前的散行忽略", got == ["甲", "乙"], str(got))
+try:
+    _parse_numbered("1. 甲", 2)
+    ok("缺条目报错", False)
+except ValueError:
+    ok("缺条目报错", True)
+
+# ---- 分句与时间分配 ----
+parts = split_text("第一句。第二句！第三句？")
+ok("标点分句", parts == ["第一句。", "第二句！", "第三句？"], str(parts))
+out = distribute_on_speech(["甲" * 10, "乙"], [(0.0, 10.0)])
+ok("按字数分配时长", abs(out[0]["end"] - out[0]["start"]) > abs(out[1]["end"] - out[1]["start"]))
+ok("语音时间对齐", out[0]["start"] == 0.0 and abs(out[-1]["end"] - 10.0) < 0.3, str(out))
+
+# ---- 循环幻觉折叠与超长行切分 ----
+ok("折叠单字循环", collapse_repeats("嗯" * 50) == "嗯嗯…", collapse_repeats("嗯" * 50))
+ok("折叠带标点循环", collapse_repeats("ああ、" * 155) == "ああ、ああ、…", collapse_repeats("ああ、" * 155))
+ok("正常对话不动", collapse_repeats("今天天气真好。") == "今天天气真好。")
+ok("笑声适度折叠", collapse_repeats("哈" * 15) == "哈哈…", collapse_repeats("哈" * 15))
+parts = split_long_line("呃" + "，好" * 120, 100)
+ok("无句读长行硬切", len(parts) >= 3 and all(len(p) <= 100 for p in parts), str([len(p) for p in parts]))
+parts = split_long_line("第一句。第二句。" * 40, 100)
+ok("带句读长行沿标点切", len(parts) >= 3 and all(len(p) <= 110 for p in parts), str([len(p) for p in parts]))
+ok("短行不切", split_long_line("你好", 100) == ["你好"])
+
+# ---- 流式翻译回调（打桩，不起真服务） ----
+from app import translator as _mt  # noqa: E402
+
+_orig_once, _orig_server = _mt._translate_once, _mt._server
+_counter = {"n": 0}
+
+
+def _fake_once(lines, tgt, timeout=180, context=None, on_line=None):
+    out = []
+    for _ in lines:
+        _counter["n"] += 1
+        out.append(f"T{_counter['n']}")
+    if on_line:
+        for i, t in enumerate(out):
+            on_line(i, t)
+    return out
+
+
+class _FakeServer:
+    def start(self):
+        return True
+
+
+try:
+    _mt._translate_once = _fake_once
+    _mt._server = _FakeServer()
+    snaps = []
+    _mt.translate_lines(["あ", "い", "う", "え", "お", "か"], tgt="zh",
+                        progress=lambda d, t, p=None: snaps.append(list(p)))
+finally:
+    _mt._translate_once, _mt._server = _orig_once, _orig_server
+
+ok("流式回调按条粒度", len(snaps) == 7, str(len(snaps)))  # 6 次逐条 + 1 次批末快照（短行同批）
+ok("流式第一条到达", snaps[0] == ["T1", "", "", "", "", ""], str(snaps[0]))
+ok("流式最终全填充", snaps[-1] == ["T1", "T2", "T3", "T4", "T5", "T6"], str(snaps[-1]))
+
+# ---- 任务拆分器：按字数预算装车 ----
+from app.translator import _pack_batches  # noqa: E402
+
+mix = ["あ" * 100] * 5 + ["い" * 300] * 3 + ["う"] * 50
+packed = _pack_batches(mix, 1059)
+flat = [x for _, b in packed for x in b]
+ok("装车顺序与覆盖", flat == mix)
+ok("每批字数不超预算", all(sum(len(x) for x in b) <= 1059 for _, b in packed),
+   str([sum(len(x) for x in b) for _, b in packed]))
+ok("每批条数不超上限", all(len(b) <= 20 for _, b in packed),
+   str([len(b) for _, b in packed]))
+
+# ---- 原文版不覆盖已有字幕（skip_if_exists） ----
+import os  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
+from app.jobs import Job, cue_index_at, near_index_at, save_subtitle  # noqa: E402
+
+_d = tempfile.mkdtemp()
+_j = Job(id="t1", source_name="demo.mp4", source_path=os.path.join(_d, "demo.mp4"))
+_j.segments = [{"start": 1, "end": 2, "text": "こんにちは", "translation": "你好"}]
+p1 = save_subtitle(_j, kind="bilingual")
+full = open(p1, encoding="utf-8-sig").read()
+ok("首次落双语", "你好" in full and "こんにちは" in full)
+p2 = save_subtitle(_j, kind="source", skip_if_exists=True)
+ok("原文版跳过已有字幕", p2 == "")
+after = open(p1, encoding="utf-8-sig").read()
+ok("已有字幕未被原文覆盖", after == full and "こんにちは" in after and "你好" in after)
+p3 = save_subtitle(_j, kind="source")
+ok("显式覆盖仍可用", "你好" not in open(p3, encoding="utf-8-sig").read() and os.path.exists(p3 + ".bak"))
+ok("拟声长行判噪", is_filler_noise("嗯，嗯，嗯，嗯，啊！"))
+ok("假名拟声判噪", is_filler_noise("うんうんうんああ"))
+ok("真实应答保留", not is_filler_noise("嗯，好吧。"))
+ok("短应答保留", not is_filler_noise("嗯。"))
+ok("正常台词保留", not is_filler_noise("ちょっと待ってよ。"))
+ok("汉字台词保留", not is_filler_noise("大丈夫。"))
+
+# ---- 排版：播放器叠加层与导出共用同一份断句 ----
+from app.subtitles import layout_segments  # noqa: E402
+
+_one = [{"start": 1.0, "end": 2.0, "text": "Hello", "translation": "你好"}]
+lay = layout_segments(_one, mode="bilingual")
+ok("布局 双语译文在上", lay[0]["main"] == "你好" and lay[0]["sub"] == "Hello", lay)
+ok("布局 带时间轴", lay[0]["start"] == 1.0 and lay[0]["end"] == 2.0, lay)
+ok("布局 纯译文无副行", layout_segments(_one, mode="target")[0]["sub"] == "")
+ok("布局 纯原文", layout_segments(_one, mode="source")[0]["main"] == "Hello")
+ok("布局 花括号消毒", layout_segments(
+    [{"start": 0, "end": 1, "text": "{x}", "translation": "你好"}])[0]["sub"] == "(x)")
+# 布局的主行/副行必须与导出的 SRT/ASS 正文完全一致（同一份断句）
+_srt_lines = build_srt(_one, mode="bilingual").splitlines()
+ok("布局与SRT一致", _srt_lines[2:4] == [lay[0]["main"], lay[0]["sub"]], _srt_lines)
+_ass_line = build_ass(_one, mode="bilingual").splitlines()[-1]
+_ass_body = _ass_line[_ass_line.rfind(",,") + 2:]
+ok("布局与ASS一致", _ass_body == "你好\\N{\\rSub}Hello", _ass_body)
+# 长句折行：布局与 SRT 用同一套行宽规则
+_long = [{"start": 1.0, "end": 2.0, "text": "这是" * 40, "translation": "A long line " * 10}]
+_lay_long = layout_segments(_long, mode="bilingual")[0]
+ok("布局长句折成两行",
+   len(_lay_long["main"].splitlines()) <= 2 and len(_lay_long["sub"].splitlines()) <= 2, _lay_long)
+
+# ---- 转录中：界面拿到的是「已识别的那部分」，字幕随进度实时上屏 ----
+_j2 = Job(id="t2", source_name="demo.mp4", source_path=os.path.join(_d, "demo.mp4"),
+          status="running")
+_j2.ckpt_segments = [{"start": 0.0, "end": 1.0, "text": "你好"}]
+ok("转录中显示已识别字幕", _j2.to_dict()["segments"][0]["text"] == "你好", _j2.to_dict()["segments"])
+_j2.status = "transcribed"
+_j2.segments = [{"start": 0.0, "end": 1.0, "text": "你好", "translation": "hello"}]
+ok("完成后显示正式字幕", _j2.to_dict()["segments"][0]["translation"] == "hello", _j2.to_dict()["segments"])
+# 只改元数据时不能拿空检查点冲掉成品字幕
+import json  # noqa: E402
+import app.jobs as jobs_mod  # noqa: E402
+from app.jobs import persist_meta  # noqa: E402
+
+_jobs_workdir = jobs_mod.WORK_DIR
+jobs_mod.WORK_DIR = _d          # 写到临时目录，别往真 work/ 里塞假任务
+try:
+    _j2.sub_offset = -0.35
+    persist_meta(_j2)
+    _disk = json.load(open(os.path.join(_d, "t2", "job.json"), encoding="utf-8"))
+finally:
+    jobs_mod.WORK_DIR = _jobs_workdir
+ok("偏移落盘", abs(_disk.get("sub_offset", 0) + 0.35) < 1e-6, _disk.get("sub_offset"))
+ok("落盘字幕未被冲掉", len(_disk.get("segments") or []) == 1, _disk.get("segments"))
+
+# ---- 外部播放器：ASS 时间轴要带上偏移（网页播放器自己加，外部播放器不会） ----
+from app.subtitles import apply_offset  # noqa: E402
+
+_off = [{"start": 10.0, "end": 12.0, "text": "Hi", "translation": "你好"}]
+_shifted = apply_offset(_off, 1.5)
+ok("偏移平移时间轴",
+   abs(_shifted[0]["start"] - 11.5) < 1e-6 and abs(_shifted[0]["end"] - 13.5) < 1e-6, _shifted)
+ok("偏移不改内容", _shifted[0]["text"] == "Hi" and _shifted[0]["translation"] == "你好")
+ok("零偏移原样返回", apply_offset(_off, 0.0) is _off)
+_ass_off = build_ass(apply_offset(_off, 1.5), mode="bilingual")
+ok("偏移后的 ASS 时间对得上", "Dialogue: 0,0:00:11.50,0:00:13.50," in _ass_off, _ass_off)
+
+# ---- 外部播放器用的两个端点 ----
+from fastapi.testclient import TestClient  # noqa: E402
+from app.main import app as _fastapi_app  # noqa: E402
+import app.jobs as _jm  # noqa: E402
+
+_wb = Job(id="wbtest", source_name="demo.mp4", source_path=os.path.join(_d, "demo.mp4"),
+          status="transcribed")
+_wb.segments = [{"start": 1.0, "end": 2.0, "text": "Hello", "translation": "你好"}]
+_jm._jobs["wbtest"] = _wb          # 塞一个假任务进内存
+# 注意：/offset 端点会 persist_meta 落盘，得把 WORK_DIR 指到临时目录，
+# 否则测试会在真的 work/ 里留下假任务
+_real_workdir = _jm.WORK_DIR
+_jm.WORK_DIR = _d
+try:
+    with TestClient(_fastapi_app) as _c:
+        _r = _c.get("/api/jobs/wbtest/subtitles.ass")
+        ok("ASS 端点返回 200", _r.status_code == 200, _r.status_code)
+        ok("ASS 端点带 BOM", _r.content.startswith(b"\xef\xbb\xbf"))
+        ok("ASS 端点内容对", "0:00:01.00,0:00:02.00" in _r.text, _r.text[-200:])
+        _etag = _r.headers.get("etag", "")
+        ok("ASS 端点给 ETag", bool(_etag), _etag)
+        _r2 = _c.get("/api/jobs/wbtest/subtitles.ass", headers={"If-None-Match": _etag})
+        ok("ASS 端点条件请求回 304", _r2.status_code == 304, _r2.status_code)
+        # 偏移变了：ETag 和时间轴都要跟着变
+        _c.post("/api/jobs/wbtest/offset", json={"offset": 2.0})
+        _r3 = _c.get("/api/jobs/wbtest/subtitles.ass")
+        ok("ASS 端点带上偏移", "0:00:03.00,0:00:04.00" in _r3.text, _r3.text[-200:])
+        ok("ASS 端点偏移后 ETag 变了", _r3.headers.get("etag") != _etag)
+
+        _s = _c.get("/api/jobs/wbtest/state")
+        ok("状态端点返回 200", _s.status_code == 200, _s.status_code)
+        _sj = _s.json()
+        ok("状态端点字段齐", _sj["id"] == "wbtest" and _sj["status"] == "transcribed"
+           and _sj["segments"] == 1 and _sj["has_translation"] is True, _sj)
+        ok("状态端点带偏移", abs(_sj["sub_offset"] - 2.0) < 1e-6, _sj)
+
+        _c.post("/api/jobs/wbtest/offset", json={"offset": 0.0})
+        _empty = Job(id="wbempty", source_name="x.mp4", source_path=os.path.join(_d, "x.mp4"))
+        _jm._jobs["wbempty"] = _empty
+        _re = _c.get("/api/jobs/wbempty/subtitles.ass")
+        ok("没有字幕时回 409", _re.status_code == 409, _re.status_code)
+
+        # ---- 双向联动 ----
+        # 当前句索引：媒体时间轴上的位置 → 第几条字幕
+        _csegs = [{"start": 0.0, "end": 2.0}, {"start": 2.0, "end": 4.0}, {"start": 5.0, "end": 7.0}]
+        ok("当前句 命中第一条", cue_index_at(_csegs, 0.0, 1.0) == 0)
+        ok("当前句 命中第二条", cue_index_at(_csegs, 0.0, 3.0) == 1)
+        ok("当前句 落在空档", cue_index_at(_csegs, 0.0, 4.5) == -1)
+        ok("当前句 字幕之前", cue_index_at(_csegs, 0.0, -1.0) == -1)
+        ok("当前句 带偏移", cue_index_at(_csegs, 1.0, 1.0) == 0)
+        ok("当前句 带偏移后落在空档", cue_index_at(_csegs, 1.0, 5.5) == -1)
+        # 最近一句：空档期也要能指出「刚经过哪句」，高亮才不会断
+        ok("最近句 命中", near_index_at(_csegs, 0.0, 3.0) == 1)
+        ok("最近句 落在空档也有值", near_index_at(_csegs, 0.0, 4.5) == 1)
+        ok("最近句 字幕之前", near_index_at(_csegs, 0.0, -1.0) == -1)
+
+        # 播放器上报播放位置 → 网页端能拉到
+        _rp = _c.post("/api/jobs/wbtest/playback",
+                      json={"source": "player", "position": 1.5, "paused": False})
+        ok("播放位置上报返回 200", _rp.status_code == 200, _rp.status_code)
+        _pb = _c.get("/api/jobs/wbtest/playback").json()
+        ok("播放位置能查到", abs(_pb["sources"]["player"]["position"] - 1.5) < 1e-6, _pb)
+        ok("播放位置标为在线", _pb["sources"]["player"]["online"] is True, _pb)
+        ok("播放位置算出当前句", _pb["sources"]["player"]["cue"] == 0, _pb)
+        ok("播放位置带最近句", _pb["sources"]["player"]["near"] == 0, _pb)
+        ok("另一个播放源不受影响", _pb["sources"]["web"]["online"] is False, _pb)
+
+        # 超过有效期就算离线（模拟把上报时间改老）
+        _wb.playback["player"]["at"] = time.time() - 60
+        _pb2 = _c.get("/api/jobs/wbtest/playback").json()
+        ok("超时后判为离线", _pb2["sources"]["player"]["online"] is False, _pb2)
+
+        # 工作台点行 → 跳句指令进信箱，序号递增
+        _sk = _c.post("/api/jobs/wbtest/seek", json={"time": 12.5}).json()
+        ok("跳句指令有回执", _sk.get("ok") and _sk.get("seq", 0) >= 1, _sk)
+        ok("跳句指令带目标时间", abs(_sk.get("time", 0) - 12.5) < 1e-6, _sk)
+        _sk2 = _c.post("/api/jobs/wbtest/seek", json={"time": 20.0}).json()
+        ok("跳句指令序号递增", _sk2["seq"] == _sk["seq"] + 1, (_sk, _sk2))
+        _st2 = _c.get("/api/jobs/wbtest/state").json()
+        ok("状态端点带跳句指令", _st2["seek_seq"] == _sk2["seq"]
+           and abs(_st2["seek_time"] - 20.0) < 1e-6, _st2)
+        ok("状态端点带指令时间戳", _st2["seek_at"] > 0, _st2)
+
+        # 给句索引也行：后端按当前偏移换算成媒体时间
+        _sk3 = _c.post("/api/jobs/wbtest/seek", json={"cue": 0}).json()
+        ok("按句索引跳句", abs(_sk3["time"] - 1.0) < 1e-6, _sk3)
+
+        # 播放器回执：指令被销掉，播放器不会反复跳同一条
+        _at = _c.post("/api/jobs/wbtest/seek", json={"time": 20.0}).json()
+        _c.post("/api/jobs/wbtest/playback",
+                json={"source": "player", "position": 20.0, "ack_at": _at["at"]})
+        _pb3 = _c.get("/api/jobs/wbtest/playback").json()
+        ok("回执记下了已执行的指令", _pb3["seek_ack_at"] == _at["at"], _pb3)
+        ok("指令带下达时刻", _at["at"] > 0, _at)
+finally:
+    _jm._jobs.pop("wbtest", None)
+    _jm._jobs.pop("wbempty", None)
+    _jm.WORK_DIR = _real_workdir
+
+print(f"\n{PASS} 项全部通过")

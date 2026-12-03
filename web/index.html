@@ -1,0 +1,1195 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>subtrans · 语音转录与字幕翻译</title>
+<style>
+:root{
+  --bg:#0f1115; --panel:#171a21; --panel2:#1d2129; --line:#2a2f3a;
+  --text:#e6e9ef; --muted:#8b93a1; --accent:#4c8dff; --accent2:#22c55e;
+  --warn:#f59e0b; --err:#ef4444;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.6 "Segoe UI",system-ui,"Microsoft YaHei",sans-serif}
+.app{max-width:1320px;margin:0 auto;padding:24px 20px 60px}
+header{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:20px}
+h1{margin:0;font-size:20px;letter-spacing:.5px}
+h1 small{color:var(--muted);font-weight:400;font-size:12px;margin-left:10px}
+.status{display:flex;gap:14px;font-size:12px;color:var(--muted)}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:#555}
+.dot.on{background:var(--accent2)} .dot.warn{background:var(--warn)} .dot.off{background:#555}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:18px}
+.panel + .panel{margin-top:16px}
+.panel[hidden]{display:none}
+.steptitle{display:flex;align-items:center;gap:9px;margin:0 0 14px;font-size:15px;font-weight:600}
+.stepnum{display:inline-flex;width:22px;height:22px;border-radius:50%;background:var(--accent);
+  color:#fff;align-items:center;justify-content:center;font-size:12px;flex:none}
+.stepnum.done{background:var(--accent2)}
+.steptitle small{color:var(--muted);font-weight:400;font-size:12px}
+.drop{border:2px dashed #313847;border-radius:12px;padding:0;text-align:center;transition:.15s;background:var(--panel2)}
+.drop.hover{border-color:var(--accent);background:#1b2230}
+.pickbtn{width:100%;padding:30px 15px;font-size:16px;letter-spacing:.5px;background:transparent}
+.filerow{display:flex;align-items:baseline;gap:7px;margin:12px 0 0;font-size:12.5px;color:var(--muted);min-width:0}
+.filerow[hidden]{display:none}
+.filerow strong{color:var(--text);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:60%}
+.filerow span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+input[type=text],select{background:#12151c;border:1px solid var(--line);color:var(--text);border-radius:8px;padding:9px 12px;font:inherit;outline:none}
+input[type=text]{flex:1}
+input[type=text]:focus,select:focus{border-color:var(--accent)}
+select:disabled{opacity:.5;cursor:not-allowed}
+.controls{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-top:14px}
+.controls label{color:var(--muted);font-size:12px}
+.meta{color:var(--muted);font-size:12px}
+button{border:0;border-radius:8px;padding:10px 18px;font:inherit;cursor:pointer;background:#232833;color:var(--text);transition:.15s}
+button:hover{background:#2b3140}
+button.primary{background:var(--accent);color:#fff}
+button.primary:hover{background:#3d7cf0}
+button:disabled{opacity:.45;cursor:not-allowed}
+.switch{display:inline-flex;align-items:center;gap:8px;cursor:pointer;user-select:none}
+.switch input{appearance:none;width:38px;height:20px;border-radius:20px;background:#2a3040;position:relative;transition:.15s;cursor:pointer}
+.switch input:checked{background:var(--accent)}
+.switch input::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;transition:.15s}
+.switch input:checked::after{transform:translateX(18px)}
+.progress{margin-top:16px;display:none}
+.progress.show{display:block}
+.bar{height:8px;background:#20242e;border-radius:8px;overflow:hidden}
+.bar > i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--accent),#7aa8ff);transition:width .3s}
+.stagerow{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:8px;color:var(--muted);font-size:12px}
+.stagerow .grow{flex:1}
+.minibtn{padding:2px 12px;font-size:12px;background:#232833}
+.result{margin-top:16px}
+.result-head{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-bottom:12px}
+.exports{display:flex;gap:8px;flex-wrap:wrap}
+.exports button{padding:8px 12px;font-size:12px;background:#232833}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{text-align:left;color:var(--muted);font-weight:500;font-size:12px;position:sticky;top:0;background:var(--panel)}
+td.t{color:#9aa3b2;font-family:Consolas,monospace;white-space:nowrap;width:112px;font-size:12px}
+td.src{width:44%}
+td.tgt{width:44%}
+td.src textarea,td.tgt textarea{width:100%;background:transparent;border:0;color:var(--text);font:inherit;resize:vertical;min-height:22px;outline:none}
+td.src textarea:focus,td.tgt textarea:focus{background:#12151c;border-radius:6px;padding:4px}
+td.src textarea{color:#cfd5e0}
+.notice{margin-top:14px;font-size:12px;color:var(--muted);line-height:1.7}
+.toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#232833;border:1px solid var(--line);padding:10px 18px;border-radius:10px;opacity:0;pointer-events:none;transition:.2s;max-width:80vw}
+.toast.show{opacity:1}
+#dropMask{position:fixed;inset:14px;display:none;align-items:center;justify-content:center;background:rgba(9,12,18,.86);border:3px dashed var(--accent);border-radius:14px;z-index:99;pointer-events:none;
+  color:#d6e4ff;font-size:19px;letter-spacing:1px;text-align:center;line-height:1.8}
+#dropMask.on{display:flex}
+#dropMask small{display:block;font-size:13px;color:var(--muted);letter-spacing:0}
+.errbox{margin-top:14px;padding:12px;border-radius:10px;background:#2a1518;border:1px solid #52252b;color:#ffb4bb;display:none;font-size:13px}
+/* ---------- 播放器（工作台核心：转录/翻译/播放同屏） ---------- */
+.player{position:sticky;top:0;z-index:20;padding:14px 16px}
+.player-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px}
+.player-actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.vwrap{position:relative;background:#000;border-radius:10px;overflow:hidden;width:fit-content;max-width:100%;margin:0 auto}
+.vwrap video{height:46vh;width:auto;max-width:100%;display:block;background:#000}
+.vwrap.audio{height:132px;width:100%}
+.vwrap.audio video{height:100%;width:100%}
+.vwrap:fullscreen{border-radius:0}
+.vwrap:fullscreen video{max-height:100vh;height:100%}
+.subs{position:absolute;left:0;top:0;width:100%;height:100%;display:flex;flex-direction:column;
+  align-items:center;justify-content:flex-end;pointer-events:none;text-align:center;
+  font-family:"Microsoft YaHei","Segoe UI",system-ui,sans-serif}
+.subs[hidden]{display:none}
+.subs .main{color:#fff;font-weight:700;white-space:pre-line;line-height:1.25}
+.subs .sub{color:#fff;font-weight:400;white-space:pre-line;line-height:1.25}
+.pl-empty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#5b6472;font-size:13px}
+.pl-empty[hidden]{display:none}
+.pl-controls{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-top:10px}
+.pl-time{font-family:Consolas,monospace;font-size:12.5px;color:var(--muted)}
+.pl-bar{position:relative;flex:1;min-width:200px;height:16px;cursor:pointer;display:flex;align-items:center}
+.pl-bar .pl-track{position:absolute;left:0;right:0;height:5px;background:#20242e;border-radius:5px;overflow:hidden}
+.pl-bar .pl-played{position:absolute;left:0;top:0;bottom:0;width:0;background:linear-gradient(90deg,var(--accent),#7aa8ff)}
+.pl-bar canvas{position:absolute;left:0;bottom:-1px;height:6px;pointer-events:none}
+.pl-bar .pl-knob{position:absolute;top:50%;left:0;width:10px;height:10px;margin:-5px 0 0 -5px;border-radius:50%;
+  background:#fff;box-shadow:0 0 0 2px rgba(76,141,255,.9)}
+.pl-btn{padding:4px 12px;font-size:13px;background:#232833;min-width:44px}
+.pl-off{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}
+.pl-off input[type=range]{width:140px;accent-color:var(--accent)}
+.pl-hint{font-size:12px;color:var(--warn)}
+.pl-link{font-size:12px;color:var(--accent2);margin-top:2px}
+tr.cur td{background:#1b2230}
+td.t{cursor:pointer}
+td.t:hover{color:var(--accent)}
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <h1>subtrans <small>本地语音转录 → 字幕翻译 · 全程离线</small></h1>
+    <div class="status">
+      <span><span id="asrDot" class="dot"></span>识别 <span id="asrText">未加载</span></span>
+      <span><span id="mtDot" class="dot"></span>翻译 <span id="mtText">未启动</span></span>
+      <button id="resetBtn" class="minibtn" title="清空当前界面状态并停止跟随任务（后台任务不受影响，刷新页面可重新挂上）">重置页面</button>
+    </div>
+  </header>
+
+  <!-- 播放器：转录、翻译、播放都在这一屏 -->
+  <div class="panel player" id="player" hidden>
+    <div class="player-head">
+      <div>
+        <strong id="plName">—</strong>
+        <div class="meta" id="plMeta">还没有媒体</div>
+        <div class="pl-link" id="plLink" hidden></div>
+      </div>
+      <div class="player-actions">
+        <label class="switch"><input id="plSubs" type="checkbox" checked /> 字幕</label>
+        <label class="switch"><input id="plBig" type="checkbox" /> 大字幕</label>
+        <button id="plMute" class="minibtn">静音</button>
+        <button id="plFs" class="minibtn">全屏</button>
+      </div>
+    </div>
+    <div class="vwrap" id="vwrap">
+      <video id="video" preload="metadata" playsinline></video>
+      <div class="subs" id="subs" hidden>
+        <div class="main" id="subsMain"></div>
+        <div class="sub" id="subsSub"></div>
+      </div>
+      <div class="pl-empty" id="plEmpty">把视频拖进来，这里就会开始播放</div>
+    </div>
+    <div class="pl-controls">
+      <button id="plPlay" class="pl-btn">▶</button>
+      <div class="pl-bar" id="plBar" title="点/拖动跳转；刻度是每句字幕的位置">
+        <div class="pl-track"><div class="pl-played" id="plPlayed"></div></div>
+        <canvas id="plTicks"></canvas>
+        <div class="pl-knob" id="plKnob"></div>
+      </div>
+      <span class="pl-time"><span id="plCur">00:00</span> / <span id="plDur">00:00</span></span>
+      <label class="pl-off">字幕偏移
+        <input id="plOffset" type="range" min="-2" max="2" step="0.05" value="0" />
+        <span id="plOffsetVal">0.00s</span>
+      </label>
+      <button id="plProxy" class="minibtn" hidden>转成 MP4 播放</button>
+      <span class="pl-hint" id="plHint"></span>
+    </div>
+    <div class="meta" style="margin-top:6px">
+      快捷键：空格 播放/暂停 · ← → 跳 5 秒 · ↑ ↓ 上下句 · 点表格里的时间可跳到该句
+    </div>
+  </div>
+
+  <!-- ① 语音转录 -->
+  <div class="panel" id="step1">
+    <h2 class="steptitle"><span class="stepnum" id="step1Num">①</span> 语音转录
+      <small>识别模型在转录完成后自动卸载</small></h2>
+    <div class="drop">
+      <button id="pickBtn" class="primary pickbtn">拖入文件，或点击选择</button>
+    </div>
+    <div id="fileRow" class="filerow" hidden>已选 <strong id="fileName">—</strong><span id="fileDir"></span></div>
+    <input id="localPath" type="hidden" />
+
+    <div class="controls">
+      <label>源语言
+        <select id="asrLang"></select>
+      </label>
+      <label class="switch"><input id="autoSave" type="checkbox" checked /> 自动保存字幕</label>
+      <label>格式
+        <select id="saveFmt">
+          <option value="bilingual:ass" selected>双语 ASS（译文在上·港片样式）</option>
+          <option value="target:ass">译文 ASS</option>
+          <option value="source:ass">原文 ASS</option>
+          <option value="bilingual:srt">双语 SRT</option>
+          <option value="target:srt">译文 SRT</option>
+          <option value="source:srt">原文 SRT</option>
+        </select>
+      </label>
+      <button id="startBtn" class="primary" disabled>开始转录</button>
+      <button id="resumeBtn" class="primary" hidden>继续转录</button>
+    </div>
+
+    <div id="progress1" class="progress">
+      <div class="bar"><i id="bar1Fill"></i></div>
+      <div class="stagerow"><span id="stage1Text">准备中…</span><span class="grow"></span><button id="cancelBtn1" class="minibtn" hidden>取消</button><span id="progress1Text">0%</span></div>
+    </div>
+    <div id="errBox1" class="errbox"></div>
+
+    <div class="notice">
+      识别引擎为 Qwen3-ASR 1.7B（本地 llama.cpp，CUDA）。指定「源语言」可锚定语种，
+      避免呻吟/喘息被识别成中文拟声词；纯拟声的行会自动过滤。
+      转录完成后识别模型自动卸载，确认/修改表格里的原文，再到第 ② 步提交翻译。
+    </div>
+  </div>
+
+  <!-- ② 字幕翻译 -->
+  <div class="panel" id="step2" hidden>
+    <h2 class="steptitle"><span class="stepnum" id="step2Num">②</span> 字幕翻译
+      <small>翻译模型在完成后自动卸载</small></h2>
+    <div class="controls">
+      <label>目标语言
+        <select id="targetLang"></select>
+      </label>
+      <button id="translateBtn" class="primary" disabled>提交翻译</button>
+      <span class="meta" id="step2Hint">确认上面表格里的原文（可直接修改），提交后开始翻译</span>
+    </div>
+    <div id="progress2" class="progress">
+      <div class="bar"><i id="bar2Fill"></i></div>
+      <div class="stagerow"><span id="stage2Text">准备中…</span><span class="grow"></span><button id="cancelBtn2" class="minibtn" hidden>取消</button><span id="progress2Text">0%</span></div>
+    </div>
+    <div id="errBox2" class="errbox"></div>
+  </div>
+
+  <!-- 结果 -->
+  <div id="result" class="panel result" hidden>
+    <div class="result-head">
+      <div>
+        <strong id="resName">—</strong>
+        <div class="meta" id="resMeta"></div>
+      </div>
+      <div class="exports">
+        <button data-export="bilingual" data-fmt="srt">双语 SRT</button>
+        <button data-export="target" data-fmt="srt">译文 SRT</button>
+        <button data-export="source" data-fmt="srt">原文 SRT</button>
+        <button data-export="bilingual" data-fmt="ass">双语 ASS</button>
+        <button data-export="target" data-fmt="ass">译文 ASS</button>
+        <button data-export="source" data-fmt="ass">原文 ASS</button>
+        <button id="saveVideo" class="primary">存到视频同目录</button>
+      </div>
+    </div>
+    <table>
+      <thead><tr><th>时间</th><th>原文（可编辑）</th><th>译文（可编辑）</th></tr></thead>
+      <tbody id="tbody"></tbody>
+    </table>
+  </div>
+
+</div>
+<div id="toast" class="toast"></div>
+<div id="dropMask"><div>松开鼠标，直接开始转录<small>文件不会被复制，字幕会落到视频同目录</small></div></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const S = { jobId: null, job: null, segments: [], name: "", langs: {},
+            pollH: null, lastSaved: null,
+            applied: new Set() };  // 已从服务端回填译文的行号（流式上屏用，之后不覆盖用户编辑）
+const DESK = window.subtransDesktop || null;
+if (DESK) $("pickBtn").textContent = "拖入文件，或点击选择";
+else $("pickBtn").textContent = "选择视频 / 音频文件";
+
+function toast(msg, ms = 2200) {
+  const t = $("toast"); t.textContent = msg; t.classList.add("show");
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), ms);
+}
+function ts(sec) {
+  const s = Math.max(0, sec), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), ss = Math.floor(s % 60);
+  const ms = Math.floor((s % 1) * 1000);
+  return `${String(h).padStart(2,"0")}:${String(m).padStart(2,"0")}:${String(ss).padStart(2,"0")}.${String(ms).padStart(3,"0")}`;
+}
+async function readJson(res) {
+  const txt = await res.text();
+  try { return JSON.parse(txt); } catch (e) { throw new Error(`HTTP ${res.status} ${txt.trim().slice(0, 160)}`); }
+}
+function showErr(bar, msg) { const b = $(bar === 2 ? "errBox2" : "errBox1"); b.textContent = msg; b.style.display = "block"; }
+function hideErrs() { $("errBox1").style.display = "none"; $("errBox2").style.display = "none"; }
+
+// ---------- 状态与下拉 ----------
+async function refreshStatus() {
+  try {
+    const r = await fetch("/api/status").then(readJson);
+    S.langs = r.languages || {};
+    const a = r.asr || {};
+    $("asrDot").className = "dot " + (a.loaded ? "on" : "warn");
+    $("asrText").textContent = a.loaded ? `${a.engine} · ${a.device}` : "空闲 · 用时加载";
+    $("mtDot").className = "dot " + (r.translate_ready ? "on" : "warn");
+    $("mtText").textContent = r.translate_ready ? "已就绪" : "未启动";
+    if ($("asrLang").options.length === 0) fillAsrLangs(r.asr_languages || []);
+    if ($("targetLang").options.length === 0) fillLangs(S.langs);
+  } catch (e) { /* ignore */ }
+}
+function fillAsrLangs(list) {
+  const sel = $("asrLang");
+  sel.innerHTML = "";
+  if (!list.length) {
+    const o = document.createElement("option"); o.value = "auto"; o.textContent = "自动检测";
+    sel.appendChild(o);
+  }
+  list.forEach(x => {
+    const o = document.createElement("option"); o.value = x.code; o.textContent = x.label;
+    sel.appendChild(o);
+  });
+  const saved = localStorage.getItem("st_asrlang");
+  if (saved && list.some(x => x.code === saved)) sel.value = saved;
+  sel.addEventListener("change", () => localStorage.setItem("st_asrlang", sel.value));
+}
+function fillLangs(langs) {
+  const sel = $("targetLang");
+  const prefer = ["zh", "zh-tw", "en", "ja", "ko", "fr", "de", "es", "ru", "pt", "it"];
+  prefer.forEach(k => {
+    if (langs[k]) { const o = document.createElement("option"); o.value = k; o.textContent = langs[k]; sel.appendChild(o); }
+  });
+  Object.keys(langs).filter(k => !prefer.includes(k)).forEach(k => {
+    const o = document.createElement("option"); o.value = k; o.textContent = langs[k]; sel.appendChild(o);
+  });
+  const saved = localStorage.getItem("st_tgtlang");
+  if (saved && langs[saved]) sel.value = saved; else sel.value = "zh";
+  sel.addEventListener("change", () => localStorage.setItem("st_tgtlang", sel.value));
+}
+
+// ---------- 选文件 / 拖放 ----------
+$("pickBtn").addEventListener("click", async () => {
+  const btn = $("pickBtn");
+  const label = btn.textContent;
+  btn.disabled = true; btn.textContent = "等待选择…";
+  try {
+    let paths = [];
+    if (DESK) paths = await DESK.pickFiles();
+    else {
+      const r = await fetch("/api/pick", { method: "POST" }).then(readJson);
+      paths = r.paths || [];
+    }
+    if (!paths || !paths.length) { toast("已取消选择"); return; }
+    if (paths.length === 1) {
+      setLocalPath(paths[0]);
+      toast("已选择：" + paths[0].split(/[\\/]/).pop(), 3000);
+      return;
+    }
+    queueTranscribes(paths);
+  } catch (e) {
+    toast("打开对话框失败：" + e.message, 5000);
+  } finally {
+    btn.disabled = false; btn.textContent = label;
+  }
+});
+
+// 多文件：全部排队转录，界面跟随第一个（executor 串行处理）
+async function queueTranscribes(paths) {
+  let first = null;
+  for (const p of paths) {
+    try {
+      const r = await fetch("/api/local", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(transcribeParams({ path: p })),
+      }).then(readJson);
+      if (r.job_id && !first) first = { id: r.job_id, path: p };
+    } catch (e) { toast(`${p.split(/[\\/]/).pop()} 提交失败：` + e.message, 4000); }
+  }
+  if (first) {
+    setLocalPath(first.path);
+    beginPolling(first.id, first.path.split(/[\\/]/).pop());
+    toast(`已加入 ${paths.length} 个转录任务，队列依次处理，字幕会自动存到各视频同目录`, 4500);
+  }
+}
+
+// 全窗口拖放：桌面外壳能拿到真实路径，拖进来直接开跑
+let dragTs = 0;
+function maskOn(flag) { const m = $("dropMask"); if (m) m.classList.toggle("on", flag); }
+document.addEventListener("dragover", (e) => {
+  e.preventDefault();
+  if (!DESK || !DESK.hasPathApi) return;
+  const types = e.dataTransfer ? Array.from(e.dataTransfer.types || []) : [];
+  if (!types.includes("Files")) return;
+  dragTs = Date.now();
+  maskOn(true);
+});
+["dragleave", "dragend", "blur"].forEach(ev => window.addEventListener(ev, () => maskOn(false)));
+setInterval(() => { if (dragTs && Date.now() - dragTs > 3000) { dragTs = 0; maskOn(false); } }, 1000);
+document.addEventListener("drop", (e) => {
+  e.preventDefault();
+  dragTs = 0; maskOn(false);
+  const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
+  if (!files.length) return;
+  if (DESK && DESK.hasPathApi) {
+    const paths = files.map(f => DESK.pathForFile(f)).filter(Boolean);
+    if (paths.length > 1) { queueTranscribes(paths); return; }
+    if (paths.length === 1) { setLocalPath(paths[0]); startTranscribe(paths[0]); return; }
+    toast("这个文件拿不到路径，请点按钮选一次", 5000);
+    return;
+  }
+  const uri = e.dataTransfer.getData("text/uri-list") || e.dataTransfer.getData("text/plain");
+  if (uri && /^file:\/\/\//i.test(uri)) { setLocalPath(uri.split(/\r?\n/)[0]); startTranscribe($("localPath").value); return; }
+  toast("浏览器拿不到拖入文件的真实路径，请点「选择视频 / 音频文件」按钮；用桌面版可以直接拖", 6000);
+});
+
+function normalizePath(s) {
+  let p = (s || "").trim().replace(/^["']+|["']+$/g, "").trim();
+  if (/^file:\/\/\//i.test(p)) {
+    p = p.replace(/^file:\/\/\/+/i, "");
+    try { p = decodeURIComponent(p); } catch (e) { /* 保持原样 */ }
+  }
+  return p.replace(/\//g, "\\");
+}
+function setLocalPath(p) {
+  const val = normalizePath(p);
+  if (!val) return;
+  $("localPath").value = val;
+  $("fileName").textContent = val.split(/[\\/]/).pop();
+  $("fileDir").textContent = val.replace(/[\\/][^\\/]+$/, "");
+  $("fileRow").hidden = false;
+  $("startBtn").disabled = false;
+}
+
+// ---------- ① 转录 ----------
+function fmtPair() { return ($("saveFmt").value || "bilingual:ass").split(":"); }
+function transcribeParams(extra) {
+  return Object.assign({
+    language: $("asrLang").value || "auto",
+    auto_save: $("autoSave").checked,
+    save_fmt: fmtPair()[1],
+  }, extra);
+}
+function startTranscribe(p) {
+  postJSON("/api/local", transcribeParams({ path: p }), 1);
+}
+$("startBtn").addEventListener("click", async () => {
+  const p = normalizePath($("localPath").value);
+  if (!p) return toast("请先拖入或选择一个视频 / 音频文件");
+  startTranscribe(p);
+});
+
+// ---------- ② 翻译 ----------
+$("translateBtn").addEventListener("click", () => {
+  if (!S.jobId || !S.segments.length) return toast("还没有转录结果");
+  const [kind, fmt] = fmtPair();
+  S.applied = new Set();  // 重新翻译：流式回填从头开始
+  postJSON(`/api/jobs/${S.jobId}/translate`, {
+    target_lang: $("targetLang").value,
+    segments: S.segments.map(s => ({ start: s.start, end: s.end, text: s.text, translation: s.translation || "" })),
+    auto_save: $("autoSave").checked,
+    save_kind: kind,
+    save_fmt: fmt,
+  }, 2);
+});
+
+async function postJSON(url, body, bar) {
+  hideErrs();
+  showProgress(bar);
+  setBar(bar, 2, "提交任务…");
+  try {
+    const res = await fetch(url, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }).then(readJson);
+    if (res.job_id) beginPolling(res.job_id, (body.path || "").split(/[\\/]/).pop());
+    else if (res.ok && S.jobId) poll();
+    else throw new Error(res.detail || JSON.stringify(res));
+  } catch (e) {
+    showErr(bar, "任务提交失败：" + e.message);
+  }
+}
+
+// ---------- 轮询与状态渲染 ----------
+function beginPolling(jobId, name) {
+  clearTimeout(S.pollH);
+  S.jobId = jobId; S.name = name || "";
+  S.lastSaved = null;
+  S.applied = new Set();
+  $("resName").textContent = "处理中：" + S.name;
+  $("result").hidden = true;
+  plAttach(jobId, S.name);   // 播放器立刻开起来，转录在后台跑
+  poll();
+}
+async function poll() {
+  if (!S.jobId) return;
+  try {
+    const j = await fetch(`/api/jobs/${S.jobId}`).then(readJson);
+    S.job = j;
+    renderJobState(j, false);
+    if (["pending", "running", "translating"].includes(j.status)) {
+      S.pollH = setTimeout(poll, 1200);
+    } else {
+      S.pollH = null;
+    }
+  } catch (e) { S.pollH = setTimeout(poll, 2000); }
+}
+function setBar(bar, pct, stage, elapsed) {
+  $(bar === 2 ? "bar2Fill" : "bar1Fill").style.width = pct + "%";
+  $(bar === 2 ? "stage2Text" : "stage1Text").textContent = stage || "";
+  const span = $(bar === 2 ? "progress2Text" : "progress1Text");
+  span.textContent = Math.round(pct) + "%" + (elapsed != null ? ` · ${elapsed}s` : "");
+}
+// 阶段秒表：以服务端的 phase_started（阶段起始时刻）为基准，
+// 页面刷新/中途打开都不归零；服务端与页面同机，时钟一致
+function elapsedOf(j) {
+  if (!j || !j.phase_started) return null;
+  return Math.max(0, Math.round(Date.now() / 1000 - j.phase_started));
+}
+function showProgress(bar) { $(bar === 2 ? "progress2" : "progress1").classList.add("show"); }
+
+function setCancel(bar, visible) { $(bar === 2 ? "cancelBtn2" : "cancelBtn1").hidden = !visible; }
+function hideCancels() { setCancel(1, false); setCancel(2, false); }
+
+function renderJobState(j, fromHistory) {
+  const segs = j.segments || [];
+  P.job = j;
+  // 字幕整体偏移：换任务时按服务端存的值校正（用户拖过滑杆就不再覆盖）
+  if (P.offJob !== j.id) {
+    P.offJob = j.id;
+    P.offset = j.sub_offset || 0;
+    $("plOffset").value = P.offset;
+    $("plOffsetVal").textContent = (P.offset >= 0 ? "+" : "") + P.offset.toFixed(2) + "s";
+  }
+  // 表格数据：以本地编辑为准，翻译完成只回填译文
+  if (!S.segments.length || S.segments.length !== segs.length) {
+    S.segments = segs.map(s => ({ ...s }));
+  } else {
+    segs.forEach((s, i) => {
+      S.segments[i].start = s.start; S.segments[i].end = s.end;
+      if (fromHistory) { S.segments[i].text = s.text; S.segments[i].translation = s.translation || ""; }
+      // 流式上屏：服务端翻完的批次逐次回填；已回填过的行不再覆盖（保护用户编辑）
+      else if (s.translation && !S.applied.has(i)) {
+        S.segments[i].translation = s.translation; S.applied.add(i);
+      }
+    });
+  }
+  plScheduleLayout();   // 字幕内容变了就重新拉排版（翻译流式上屏靠它）
+  $("resumeBtn").hidden = !(j.status === "interrupted" || (j.status === "cancelled" && j.resumable));
+  const showResult = S.segments.length > 0;
+
+  if (j.status === "pending" || j.status === "running") {
+    $("step2").hidden = true;
+    $("step1Num").classList.remove("done");
+    $("startBtn").disabled = true;
+    showProgress(1);
+    setBar(1, Math.round((j.progress || 0) * 100), j.stage, elapsedOf(j));
+    setCancel(1, true); setCancel(2, false);
+  } else if (j.status === "transcribed") {
+    $("step1Num").classList.add("done");
+    $("startBtn").disabled = false;
+    showProgress(1);
+    setBar(1, 100, j.stage, Math.round(j.elapsed || 0));
+    hideCancels();
+    $("step2").hidden = false;
+    $("translateBtn").disabled = !S.segments.length;
+    $("result").hidden = !showResult;
+    $("resName").textContent = j.source_name;
+    renderTable();
+    updateMeta(j);
+  } else if (j.status === "translating") {
+    $("step2Num").classList.remove("done");
+    $("translateBtn").disabled = true;
+    showProgress(2);
+    setBar(2, Math.round((j.progress || 0) * 100), j.stage, elapsedOf(j));
+    setCancel(2, true); setCancel(1, false);
+    $("result").hidden = !showResult;
+    $("resName").textContent = j.source_name;
+    renderTable();
+    updateMeta(j);
+  } else if (j.status === "done") {
+    $("step2Num").classList.add("done");
+    $("translateBtn").disabled = false;
+    showProgress(1); showProgress(2);
+    setBar(1, 100, j.stage, Math.round(j.elapsed || 0));
+    setBar(2, 100, j.stage, Math.round(j.elapsed_mt || 0));
+    hideCancels();
+    $("result").hidden = !showResult;
+    $("resName").textContent = j.source_name;
+    renderTable();
+    updateMeta(j);
+    if (!fromHistory && j.saved_path && j.saved_path !== S.lastSaved) {
+      S.lastSaved = j.saved_path;
+      toast("字幕已保存：" + j.saved_path, 5000);
+    }
+  } else if (j.status === "interrupted" || (j.status === "cancelled" && j.resumable)) {
+    // 转录阶段被中断/取消：断点已存，可继续
+    $("step1Num").classList.remove("done");
+    $("step2").hidden = true;
+    $("startBtn").disabled = false;
+    showProgress(1);
+    setBar(1, Math.round((j.progress || 0) * 100), j.stage, elapsedOf(j));
+    hideCancels();
+    $("result").hidden = !showResult;
+    $("resName").textContent = j.source_name;
+    renderTable();
+    updateMeta(j);
+  } else if (j.status === "cancelled") {
+    // 翻译阶段被取消：字幕完整，直接重新提交翻译即可
+    $("translateBtn").disabled = !S.segments.length;
+    showProgress(2);
+    setBar(2, Math.round((j.progress || 0) * 100), j.stage, elapsedOf(j));
+    hideCancels();
+    $("step2").hidden = false;
+    $("result").hidden = !showResult;
+    $("resName").textContent = j.source_name;
+    renderTable();
+    updateMeta(j);
+  } else if (j.status === "error") {
+    $("translateBtn").disabled = false;
+    const bar = j.stage && j.stage.includes("翻译") ? 2 : 1;
+    showProgress(bar);
+    showErr(bar, "处理失败：" + (j.error || "未知错误"));
+    hideCancels();
+  }
+}
+function updateMeta(j) {
+  const parts = [`${S.segments.length} 条字幕`];
+  if (j.duration) parts.push(`时长 ${j.duration.toFixed(0)} 秒`);
+  if (j.asr_engine) parts.push(`识别 ${j.asr_engine}`);
+  if (j.elapsed) parts.push(`转录用时 ${j.elapsed}s`);
+  if (j.elapsed_mt) parts.push(`翻译用时 ${j.elapsed_mt}s`);
+  if (j.target_lang) parts.push(`目标语言 ${S.langs[j.target_lang] || j.target_lang}`);
+  if (j.saved_path) parts.push(`已保存 ${j.saved_path.split(/[\\/]/).pop()}`);
+  $("resMeta").textContent = parts.join(" · ");
+}
+function renderTable() {
+  const tb = $("tbody"); tb.innerHTML = "";
+  S.segments.forEach((s, i) => {
+    const tr = document.createElement("tr");
+    const t = document.createElement("td"); t.className = "t"; t.textContent = ts(s.start);
+    t.title = "点一下跳到这句";
+    t.addEventListener("click", () => plSeekSegment(i));
+    const src = document.createElement("td"); src.className = "src";
+    const sa = document.createElement("textarea"); sa.value = s.text || ""; sa.rows = 2;
+    sa.addEventListener("input", () => { s.text = sa.value; });
+    src.appendChild(sa);
+    const tgt = document.createElement("td"); tgt.className = "tgt";
+    const ta = document.createElement("textarea"); ta.value = s.translation || ""; ta.rows = 2;
+    ta.placeholder = "待翻译";
+    ta.addEventListener("input", () => { s.translation = ta.value; });
+    tgt.appendChild(ta);
+    tr.append(t, src, tgt); tb.appendChild(tr);
+  });
+}
+
+// ---------- 导出（统一走后端，编辑内容随请求带上） ----------
+async function exportSub(kind, fmt) {
+  if (!S.jobId || !S.segments.length) return toast("还没有结果");
+  try {
+    const res = await fetch(`/api/jobs/${S.jobId}/export`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        kind, fmt,
+        segments: S.segments.map(s => ({ start: s.start, end: s.end, text: s.text, translation: s.translation || "" })),
+      }),
+    });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const cd = res.headers.get("content-disposition") || "";
+    const m = cd.match(/filename\*=UTF-8''([^;]+)/i);
+    const name = m ? decodeURIComponent(m[1]) : "subtitle." + fmt;
+    const blob = await res.blob();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob); a.download = name; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    toast("已导出：" + name);
+  } catch (e) { toast("导出失败：" + e.message); }
+}
+document.querySelectorAll("[data-export]").forEach(b => {
+  b.addEventListener("click", () => exportSub(b.dataset.export, b.dataset.fmt));
+});
+$("saveVideo").addEventListener("click", async () => {
+  if (!S.jobId || !S.segments.length) return toast("还没有结果");
+  const [kind, fmt] = fmtPair();
+  try {
+    const r = await fetch(`/api/jobs/${S.jobId}/save`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        kind, fmt,
+        segments: S.segments.map(s => ({ start: s.start, end: s.end, text: s.text, translation: s.translation || "" })),
+      }),
+    }).then(readJson);
+    toast("已保存：" + r.path, 5000);
+  } catch (e) { toast("保存失败：" + e.message); }
+});
+
+// ---------- 取消 / 断点续跑 ----------
+async function cancelJob() {
+  if (!S.jobId) return;
+  try {
+    await fetch(`/api/jobs/${S.jobId}/cancel`, { method: "POST" }).then(readJson);
+    toast("已请求取消，等当前批次处理完就退出…", 3000);
+  } catch (e) { toast("取消失败：" + e.message); }
+}
+$("cancelBtn1").addEventListener("click", cancelJob);
+$("cancelBtn2").addEventListener("click", cancelJob);
+
+$("resumeBtn").addEventListener("click", async () => {
+  if (!S.jobId) return;
+  try {
+    await fetch(`/api/jobs/${S.jobId}/resume`, { method: "POST" }).then(readJson);
+    poll();
+  } catch (e) { toast("续跑失败：" + e.message); }
+});
+
+// ---------- 刷新恢复（无任务列表，只静默恢复最近一个未收尾的任务） ----------
+async function restoreLatest() {
+  try {
+    const jobs = await fetch("/api/jobs").then(readJson);
+    if (!jobs.length || !["transcribed", "done", "interrupted", "cancelled"].includes(jobs[0].status)) return;
+    const j = await fetch(`/api/jobs/${jobs[0].id}`).then(readJson);
+    clearTimeout(S.pollH);
+    S.jobId = j.id; S.job = j; S.name = j.source_name; S.lastSaved = j.saved_path || null;
+    $("resName").textContent = j.source_name;
+    if (j.source_path) setLocalPath(j.source_path);
+    plAttach(j.id, j.source_name);
+    renderJobState(j, true);
+    if (["pending", "running", "translating"].includes(j.status)) poll();
+  } catch (e) { /* ignore */ }
+}
+
+// ---------- 一键重置：界面回到初始状态（不动后台任务与本地设置） ----------
+$("resetBtn").addEventListener("click", () => {
+  clearTimeout(S.pollH);
+  clearTimeout(P.linkTimer);
+  P.jobId = null; P.extOn = false; P.hl = -1;
+  const link = $("plLink"); if (link) { link.hidden = true; link.textContent = ""; }
+  S.jobId = null; S.job = null; S.segments = []; S.name = ""; S.lastSaved = null;
+  S.applied = new Set();
+  $("result").hidden = true; $("step2").hidden = true;
+  $("progress1").classList.remove("show"); $("progress2").classList.remove("show");
+  hideCancels(); hideErrs();
+  $("resumeBtn").hidden = true;
+  $("step1Num").classList.remove("done"); $("step2Num").classList.remove("done");
+  $("localPath").value = ""; $("fileRow").hidden = true; $("startBtn").disabled = true;
+  $("resName").textContent = "—"; $("resMeta").textContent = "";
+  $("tbody").innerHTML = "";
+  toast("已重置界面（后台任务不受影响，刷新页面可重新挂上）");
+  window.scrollTo({ top: 0, behavior: "smooth" });
+});
+
+// ---------- 播放器（工作台核心：转录/翻译/播放同屏） ----------
+const P = {
+  jobId: null, job: null, layout: [], sig: "", offset: 0, offJob: null,
+  subs: true, big: false, active: -1, dragging: false, rowEl: null,
+  layoutTimer: null, saveTimer: null, proxyTimer: null,
+  linkTimer: null, extOn: false, hl: -1,
+};
+
+function plHms(sec) {
+  if (!isFinite(sec) || sec < 0) sec = 0;
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = Math.floor(sec % 60);
+  const pad = (n) => String(n).padStart(2, "0");
+  return h ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+// 港片排版参数按 1080p 基准等比缩放：主行 36、副行 30、描边 1.8/1.5、贴底 30
+function plShadow(r) {
+  const parts = [];
+  for (let i = 0; i < 8; i++) {
+    const a = i * Math.PI / 4;
+    parts.push(`${(Math.cos(a) * r).toFixed(2)}px ${(Math.sin(a) * r).toFixed(2)}px 0 #000`);
+  }
+  return parts.join(",") + `, ${(r * 0.5).toFixed(2)}px ${(r * 0.5).toFixed(2)}px 0 rgba(0,0,0,.75)`;
+}
+
+function plAttach(jobId, name) {
+  if (!jobId) return;
+  const v = $("video");
+  if (P.jobId !== jobId) {
+    P.jobId = jobId; P.layout = []; P.sig = ""; P.active = -1; P.offJob = null;
+    P.extOn = false; P.hl = -1;
+    const link = $("plLink"); if (link) { link.hidden = true; link.textContent = ""; }
+    v.pause();
+    v.src = `/api/media/${jobId}`;
+    $("plEmpty").hidden = true;
+    $("plProxy").hidden = true;
+    $("plHint").textContent = "";
+  }
+  $("player").hidden = false;
+  $("plName").textContent = name || $("plName").textContent;
+  // 自动播放：Electron 默认放行，网页版可能被策略拦下，拦了就提示点一下
+  v.play().catch(() => { $("plHint").textContent = "点一下画面开始播放"; });
+  // 双向联动：拉外部播放器的位置，也把自己的位置报上去
+  plPollLink();
+}
+
+// ---- 字幕排版：与服务端同一套断句（layout_segments） ----
+function plSegSig() {
+  let n = 0;
+  for (const s of S.segments) n += (s.text || "").length + (s.translation || "").length;
+  return S.segments.length + ":" + n;
+}
+function plScheduleLayout() {
+  clearTimeout(P.layoutTimer);
+  P.layoutTimer = setTimeout(plSyncLayout, 350);
+}
+function plSyncLayout() {
+  if (!P.jobId) return;
+  const sig = plSegSig();
+  if (sig === P.sig) return;
+  P.sig = sig;
+  const jobId = P.jobId;
+  fetch(`/api/jobs/${jobId}/layout?mode=bilingual`).then(readJson).then(r => {
+    if (P.jobId !== jobId) return;
+    P.layout = r.segments || [];
+    P.active = -1;          // 强制下一帧重画字幕
+    plDrawTicks();
+  }).catch(() => { });
+}
+
+function plActiveIndex(t) {
+  const L = P.layout;
+  let lo = 0, hi = L.length - 1, ans = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (L[mid].start + P.offset <= t) { ans = mid; lo = mid + 1; } else hi = mid - 1;
+  }
+  if (ans >= 0 && t < L[ans].end + P.offset) return ans;
+  return -1;
+}
+
+// t 之前最近一条字幕（不管此刻有没有字幕）——和后端的 near_index_at 同算法
+function plNearIndex(t) {
+  const L = P.layout;
+  let lo = 0, hi = L.length - 1, ans = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (L[mid].start + P.offset <= t) { ans = mid; lo = mid + 1; } else hi = mid - 1;
+  }
+  return ans;
+}
+
+function plShowSub(idx) {
+  const el = $("subs"), main = $("subsMain"), sub = $("subsSub");
+  if (idx < 0 || !P.layout[idx] || !P.subs) {
+    el.hidden = true; main.textContent = ""; sub.textContent = "";
+    return;
+  }
+  const e = P.layout[idx];
+  main.textContent = e.main || "";
+  sub.textContent = e.sub || "";
+  el.hidden = false;
+}
+
+function plHighlight(idx) {
+  if (P.rowEl) { P.rowEl.classList.remove("cur"); P.rowEl = null; }
+  if (idx < 0) return;
+  const row = $("tbody").children[idx];
+  if (!row) return;
+  row.classList.add("cur");
+  P.rowEl = row;
+  // 播放时把当前句带进视野；已经在视野里就不动，免得跟用户抢滚动
+  //
+  // 注意：播放器面板是 sticky 的，一直贴在视口上半截，会盖住下面的表格。
+  // 目标行得滚到面板**底下**才看得见——不然高亮行正好藏在面板后面，等于白做。
+  const panel = $("player");
+  const pad = panel ? panel.getBoundingClientRect().height + 12 : 0;
+  const r = row.getBoundingClientRect();
+  if (r.top < pad || r.bottom > window.innerHeight - 20) {
+    window.scrollTo({ top: window.scrollY + r.top - pad, behavior: "smooth" });
+  }
+}
+
+// 字幕层贴着视频画面摆：算出 object-fit:contain 之后的真实画面区域
+function plOverlayLayout() {
+  const v = $("video"), el = $("subs");
+  const boxW = v.clientWidth, boxH = v.clientHeight;
+  if (!boxW || !boxH) return;
+  const audioOnly = !v.videoWidth;
+  $("vwrap").classList.toggle("audio", audioOnly);
+  let cw = boxW, ch = boxH, k = 1;
+  if (!audioOnly) {
+    const s = Math.min(boxW / v.videoWidth, boxH / v.videoHeight);
+    cw = v.videoWidth * s; ch = v.videoHeight * s;
+    el.style.left = ((boxW - cw) / 2) + "px";
+    el.style.top = ((boxH - ch) / 2) + "px";
+    el.style.width = cw + "px";
+    el.style.height = ch + "px";
+    k = ch / 1080;
+  } else {
+    el.style.left = "0px"; el.style.top = "0px";
+    el.style.width = boxW + "px"; el.style.height = boxH + "px";
+  }
+  const big = P.big ? 1.35 : 1;
+  if (audioOnly) {
+    el.style.paddingBottom = "10px";
+    $("subsMain").style.fontSize = "20px";
+    $("subsSub").style.fontSize = "16px";
+    $("subsMain").style.textShadow = plShadow(1.2);
+    $("subsSub").style.textShadow = plShadow(1);
+  } else {
+    el.style.paddingBottom = (30 * k) + "px";
+    $("subsMain").style.fontSize = (36 * k * big) + "px";
+    $("subsSub").style.fontSize = (30 * k * big) + "px";
+    $("subsMain").style.textShadow = plShadow(1.8 * k);
+    $("subsSub").style.textShadow = plShadow(1.5 * k);
+  }
+}
+
+// 进度条上画每句字幕的刻度：一眼看出哪段有字幕、哪段空着
+function plDrawTicks() {
+  const cv = $("plTicks"), bar = $("plBar");
+  if (!cv || !bar) return;
+  const w = bar.clientWidth;
+  if (!w) return;
+  const h = 6, dpr = window.devicePixelRatio || 1;
+  cv.width = w * dpr; cv.height = h * dpr;
+  cv.style.width = w + "px"; cv.style.height = h + "px";
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  const dur = $("video").duration;
+  if (!dur || !isFinite(dur)) return;
+  ctx.fillStyle = "rgba(255,255,255,.38)";
+  for (const e of P.layout) {
+    ctx.fillRect(Math.round((e.start / dur) * w), 0, 1, h);
+  }
+}
+
+function plSeekTo(t) {
+  const v = $("video");
+  if (!isFinite(t)) return;
+  v.currentTime = Math.max(0, t);
+}
+function plSeekSegment(i) {
+  const s = S.segments[i];
+  if (!s) return;
+  // 跳到这句「校正后」的时间：偏移已经把时间轴修正过了
+  const t = (s.start || 0) + P.offset;
+  plSeekTo(t);
+  // 顺带把跳句指令发给后端：外部播放器下一轮轮询到就跳过去
+  plSendSeek(t);
+}
+function plJump(dir) {
+  const t = $("video").currentTime;
+  const idx = plActiveIndex(t);
+  let target = -1;
+  if (dir > 0) {
+    for (let i = 0; i < P.layout.length; i++) {
+      if (P.layout[i].start + P.offset > t + 0.15) { target = i; break; }
+    }
+  } else {
+    for (let i = P.layout.length - 1; i >= 0; i--) {
+      if (P.layout[i].start + P.offset < t - 0.15) { target = i; break; }
+    }
+  }
+  if (target >= 0) { plSeekTo(P.layout[target].start + P.offset); P.active = -1; }
+  else if (idx >= 0) { /* 已经在第一句/最后一句 */ }
+}
+
+// ---------- 双向联动：工作台 ⇄ 外部播放器 ----------
+//
+// 外部播放器（Rust 播放器）会定期把自己的播放位置报给后端；
+// 网页端拉到这个位置就把画面和表格高亮跟着挪过去——
+// 于是「用外部播放器看、用工作台审校字幕」两边能对上行。
+//
+// 反方向：网页端点表格里的一行，把跳句指令发给后端当信箱，
+// 外部播放器下一轮轮询 /state 时看到新指令就跳过去。
+
+// 把跳句指令发给后端（外部播放器会来取）
+function plSendSeek(t) {
+  if (!P.jobId) return;
+  fetch(`/api/jobs/${P.jobId}/seek`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ time: t }),
+  }).then(readJson).then(r => {
+    if (r && r.ok && P.extOn) toast(`已同步到外部播放器（${plHms(r.time)}）`);
+  }).catch(() => { });
+}
+
+// 轮询外部播放器的状态，并把自己的位置报上去
+function plPollLink() {
+  clearTimeout(P.linkTimer);
+  const jobId = P.jobId;
+  if (!jobId) return;
+  fetch(`/api/jobs/${jobId}/playback`).then(readJson).then(r => {
+    if (P.jobId !== jobId) return;
+    const src = (r.sources || {}).player || null;
+    const online = !!(src && src.online);
+    if (online !== P.extOn) {
+      P.extOn = online;
+      plShowLink(online, src);
+    }
+    if (online && src) {
+      // 外部播放器接管：本页让位——停掉本地播放，把位置挪到它那儿
+      const v = $("video");
+      if (!v.paused) v.pause();
+      const pos = src.position || 0;
+      if (Math.abs(v.currentTime - pos) > 0.8) {
+        try { v.currentTime = pos; } catch (e) { }
+      }
+      // 字幕层跟着外部播放器走：cue 为 -1 说明这会儿正处在两句之间的空档
+      // （对白稀疏的片子很常见），字幕层该收起来
+      if (src.cue !== P.active) {
+        P.active = src.cue;
+        plShowSub(src.cue);
+      }
+      // 表格高亮跟「刚经过的那一句」：空档期也不掉，不会一闪一闪的
+      const hl = src.near >= 0 ? src.near : src.cue;
+      if (hl >= 0 && hl !== P.hl) { P.hl = hl; plHighlight(hl); }
+      plShowLink(true, src);
+    }
+    // 本页自己的位置也报上去，后端就知道两个播放源各自在哪
+    const v = $("video");
+    fetch(`/api/jobs/${jobId}/playback`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        source: "web", position: v.currentTime || 0,
+        paused: !!v.paused, duration: v.duration || 0,
+      }),
+    }).catch(() => { });
+  }).catch(() => { }).then(() => {
+    if (P.jobId === jobId) P.linkTimer = setTimeout(plPollLink, 2000);
+  });
+}
+
+// 顶部的联动状态徽标
+function plShowLink(online, src) {
+  const el = $("plLink");
+  if (!el) return;
+  if (!online) { el.hidden = true; el.textContent = ""; return; }
+  el.hidden = false;
+  const near = src && src.near >= 0 ? src.near + 1 : 0;
+  el.textContent = `外部播放器在线${near ? ` · 第 ${near} 句` : ""} · 本页已跟随`;
+}
+
+// 主循环：字幕跟随播放头
+function plLoop() {
+  requestAnimationFrame(plLoop);
+  if (!P.jobId) return;
+  const v = $("video");
+  const dur = v.duration;
+  const t = v.currentTime;
+  $("plCur").textContent = plHms(t);
+  if (dur && isFinite(dur)) $("plDur").textContent = plHms(dur);
+  if (!P.dragging) {
+    const pct = (dur && isFinite(dur)) ? (t / dur) * 100 : 0;
+    $("plPlayed").style.width = pct + "%";
+    $("plKnob").style.left = pct + "%";
+  }
+  // 外部播放器接管时，本页的播放头不再驱动高亮（改由联动轮询驱动）
+  if (!P.extOn) {
+    const idx = plActiveIndex(t);
+    if (idx !== P.active) { P.active = idx; plShowSub(idx); }
+    // 高亮跟「刚经过的那一句」：落在两句之间的空档也不掉
+    const hl = plNearIndex(t);
+    if (hl >= 0 && hl !== P.hl) { P.hl = hl; plHighlight(hl); }
+  }
+}
+
+// ---- 控件 ----
+$("plPlay").addEventListener("click", () => {
+  const v = $("video");
+  if (v.paused) v.play().catch(() => { }); else v.pause();
+});
+$("video").addEventListener("play", () => { $("plPlay").textContent = "❚❚"; });
+$("video").addEventListener("pause", () => { $("plPlay").textContent = "▶"; });
+$("video").addEventListener("click", () => {
+  const v = $("video");
+  if (v.paused) v.play().catch(() => { }); else v.pause();
+});
+$("plMute").addEventListener("click", () => {
+  const v = $("video");
+  v.muted = !v.muted;
+  $("plMute").textContent = v.muted ? "有声" : "静音";
+});
+$("plFs").addEventListener("click", () => {
+  const w = $("vwrap");
+  if (document.fullscreenElement) document.exitFullscreen();
+  else if (w.requestFullscreen) w.requestFullscreen().catch(() => { });
+});
+$("plSubs").addEventListener("change", (e) => {
+  P.subs = e.target.checked;
+  localStorage.setItem("st_subs", P.subs ? "1" : "0");
+  P.active = -1;
+});
+$("plBig").addEventListener("change", (e) => {
+  P.big = e.target.checked;
+  localStorage.setItem("st_bigsub", P.big ? "1" : "0");
+  plOverlayLayout();
+});
+
+$("plOffset").addEventListener("input", () => {
+  P.offset = parseFloat($("plOffset").value) || 0;
+  $("plOffsetVal").textContent = (P.offset >= 0 ? "+" : "") + P.offset.toFixed(2) + "s";
+  P.active = -1;
+  if (!P.jobId) return;
+  clearTimeout(P.saveTimer);
+  P.saveTimer = setTimeout(() => {
+    fetch(`/api/jobs/${P.jobId}/offset`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ offset: P.offset }),
+    }).catch(() => { });
+  }, 400);
+});
+
+// 进度条：点/拖动跳转
+function plSeekFromEvent(ev) {
+  const bar = $("plBar"), dur = $("video").duration;
+  if (!dur || !isFinite(dur)) return;
+  const rect = bar.getBoundingClientRect();
+  const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+  $("video").currentTime = ratio * dur;
+}
+$("plBar").addEventListener("pointerdown", (ev) => {
+  P.dragging = true;
+  try { $("plBar").setPointerCapture(ev.pointerId); } catch (e) { }
+  plSeekFromEvent(ev);
+});
+$("plBar").addEventListener("pointermove", (ev) => { if (P.dragging) plSeekFromEvent(ev); });
+$("plBar").addEventListener("pointerup", (ev) => {
+  P.dragging = false;
+  try { $("plBar").releasePointerCapture(ev.pointerId); } catch (e) { }
+});
+
+// 浏览器放不了的封装（MKV/AVI）：给一条转 MP4 的退路
+$("plProxy").addEventListener("click", async () => {
+  if (!P.jobId) return;
+  $("plProxy").disabled = true;
+  $("plHint").textContent = "正在转 MP4 代理（重编码可能要几分钟）…";
+  try {
+    await fetch(`/api/jobs/${P.jobId}/proxy`, { method: "POST" }).then(readJson);
+    plPollProxy();
+  } catch (e) {
+    $("plHint").textContent = "转换启动失败：" + e.message;
+    $("plProxy").disabled = false;
+  }
+});
+function plPollProxy() {
+  clearInterval(P.proxyTimer);
+  P.proxyTimer = setInterval(async () => {
+    try {
+      const j = await fetch(`/api/jobs/${P.jobId}`).then(readJson);
+      const st = j.proxy_status;
+      if (st === "running") {
+        $("plHint").textContent = `正在转 MP4 代理 ${Math.round((j.proxy_progress || 0) * 100)}%`;
+      } else if (st === "done") {
+        clearInterval(P.proxyTimer);
+        $("plHint").textContent = "MP4 代理已就绪，正在切换播放…";
+        const v = $("video");
+        v.src = `/api/media/${P.jobId}?v=${Date.now()}`;
+        v.play().catch(() => { });
+        $("plProxy").hidden = true;
+      } else if (st === "error") {
+        clearInterval(P.proxyTimer);
+        $("plHint").textContent = "转换失败：" + (j.proxy_error || "未知错误");
+        $("plProxy").disabled = false;
+      }
+    } catch (e) { clearInterval(P.proxyTimer); }
+  }, 1000);
+}
+
+$("video").addEventListener("error", () => {
+  const err = $("video").error;
+  if (!err) return;
+  if (err.code === 3 || err.code === 4) {
+    $("plProxy").hidden = false;
+    $("plHint").textContent = "浏览器放不了这个封装（MKV/AVI 等），转一份 MP4 就能播";
+  } else {
+    $("plHint").textContent = "播放失败：" + (err.message || "未知错误");
+  }
+});
+$("video").addEventListener("loadedmetadata", () => {
+  plOverlayLayout(); plDrawTicks();
+  const v = $("video");
+  const bits = [];
+  if (v.videoWidth) bits.push(`${v.videoWidth}×${v.videoHeight}`);
+  if (isFinite(v.duration)) bits.push(`时长 ${plHms(v.duration)}`);
+  if (P.job && P.job.proxy_mode) bits.push("MP4 代理");
+  $("plMeta").textContent = bits.join(" · ") || "本地播放，媒体不出本机";
+});
+$("video").addEventListener("durationchange", plDrawTicks);
+window.addEventListener("resize", () => { plOverlayLayout(); plDrawTicks(); });
+
+// 快捷键：空格 / ← → / ↑ ↓（在输入框里不抢）
+document.addEventListener("keydown", (ev) => {
+  const tag = ((ev.target && ev.target.tagName) || "").toLowerCase();
+  if (tag === "textarea" || tag === "input" || tag === "select" || (ev.target && ev.target.isContentEditable)) return;
+  if (!P.jobId) return;
+  const v = $("video");
+  if (ev.code === "Space") { ev.preventDefault(); if (v.paused) v.play().catch(() => { }); else v.pause(); }
+  else if (ev.key === "ArrowLeft") { ev.preventDefault(); plSeekTo(v.currentTime - 5); }
+  else if (ev.key === "ArrowRight") { ev.preventDefault(); plSeekTo(v.currentTime + 5); }
+  else if (ev.key === "ArrowUp") { ev.preventDefault(); plJump(-1); }
+  else if (ev.key === "ArrowDown") { ev.preventDefault(); plJump(1); }
+});
+
+// ---------- 初始化 ----------
+P.subs = localStorage.getItem("st_subs") !== "0";
+P.big = localStorage.getItem("st_bigsub") === "1";
+$("plSubs").checked = P.subs;
+$("plBig").checked = P.big;
+refreshStatus();
+restoreLatest();
+setInterval(refreshStatus, 15000);
+requestAnimationFrame(plLoop);
+</script>
+</body>
+</html>

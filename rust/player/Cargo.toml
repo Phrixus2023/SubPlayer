@@ -1,0 +1,23 @@
+[package]
+name = "subtrans-player"
+version = "0.1.0"
+edition = "2021"
+description = "subtrans 桌面播放器：libmpv 内核 + 自建界面"
+
+[[bin]]
+name = "subtrans-player"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+egui = "0.38"
+egui-winit = "0.38"
+egui_glow = { version = "0.38", features = ["winit"] }
+glow = "0.17"
+glutin = "0.32"
+libloading = "0.9.1"
+winit = "0.30.13"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
