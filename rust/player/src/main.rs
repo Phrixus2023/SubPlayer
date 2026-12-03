@@ -29,6 +29,7 @@ mod positions;
 mod style;
 mod subs;
 mod table;
+mod theme;
 mod ui;
 mod ui_types;
 mod video;
@@ -1848,6 +1849,8 @@ fn create_gui(elwt: &ActiveEventLoop, window: &Window) -> Result<Gui> {
         Some(p) => eprintln!("界面字体：{p}"),
         None => eprintln!("警告：没找到系统中文字体，界面中文可能显示为方框"),
     }
+    // 配色 / 圆角 / 间距 / 字阶：默认视觉太像调试工具，见 theme.rs
+    theme::apply(&ctx);
 
     Ok(Gui {
         ctx,

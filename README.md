@@ -139,6 +139,9 @@ libmpv 的 DLL 放在 `vendor/mpv/`，程序按 `SUBT_MPV_DLL` → exe 目录 �
 - **渲染后端选 OpenGL 不是 wgpu**：wgpu 在 Windows 上走 DXGI flip-model，
   那种交换链和子 HWND 的合成会打架；OpenGL 走 GDI 合成路径，和子窗口共存是成熟方案
 - **进度条带字幕刻度**：解析外挂 ASS/SSA/SRT/VTT 的时间轴，每句一个刻度（密了会抽样显示）
+- **界面主题集中在一处**：`src/theme.rs` 管调色板、圆角、间距、字阶，`ui.rs` 只负责摆放。
+  顶栏用强调色竖条 + 胶囊标签（引擎 / 句数），控制栏是「进度条在上、按钮在下」；
+  字幕表有表头色带、斑马纹、当前行左侧强调边；主操作用实心强调色，次要用描边按钮
 - **进度条可以拖**：点一下跳过去，按住拖就一路跟手（`src/ui.rs`）
   - 两个坑：egui 的 `Sense::click()` 只接点击不接拖动，得用 `Sense::click_and_drag()`；
     `interact_pointer_pos()` 是**按下时**的位置，拖动要用 `hover_pos()` 才是当前指针
@@ -305,7 +308,8 @@ rust/player/    Rust 桌面播放器（libmpv 内核 + 自建界面，跨端路�
   src/mpv/mod.rs  运行时动态加载 DLL + 安全封装
   src/engine.rs   Engine trait（换内核的隔离层）+ libmpv 实现
   src/host.rs     Win32 子窗口容器（给 mpv 画面用，让 UI 和画面共处一个窗口）
-  src/ui.rs       egui 界面（控制栏、刻度进度条、播放列表、提示浮层）
+  src/ui.rs       egui 界面（顶栏、控制栏、字幕表、查找栏、样式面板）
+  src/theme.rs    主题：调色板、圆角、间距、字阶，以及胶囊标签 / 主次按钮 / 卡片
   src/subs.rs     ASS / SRT 解析（只取时间轴和文本：刻度 + 当前行）
   src/fonts.rs    中文字体（运行时找系统字体，不往仓库塞字体文件）
   src/caps.rs     能力表：命令清单 + 分发（--describe / 控制通道 / MCP 的唯一事实源）

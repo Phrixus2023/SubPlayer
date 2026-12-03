@@ -89,7 +89,8 @@ MCP      = 接口标准    --mcp，标准 JSON-RPC 2.0（stdio）
 | `subs.rs` | 445 | 字幕解析：`parse_ass` / `parse_srt` / `parse_vtt`；`cue_at` / `cue_index_at` |
 | `positions.rs` | 395 | 断点记忆（`%APPDATA%\subtrans\positions.json`） |
 | `workbench.rs` | 392 | 工作台联动（HTTP 用 absolute-form） |
-| `ui.rs` | 1228 | egui 界面：顶栏、控制栏、字幕表、查找栏、样式面板。`CONTROLS_H` 78px 是算出来的（8+8 内边距 + 30 按钮行 + 3 行距 + 26 进度条），加控件要同步改 |
+| `ui.rs` | 1338 | egui 界面：顶栏、控制栏、字幕表、查找栏、样式面板。只管摆放，**颜色/圆角/间距在 `theme.rs`**。`TOPBAR_H` 40、`CONTROLS_H` 74 都是算出来的（8+8 内边距 + 20 进度条 + 6 间距 + 30 按钮行），加控件要同步改 |
+| `theme.rs` | 308 | 主题：调色板、`Visuals`/`Spacing`/`TextStyle`、胶囊标签、次级/主按钮、卡片、1px 分隔线 |
 | `http.rs` | 305 | 手写 HTTP 客户端（无 reqwest/tokio），GET/POST/PUT |
 | `mpv/` | 557 | FFI 封装：`mod.rs`（动态加载）、`render.rs`（render API）、`ffi.rs` |
 | `video.rs` | 115 | 画面落点（FBO + 纹理） |

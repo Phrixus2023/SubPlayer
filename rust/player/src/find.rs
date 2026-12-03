@@ -458,7 +458,7 @@ mod tests {
 
     #[test]
     fn changing_query_resets_cursor_but_editing_does_not() {
-        let mut rows = vec![row("a", ""), row("a", "")];
+        let rows = vec![row("a", ""), row("a", "")];
         let mut st = FindState {
             query: "a".into(),
             ..Default::default()
