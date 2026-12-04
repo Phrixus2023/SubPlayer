@@ -906,7 +906,7 @@ fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
                 });
             // 重载：后端说「字幕已变化」时用它拉回最新的一份。
             // 有未落盘的改动时不给按——那等于把用户刚改的东西扔掉。
-            let can_reload = !tbl.dirty;
+            let can_reload = !tbl.dirty && !tbl.saving;
             if ui
                 .add_enabled(can_reload, theme::ghost_button("重载"))
                 .on_hover_text(if can_reload {
@@ -1037,6 +1037,7 @@ fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
 
     let cur = tbl.current;
     let editable = tbl.editable();
+    let sub_offset = tbl.sub_offset;
     let job = tbl.job_id.clone();
     let mut edited = false;
     let mut seek: Option<f64> = None;
@@ -1113,16 +1114,28 @@ fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
                             } else {
                                 "点一下从这儿播"
                             };
-                            let t0 = time_handle(ui, &ts(r.start), HANDLE_W, editable, is_cur)
-                                .on_hover_text(format!("开头 {drag_tip}"));
+                            let t0 = time_handle(
+                                ui,
+                                &ts(r.start + sub_offset),
+                                HANDLE_W,
+                                editable,
+                                is_cur,
+                            )
+                            .on_hover_text(format!("开头 {drag_tip}"));
                             ui.add_sized(
                                 [ARROW_W, ROW_H],
                                 egui::Label::new(
                                     RichText::new("→").size(9.0).color(TEXT_FAINT),
                                 ),
                             );
-                            let t1 = time_handle(ui, &ts(r.end), HANDLE_W, editable, is_cur)
-                                .on_hover_text(format!("结尾 {drag_tip}"));
+                            let t1 = time_handle(
+                                ui,
+                                &ts(r.end + sub_offset),
+                                HANDLE_W,
+                                editable,
+                                is_cur,
+                            )
+                            .on_hover_text(format!("结尾 {drag_tip}"));
                             if editable {
                                 if nudge_btn(ui, "+")
                                     .on_hover_text("整句推后 0.1 秒")
@@ -1141,12 +1154,12 @@ fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
                                 }
                             }
                             if t0.clicked() {
-                                seek = Some(r.start);
+                                seek = Some(r.start + sub_offset);
                                 picked = Some(i);
                             }
                             if t1.clicked() {
                                 // 跳到结尾前一点：直接跳到 end 会正好看到字幕消失
-                                seek = Some((r.end - 0.3).max(r.start));
+                                seek = Some((r.end - 0.3).max(r.start) + sub_offset);
                                 picked = Some(i);
                             }
                         });
@@ -1505,6 +1518,7 @@ mod tests {
             total: rows.len(),
             rows,
             status: "transcribed".into(),
+            sub_offset: 0.0,
             dirty: false,
             last_edit: None,
             saving: false,
@@ -1519,6 +1533,7 @@ mod tests {
             save_kind: table::SAVE_KIND_DEFAULT.into(),
             find: Default::default(),
             focus_row: None,
+            io: Default::default(),
         }
     }
 

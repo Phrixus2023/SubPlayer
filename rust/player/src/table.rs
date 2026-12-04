@@ -17,6 +17,7 @@
 //!
 //! 两者都要维持 `rows` 按 `start` 升序——`row_at` 的二分定位靠它。
 
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::find::{self, FindState, Query};
@@ -29,6 +30,76 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// 一句最短能缩到多长（秒）。拖到头也留这么一点：`start >= end` 会让
 /// ASS/SRT 导出出空行，`row_covering` 也就永远命中不了。
 const MIN_DUR: f64 = 0.05;
+
+/// 后台保存结果。`revision` 对应发出请求时的编辑版本；响应回来时若又有
+/// 新编辑，只结束“正在保存”状态，不能清掉新改动的 dirty 标记。
+pub struct SaveResult {
+    pub revision: u64,
+    pub result: Result<(), String>,
+}
+
+/// 后台刷新结果；任务详情在 UI 线程合并，避免覆盖正在编辑的行。
+pub struct RefreshResult {
+    pub result: Result<Value, String>,
+}
+
+/// 首次/切换任务时的整表加载结果。
+pub struct LoadResult {
+    pub job_id: String,
+    pub generation: u64,
+    pub result: Result<SegTable, String>,
+}
+
+/// 后台请求在 UI 线程合并后产生的提示。
+pub enum TableEvent {
+    /// 自动保存失败；`notify` 只在这是该错误第一次出现时为真。
+    SaveFailed { message: String, notify: bool },
+}
+
+struct SaveRequest {
+    endpoint: Endpoint,
+    job_id: String,
+    body: String,
+    revision: u64,
+    tx: mpsc::Sender<SaveResult>,
+}
+
+struct RefreshRequest {
+    endpoint: Endpoint,
+    job_id: String,
+    tx: mpsc::Sender<RefreshResult>,
+}
+
+/// 后台请求状态集中放置；测试构造表时用 `Default` 就能得到独立通道。
+pub(crate) struct TableIo {
+    /// 每次实际编辑或开始保存都会递增，用于丢弃保存前发出的旧刷新快照。
+    edit_revision: u64,
+    save_revision: Option<u64>,
+    save_rx: mpsc::Receiver<SaveResult>,
+    save_tx: mpsc::Sender<SaveResult>,
+    refresh_in_flight: bool,
+    /// 发出刷新时的编辑版本；响应回来时版本不同说明它可能是保存前的旧快照。
+    refresh_revision: Option<u64>,
+    refresh_rx: mpsc::Receiver<RefreshResult>,
+    refresh_tx: mpsc::Sender<RefreshResult>,
+}
+
+impl Default for TableIo {
+    fn default() -> Self {
+        let (save_tx, save_rx) = mpsc::channel();
+        let (refresh_tx, refresh_rx) = mpsc::channel();
+        Self {
+            edit_revision: 0,
+            save_revision: None,
+            save_rx,
+            save_tx,
+            refresh_in_flight: false,
+            refresh_revision: None,
+            refresh_rx,
+            refresh_tx,
+        }
+    }
+}
 
 /// 能存到视频同目录的格式：`(给后端的值, 界面上的字)`。
 ///
@@ -128,6 +199,9 @@ pub struct SegTable {
     pub total: usize,
     /// 任务状态（running/transcribed/…）：执行中不许编辑
     pub status: String,
+    /// 整体字幕偏移。`rows` 里保存的是 ASR 原始时间，显示、高亮和跳句
+    /// 使用的是 `原始时间 + sub_offset` 后的媒体时间轴。
+    pub sub_offset: f64,
     /// 有改动还没落盘
     pub dirty: bool,
     /// 最后一次编辑的时刻（防抖用）
@@ -156,57 +230,67 @@ pub struct SegTable {
     pub find: FindState,
     /// 上一帧有输入焦点的行（「只看匹配」时要把它留下）
     pub focus_row: Option<usize>,
+    /// 后台保存/刷新及其编辑版本（同 crate 的测试构造器需要初始化）。
+    pub(crate) io: TableIo,
+}
+
+/// 只做 HTTP + JSON 解析；由调用方决定同步等待还是放到后台线程。
+pub fn load_detail(ep: &Endpoint, job_id: &str) -> Result<SegTable, String> {
+    let resp = http::get(
+        ep,
+        &format!("/api/jobs/{job_id}"),
+        None,
+        TIMEOUT,
+    )?;
+    if !resp.is_ok() {
+        return Err(http_error(&resp));
+    }
+    let v = Value::parse(&resp.text()).ok_or_else(|| "任务详情不是合法 JSON".to_string())?;
+    let mut t = SegTable {
+        job_id: job_id.to_string(),
+        rows: Vec::new(),
+        total: 0,
+        status: String::new(),
+        sub_offset: 0.0,
+        dirty: false,
+        last_edit: None,
+        saving: false,
+        saved_at: None,
+        error: None,
+        follow: true,
+        scroll_to: None,
+        current: None,
+        target_lang: "zh".to_string(),
+        save_fmt: SAVE_FMT_DEFAULT.to_string(),
+        save_kind: SAVE_KIND_DEFAULT.to_string(),
+        find: FindState::default(),
+        focus_row: None,
+        sel: None,
+        io: TableIo::default(),
+    };
+    t.apply(&v);
+    Ok(t)
 }
 
 impl SegTable {
-    /// 拉一个任务的全部字幕段
-    pub fn load(ep: &Endpoint, job_id: &str) -> Result<SegTable, String> {
-        let resp = http::get(
-            ep,
-            &format!("/api/jobs/{job_id}"),
-            None,
-            TIMEOUT,
-        )?;
-        if !resp.is_ok() {
-            return Err(http_error(&resp));
-        }
-        let v = Value::parse(&resp.text()).ok_or_else(|| "任务详情不是合法 JSON".to_string())?;
-        let mut t = SegTable {
-            job_id: job_id.to_string(),
-            rows: Vec::new(),
-            total: 0,
-            status: String::new(),
-            dirty: false,
-            last_edit: None,
-            saving: false,
-            saved_at: None,
-            error: None,
-            follow: true,
-            scroll_to: None,
-            current: None,
-            target_lang: "zh".to_string(),
-            save_fmt: SAVE_FMT_DEFAULT.to_string(),
-            save_kind: SAVE_KIND_DEFAULT.to_string(),
-            find: FindState::default(),
-            focus_row: None,
-            sel: None,
-        };
-        t.apply(&v);
-        Ok(t)
-    }
-
-    /// 用一份任务详情刷新（句数变了才重建行；有未落盘的改动就不动）
+    /// 用一份任务详情刷新（有编辑或保存在途时只更新安全字段，不重建行）。
     pub fn apply(&mut self, v: &Value) {
         self.status = v
             .get("status")
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .to_string();
+        self.sub_offset = v
+            .get("sub_offset")
+            .and_then(|x| x.as_f64())
+            .unwrap_or(0.0);
         let segs = v.get("segments").and_then(|x| x.as_array()).unwrap_or(&[]);
         let n = segs.len();
-        // 有改动时不能重建：会把用户正在敲的那几行（甚至整表）冲掉
-        if self.dirty && n == self.total {
-            self.total = n;
+        // 有未保存改动，或保存请求还在途时，绝不能整表重建：
+        // 转录新增句子会让 n != total，旧实现在这一支反而把用户输入全冲掉。
+        // 等 dirty/saving 都结束后再刷新；若后端 total 已变，保存会被乐观锁拒绝，
+        // 用户至少能保留内存里的原文并看到错误，而不是静默丢失。
+        if self.dirty || self.saving {
             return;
         }
         self.rows = segs
@@ -231,15 +315,52 @@ impl SegTable {
         self.find.mark_stale();
     }
 
-    /// 拉一次任务详情（转录中字幕后段会陆续出现）
-    pub fn refresh(&mut self, ep: &Endpoint) -> Result<(), String> {
-        let resp = http::get(ep, &format!("/api/jobs/{}", self.job_id), None, TIMEOUT)?;
-        if !resp.is_ok() {
-            return Err(http_error(&resp));
+    /// 收后台刷新结果。返回失败原因，由调用方决定是否写日志。
+    pub fn poll_refresh(&mut self) -> Option<String> {
+        let mut failure = None;
+        while let Ok(result) = self.io.refresh_rx.try_recv() {
+            self.io.refresh_in_flight = false;
+            let revision = self.io.refresh_revision.take();
+            match result.result {
+                // 请求发出后发生过编辑：这份详情可能比刚保存的内容还旧，
+                // 即使保存响应已经先到，也绝不能拿它覆盖 rows。
+                Ok(v) if revision == Some(self.io.edit_revision) => self.apply(&v),
+                Ok(_) => {}
+                Err(e) => failure = Some(e),
+            }
         }
-        let v = Value::parse(&resp.text()).ok_or_else(|| "任务详情不是合法 JSON".to_string())?;
-        self.apply(&v);
-        Ok(())
+        failure
+    }
+
+    /// 启动一次后台刷新；同一时刻只允许一个请求。
+    pub fn request_refresh(&mut self, ep: &Endpoint) {
+        if self.io.refresh_in_flight {
+            return;
+        }
+        self.io.refresh_in_flight = true;
+        self.io.refresh_revision = Some(self.io.edit_revision);
+        let req = RefreshRequest {
+            endpoint: ep.clone(),
+            job_id: self.job_id.clone(),
+            tx: self.io.refresh_tx.clone(),
+        };
+        std::thread::spawn(move || {
+            let result = http::get(
+                &req.endpoint,
+                &format!("/api/jobs/{}", req.job_id),
+                None,
+                TIMEOUT,
+            )
+            .map_err(|e| e)
+            .and_then(|resp| {
+                if !resp.is_ok() {
+                    return Err(http_error(&resp));
+                }
+                Value::parse(&resp.text())
+                    .ok_or_else(|| "任务详情不是合法 JSON".to_string())
+            });
+            let _ = req.tx.send(RefreshResult { result });
+        });
     }
 
     /// 转录/翻译正在跑的时候不给编辑：后端下一轮检查点会整段覆盖
@@ -248,10 +369,16 @@ impl SegTable {
     }
 
     /// 记一笔编辑（改动由 UI 直接写进 rows，这里只管防抖计时）
+    fn next_revision(&mut self) -> u64 {
+        self.io.edit_revision = self.io.edit_revision.wrapping_add(1);
+        self.io.edit_revision
+    }
+
     pub fn note_edit(&mut self) {
         self.dirty = true;
         self.last_edit = Some(Instant::now());
         self.error = None;
+        self.next_revision();
         // 文本变了，查找结果得重算（高亮位置、命中计数都靠它）
         self.find.mark_stale();
     }
@@ -322,14 +449,132 @@ impl SegTable {
             .unwrap_or(false)
     }
 
-    /// 整表写回后端
+    /// 启动一次后台整表保存。同一时刻只允许一个请求；返回是否真的发出。
+    pub fn request_save(&mut self, ep: &Endpoint) -> bool {
+        if self.saving || !self.editable() {
+            return false;
+        }
+        self.saving = true;
+        let revision = self.next_revision();
+        self.io.save_revision = Some(revision);
+        let req = SaveRequest {
+            endpoint: ep.clone(),
+            job_id: self.job_id.clone(),
+            body: self.body_json().to_json(),
+            revision,
+            tx: self.io.save_tx.clone(),
+        };
+        std::thread::spawn(move || {
+            let result = http::post_json(
+                &req.endpoint,
+                &format!("/api/jobs/{}/segments", req.job_id),
+                &req.body,
+                TIMEOUT,
+            )
+            .map(|resp| {
+                if resp.is_ok() {
+                    Ok(())
+                } else {
+                    Err(http_error(&resp))
+                }
+            })
+            .and_then(|r| r);
+            let _ = req.tx.send(SaveResult {
+                revision: req.revision,
+                result,
+            });
+        });
+        true
+    }
+
+    /// 收取后台保存结果。UI 线程每帧调用，不等待网络。
+    pub fn poll_saves(&mut self) -> Vec<TableEvent> {
+        let mut events = Vec::new();
+        while let Ok(result) = self.io.save_rx.try_recv() {
+            if self.io.save_revision != Some(result.revision) {
+                continue;
+            }
+            self.saving = false;
+            self.io.save_revision = None;
+            let stale = result.revision != self.io.edit_revision;
+            match result.result {
+                Ok(()) => {
+                    self.saved_at = Some(Instant::now());
+                    if stale {
+                        // 请求发出后用户又改了内容：新版本仍然 dirty，
+                        // 由防抖逻辑紧接着再保存一次。
+                        self.dirty = true;
+                    } else {
+                        self.dirty = false;
+                        self.last_edit = None;
+                        self.error = None;
+                    }
+                }
+                Err(msg) => {
+                    self.dirty = true;
+                    let notify = self.error.is_none();
+                    self.error = Some(msg.clone());
+                    // 失败后不要每帧重试；从现在起再走一次防抖。
+                    self.last_edit = Some(Instant::now());
+                    events.push(TableEvent::SaveFailed { message: msg, notify });
+                }
+            }
+        }
+        events
+    }
+
+    /// 退出/切换任务前等待正在进行的保存。只在明确需要确保落盘时调用。
+    /// 返回 Err 时调用方应取消切换，避免把可能还没存上的旧表直接丢掉。
+    pub fn wait_for_save(&mut self) -> Result<(), String> {
+        if !self.saving {
+            return Ok(());
+        }
+        match self.io.save_rx.recv_timeout(TIMEOUT) {
+            Ok(result) => {
+                self.saving = false;
+                self.io.save_revision = None;
+                let stale = result.revision != self.io.edit_revision;
+                match result.result {
+                    Ok(()) if !stale => {
+                        self.dirty = false;
+                        self.last_edit = None;
+                        self.error = None;
+                        self.saved_at = Some(Instant::now());
+                        Ok(())
+                    }
+                    // 响应之后又有新编辑：旧版本确实存上了，但新版本仍待保存。
+                    Ok(()) => {
+                        self.dirty = true;
+                        Ok(())
+                    }
+                    Err(e) => {
+                        self.dirty = true;
+                        self.error = Some(e.clone());
+                        self.last_edit = Some(Instant::now());
+                        Err(e)
+                    }
+                }
+            }
+            Err(_) => {
+                // 超时或后台线程丢失：保留 dirty，界面/日志仍能提示未保存。
+                self.saving = false;
+                self.io.save_revision = None;
+                self.dirty = true;
+                Err("等待字幕保存超时，请确认工作台后端仍在运行".to_string())
+            }
+        }
+    }
+
+    /// 同步保存：仅用于用户明确点击“提交/导出”和测试；自动保存走后台。
     pub fn save(&mut self, ep: &Endpoint) -> Result<(), String> {
+        if self.saving {
+            return Err("上一次保存还没完成，请稍候".to_string());
+        }
         if !self.editable() {
             return Err("任务正在执行，暂时不能保存".to_string());
         }
         self.saving = true;
-        // 先清 dirty：保存失败时再置回来，避免保存期间又触发一次
-        self.dirty = false;
+        let revision = self.next_revision();
         let body = self.body_json().to_json();
         let r = http::post_json(
             ep,
@@ -342,6 +587,10 @@ impl SegTable {
             Ok(resp) if resp.is_ok() => {
                 self.saved_at = Some(Instant::now());
                 self.error = None;
+                if revision == self.io.edit_revision {
+                    self.dirty = false;
+                    self.last_edit = None;
+                }
                 Ok(())
             }
             Ok(resp) => {
@@ -376,11 +625,22 @@ impl SegTable {
         body
     }
 
-    /// 第几行是某个播放位置（时间轴有序，二分）
+    /// 原始字幕时间 → 媒体时间。
+    pub fn media_time(&self, subtitle_time: f64) -> f64 {
+        subtitle_time + self.sub_offset
+    }
+
+    /// 媒体播放位置 → 字幕原始时间（二分查找用）。
+    pub fn subtitle_time(&self, media_pos: f64) -> f64 {
+        media_pos - self.sub_offset
+    }
+
+    /// 第几行是某个播放位置（媒体时间轴，二分）
     pub fn row_at(&self, pos: f64) -> Option<usize> {
+        let raw = self.subtitle_time(pos);
         let i = self
             .rows
-            .partition_point(|r| r.start <= pos)
+            .partition_point(|r| r.start <= raw)
             .saturating_sub(1);
         self.rows.get(i).map(|_| i)
     }
@@ -390,12 +650,13 @@ impl SegTable {
     /// 和 `row_at` 的区别是句子之间的空隙：高亮（"播到哪儿了"）算在上一句上，
     /// 显示（"现在该出哪句字幕"）空隙就该空着，否则上一句会一直挂在画面上。
     pub fn row_covering(&self, pos: f64) -> Option<usize> {
+        let raw = self.subtitle_time(pos);
         let i = self
             .rows
-            .partition_point(|r| r.start <= pos)
+            .partition_point(|r| r.start <= raw)
             .checked_sub(1)?;
         let r = self.rows.get(i)?;
-        (pos <= r.end).then_some(i)
+        (raw <= r.end).then_some(i)
     }
 
     /// 整句平移 delta 秒（微调用），返回新的起点；动不了就返回 None。
@@ -444,6 +705,7 @@ impl SegTable {
         self.dirty = true;
         self.last_edit = Some(Instant::now());
         self.error = None;
+        self.next_revision();
     }
 
     /// 拖某一端 delta 秒，返回新值；夹在原地（没动）返回 None。
@@ -534,6 +796,7 @@ mod tests {
             total: rows.len(),
             rows,
             status: "transcribed".into(),
+            sub_offset: 0.0,
             dirty: false,
             last_edit: None,
             saving: false,
@@ -548,6 +811,7 @@ mod tests {
             find: FindState::default(),
             focus_row: None,
             sel: None,
+            io: TableIo::default(),
         }
     }
 
@@ -577,16 +841,28 @@ mod tests {
     }
 
     #[test]
-    fn editing_blocks_table_rebuild() {
+    fn editing_or_saving_blocks_table_rebuild() {
         let json = r#"{"status":"running","segments":[{"start":0,"end":1,"text":"a"}]}"#;
         let mut t = table(vec![row(0.0, 1.0, "用户改过")]);
         t.dirty = true;
         t.apply(&Value::parse(json).unwrap());
-        // 有未落盘的改动：句数没变就不能拿服务端的旧文本盖掉
         assert_eq!(t.rows[0].text, "用户改过");
-        // 句数变了就得重建：转录又出了新句子，这时候表必须跟着长
+
+        // 转录新增句子导致句数变化，也不能趁机整表重建冲掉输入。
         let json2 = r#"{"status":"running","segments":[
             {"start":0,"end":1,"text":"a"},{"start":1,"end":2,"text":"b"}]}"#;
+        t.apply(&Value::parse(json2).unwrap());
+        assert_eq!(t.rows.len(), 1);
+        assert_eq!(t.total, 1);
+
+        // 自动保存请求在途时，即使 dirty 已暂时清空也必须保护 rows。
+        t.dirty = false;
+        t.saving = true;
+        t.apply(&Value::parse(json2).unwrap());
+        assert_eq!(t.rows.len(), 1);
+
+        // 保存完成且没有新编辑后，下一次刷新才能安全追上新增句子。
+        t.saving = false;
         t.apply(&Value::parse(json2).unwrap());
         assert_eq!(t.rows.len(), 2);
         assert_eq!(t.total, 2);
@@ -743,6 +1019,85 @@ mod tests {
     }
 
     #[test]
+    fn stale_save_response_does_not_clear_newer_edits() {
+        let mut t = table(vec![row(0.0, 1.0, "a")]);
+        t.note_edit();
+        let first_rev = t.io.edit_revision;
+        let tx = t.io.save_tx.clone();
+        t.saving = true;
+        t.io.save_revision = Some(first_rev);
+
+        // 第一个请求发出后，用户又输入了新内容。
+        t.note_edit();
+        let second_rev = t.io.edit_revision;
+        tx.send(SaveResult {
+            revision: first_rev,
+            result: Ok(()),
+        })
+        .unwrap();
+        let events = t.poll_saves();
+        assert!(events.is_empty());
+        assert!(!t.saving, "旧请求结束后应允许保存新版本");
+        assert!(t.dirty, "旧响应不能把随后输入的新改动标记为已保存");
+
+        t.saving = true;
+        t.io.save_revision = Some(second_rev);
+        tx.send(SaveResult {
+            revision: second_rev,
+            result: Ok(()),
+        })
+        .unwrap();
+        t.poll_saves();
+        assert!(!t.dirty);
+        assert_eq!(t.io.save_revision, None);
+    }
+
+    #[test]
+    fn stale_refresh_snapshot_cannot_overwrite_newer_edit() {
+        let mut t = table(vec![row(0.0, 1.0, "新输入")]);
+        let rev = t.io.edit_revision;
+        t.io.refresh_in_flight = true;
+        t.io.refresh_revision = Some(rev);
+        // 开始保存也会推进版本：保存前发出的刷新响应可能是旧后端快照。
+        t.next_revision();
+        let json = r#"{"status":"done","segments":[{"start":0,"end":1,"text":"旧快照"}]}"#;
+        t.io
+            .refresh_tx
+            .send(RefreshResult {
+                result: Ok(Value::parse(json).unwrap()),
+            })
+            .unwrap();
+        assert!(t.poll_refresh().is_none());
+        assert_eq!(t.rows[0].text, "新输入");
+    }
+
+    #[test]
+    fn save_failure_notifies_once_and_keeps_dirty() {
+        let mut t = table(vec![row(0.0, 1.0, "a")]);
+        t.note_edit();
+        let rev = t.io.edit_revision;
+        let tx = t.io.save_tx.clone();
+        t.saving = true;
+        t.io.save_revision = Some(rev);
+        tx.send(SaveResult {
+            revision: rev,
+            result: Err("后端忙".into()),
+        })
+        .unwrap();
+
+        let events = t.poll_saves();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            TableEvent::SaveFailed { message, notify } => {
+                assert_eq!(message, "后端忙");
+                assert!(*notify);
+            }
+        }
+        assert!(t.dirty);
+        assert_eq!(t.error.as_deref(), Some("后端忙"));
+    }
+
+    #[test]
     fn body_carries_total_and_all_rows() {
         let t = table(vec![row(0.0, 1.5, "a"), row(1.5, 2.0, "b")]);
         let body = t.body_json();
@@ -754,6 +1109,21 @@ mod tests {
         let mut t2 = table(vec![row(0.0, 1.0, "你好")]);
         t2.note_edit();
         assert!(t2.body_json().to_json().contains("你好"));
+    }
+
+    #[test]
+    fn offset_converts_between_subtitle_and_media_timelines() {
+        let mut t = table(vec![row(1.0, 2.0, "a"), row(3.0, 4.0, "b")]);
+        t.sub_offset = 1.5;
+
+        // 界面显示/点击的是媒体时间，但 rows 和保存请求仍是原始时间。
+        assert_eq!(t.media_time(1.0), 2.5);
+        assert_eq!(t.subtitle_time(2.5), 1.0);
+        assert_eq!(t.row_at(2.6), Some(0));
+        assert_eq!(t.row_at(4.6), Some(1));
+        assert_eq!(t.row_covering(3.75), None, "媒体时间 3.75 落在两句之间");
+        assert_eq!(t.row_covering(4.5), Some(1));
+        assert_eq!(t.body_json().to_json().contains("\"start\":1"), true);
     }
 
     #[test]
@@ -846,13 +1216,13 @@ mod tests {
             return;
         };
         let ep = Endpoint::default();
-        let mut t = SegTable::load(&ep, &job).expect("载入字幕表");
+        let mut t = load_detail(&ep, &job).expect("载入字幕表");
         assert!(!t.rows.is_empty(), "任务没有字幕，换个有字幕的");
         let before = t.rows.clone();
         t.note_edit();
         t.save(&ep).expect("落盘");
         assert!(t.error.is_none(), "落盘报错：{:?}", t.error);
-        let again = SegTable::load(&ep, &job).expect("再载入");
+        let again = load_detail(&ep, &job).expect("再载入");
         assert_eq!(again.rows.len(), before.len(), "句数变了");
         assert_eq!(again.rows[0].text, before[0].text);
         assert_eq!(again.rows[0].start, before[0].start);

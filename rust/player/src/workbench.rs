@@ -9,12 +9,15 @@
 //! 直接喂 URL mpv 认不了。
 
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::http::{self, Endpoint};
 
 /// 轮询间隔
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// 播放位置上报间隔：足够让网页高亮跟上，又不会每帧打一次后端。
+const REPORT_INTERVAL: Duration = Duration::from_millis(250);
 /// 单次请求超时
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// 跳句指令的有效期：超过这个时间的指令直接忽略
@@ -69,6 +72,33 @@ pub enum Update {
     SeekRequested(f64),
 }
 
+/// 一次后台轮询的原始结果。合并状态、判断跳句和写临时字幕都留在
+/// UI 线程，后台线程不碰 Workbench，也不会和播放位置上报抢状态。
+pub struct PollResult {
+    pub subtitle: Result<http::Response, String>,
+    pub state: Option<http::Response>,
+}
+
+/// 播放位置上报的结果；只用于收敛失败日志。
+pub struct ReportResult {
+    pub result: Result<(), String>,
+}
+
+struct PollRequest {
+    endpoint: Endpoint,
+    subtitle_url: String,
+    state_url: String,
+    etag: Option<String>,
+    tx: mpsc::Sender<PollResult>,
+}
+
+struct ReportRequest {
+    endpoint: Endpoint,
+    url: String,
+    body: String,
+    tx: mpsc::Sender<ReportResult>,
+}
+
 /// 工作台连接
 pub struct Workbench {
     endpoint: Endpoint,
@@ -89,11 +119,23 @@ pub struct Workbench {
     ack_at: f64,
     /// 上报播放位置连续失败次数（第一次吭声，之后安静）
     report_errors: u32,
+    /// 上一次发出位置上报的时刻。
+    last_report: Instant,
+    /// 同一时刻最多一个轮询请求，超时后也不会叠出一串线程。
+    poll_in_flight: bool,
+    poll_rx: mpsc::Receiver<PollResult>,
+    poll_tx: mpsc::Sender<PollResult>,
+    /// 播放位置上报同样串行，避免旧响应晚于新响应回来。
+    report_in_flight: bool,
+    report_rx: mpsc::Receiver<ReportResult>,
+    report_tx: mpsc::Sender<ReportResult>,
 }
 
 impl Workbench {
     pub fn new(endpoint: Endpoint, job_id: &str) -> Workbench {
         let subtitle_path = std::env::temp_dir().join(format!("subtrans_wb_{job_id}.ass"));
+        let (poll_tx, poll_rx) = mpsc::channel();
+        let (report_tx, report_rx) = mpsc::channel();
         Workbench {
             endpoint,
             job_id: String::from(job_id),
@@ -105,6 +147,13 @@ impl Workbench {
             errors: 0,
             ack_at: 0.0,
             report_errors: 0,
+            last_report: Instant::now() - POLL_INTERVAL,
+            poll_in_flight: false,
+            poll_rx,
+            poll_tx,
+            report_in_flight: false,
+            report_rx,
+            report_tx,
         }
     }
 
@@ -142,23 +191,47 @@ impl Workbench {
         )
     }
 
-    /// 该轮询了吗
-    pub fn due(&self) -> bool {
-        self.last_poll.elapsed() >= POLL_INTERVAL
+    /// 推进后台轮询并收取已完成的结果。没有结果时立即返回，绝不等待网络。
+    pub fn poll(&mut self) -> Vec<Update> {
+        let mut out = Vec::new();
+        while let Ok(result) = self.poll_rx.try_recv() {
+            self.poll_in_flight = false;
+            self.merge_poll_result(result, &mut out);
+        }
+
+        if !self.poll_in_flight && self.last_poll.elapsed() >= POLL_INTERVAL {
+            self.last_poll = Instant::now();
+            self.poll_in_flight = true;
+            let req = PollRequest {
+                endpoint: self.endpoint.clone(),
+                subtitle_url: self.subtitle_url(),
+                state_url: self.state_url(),
+                etag: self.etag.clone(),
+                tx: self.poll_tx.clone(),
+            };
+            // 每次只发一轮，超时后才允许下一轮；请求线程随结果自行退出。
+            std::thread::spawn(move || {
+                let subtitle = http::get(
+                    &req.endpoint,
+                    &req.subtitle_url,
+                    req.etag.as_deref(),
+                    TIMEOUT,
+                );
+                // 字幕连接失败时仍试一次状态没有意义；保持原来的行为：
+                // 只有字幕请求成功才请求状态。
+                let state = match &subtitle {
+                    Ok(_) => http::get(&req.endpoint, &req.state_url, None, TIMEOUT).ok(),
+                    Err(_) => None,
+                };
+                let _ = req.tx.send(PollResult { subtitle, state });
+            });
+        }
+        out
     }
 
-    /// 轮询一次，返回变化（可能是空 Vec）
-    pub fn poll(&mut self) -> Vec<Update> {
-        self.last_poll = Instant::now();
-        let mut out = Vec::new();
-
+    fn merge_poll_result(&mut self, result: PollResult, out: &mut Vec<Update>) {
         // ---- 字幕 ----
-        match http::get(
-            &self.endpoint,
-            &self.subtitle_url(),
-            self.etag.as_deref(),
-            TIMEOUT,
-        ) {
+        match result.subtitle {
             Ok(resp) => {
                 // 连上了：把之前的错误状态清掉
                 if self.errors > 0 {
@@ -197,7 +270,7 @@ impl Workbench {
         }
 
         // ---- 状态 ----
-        if let Ok(resp) = http::get(&self.endpoint, &self.state_url(), None, TIMEOUT) {
+        if let Some(resp) = result.state {
             if resp.is_ok() {
                 if let Some(st) = parse_state(&resp.text()) {
                     let changed = self
@@ -227,8 +300,6 @@ impl Workbench {
                 }
             }
         }
-
-        out
     }
 
     /// 把自己的播放位置报给工作台（联动的「反向」通道）。
@@ -239,6 +310,24 @@ impl Workbench {
     /// `ack_at` 顺手把已执行的跳句指令时刻报回去——后端据此销掉指令，
     /// 不然每轮询一次就会重复跳同一条。
     pub fn report_playback(&mut self, position: f64, paused: bool, duration: f64) {
+        while let Ok(result) = self.report_rx.try_recv() {
+            self.report_in_flight = false;
+            match result.result {
+                Ok(()) => self.report_errors = 0,
+                Err(e) => {
+                    // 上报失败不用打扰用户：后端可能正忙，下一轮再报就是了
+                    if self.report_errors == 0 {
+                        eprintln!("上报播放位置失败：{e}");
+                    }
+                    self.report_errors += 1;
+                }
+            }
+        }
+        if self.report_in_flight || self.last_report.elapsed() < REPORT_INTERVAL {
+            return;
+        }
+        self.last_report = Instant::now();
+        self.report_in_flight = true;
         let body = format!(
             "{{\"source\":\"player\",\"position\":{:.3},\"paused\":{},\"duration\":{:.3},\"ack_at\":{:.3}}}",
             position.max(0.0),
@@ -246,15 +335,24 @@ impl Workbench {
             duration.max(0.0),
             self.ack_at
         );
-        if let Err(e) = http::post_json(&self.endpoint, &self.playback_url(), &body, TIMEOUT) {
-            // 上报失败不用打扰用户：后端可能正忙，下一轮再报就是了
-            if self.report_errors == 0 {
-                eprintln!("上报播放位置失败：{e}");
-            }
-            self.report_errors += 1;
-        } else {
-            self.report_errors = 0;
-        }
+        let req = ReportRequest {
+            endpoint: self.endpoint.clone(),
+            url: self.playback_url(),
+            body,
+            tx: self.report_tx.clone(),
+        };
+        std::thread::spawn(move || {
+            let result = http::post_json(&req.endpoint, &req.url, &req.body, TIMEOUT)
+                .map(|resp| {
+                    if resp.is_ok() {
+                        Ok(())
+                    } else {
+                        Err(format!("HTTP {}", resp.status))
+                    }
+                })
+                .and_then(|r| r);
+            let _ = req.tx.send(ReportResult { result });
+        });
     }
 
     /// 状态摘要（显示在界面上）
@@ -380,6 +478,42 @@ mod tests {
         assert!(!seek_fresh(0.0, now));
         // 时钟倒挂（后端重启之类）时保守起见不执行
         assert!(!seek_fresh(now + 60.0, now));
+    }
+
+    #[test]
+    fn repeated_seek_command_is_applied_only_once() {
+        let mut wb = Workbench::new(Endpoint::default(), "job7");
+        let at = now_unix() - 1.0;
+        let state = format!(
+            r#"{{"status":"done","segments":3,"seek_time":12.5,"seek_at":{at:.3}}}"#
+        );
+        let result = || PollResult {
+            subtitle: Ok(http::Response {
+                status: 304,
+                body: Vec::new(),
+                etag: None,
+            }),
+            state: Some(http::Response {
+                status: 200,
+                body: state.clone().into_bytes(),
+                etag: None,
+            }),
+        };
+
+        let mut first = Vec::new();
+        wb.merge_poll_result(result(), &mut first);
+        assert!(first
+            .iter()
+            .any(|u| matches!(u, Update::SeekRequested(t) if (*t - 12.5).abs() < 1e-9)));
+
+        let mut second = Vec::new();
+        wb.merge_poll_result(result(), &mut second);
+        assert!(
+            !second
+                .iter()
+                .any(|u| matches!(u, Update::SeekRequested(_))),
+            "同一条指令在 ack 前可能被多轮轮询读到，不能反复跳转"
+        );
     }
 
     #[test]

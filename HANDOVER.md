@@ -1,7 +1,7 @@
 # 任务转交清单
 
 > **给接手的一方**：读完这一份就能直接干活，不用翻历史对话。
-> 快照时间：2026-12-04 · 分支 `main` · M18–M20 已提交于 `73d280a` · M21 播放性能优化尚未提交
+> 快照时间：2026-12-04 · 分支 `main` · M21–M22 已提交于 `2a780fa` · M23 工作台/字幕表异步化与时间轴修正待提交
 > 项目路径：`D:\Work\OpenCodeProject\subtrans`
 
 ---
@@ -62,7 +62,8 @@
 | M19 | 播放速度控制 | 底部速度下拉 0.5–2.0×；`[`/`]` 按档位调整、`0` 回 1×；任意有限值可由 AI `set_speed` 设置，越界钳制、NaN/Infinity 拒绝；速度写 `prefs.txt`，切文件与引擎初始化后重新同步。`state` 返回 `speed` |
 | M20 | 播放列表增删排序 | `playlist.rs` 独立队列模型；原生文件框支持多选并入队（不打断播放），每项可上移/下移/移除，拖放立即播放首个新文件并按路径去重。当前项随移动跟随、删除其前置项自动修正索引；删当前项只取消高亮，不停止播放、不删磁盘文件。AI 新增 `playlist/add/remove/move`，`state` 增加 `playlist_index/count`。队列仅本次运行保留 |
 | M21 | 播放卡顿治理 | 实测原 FBO 路径 UI 15fps、持续丢帧；mpv `render()` 等待与 swap vsync 串行使帧间隔恶化。改为新帧才渲染、FBO 重建/seek 强制重画、帧截止时间从帧首计算、按显示器 30–120Hz 调度并启用 vsync；`block_for_target_time=false`。默认改用 mpv 直接渲染（`--render-api` 保留实验路径），同段 720p/24fps 测试片从持续丢帧降为 0，`hwdec=d3d11va`。`SUBT_PLAYER_PERF=1` 每 5 秒输出 UI fps/drop/avsync/hwdec。注意：直接渲染的子 HWND 不能被 egui 悬浮覆盖，现有控件均为停靠面板 |
-| M22 | 点击/seek 卡顿治理 | 实测两个 UI 线程阻塞源：后端未监听时样式 HTTP 同步等待约 2.1s；seek 繁忙时每帧 5 次 mpv `get_property` 中 `props` 曾达 959ms。样式读写改后台线程 + channel 回传（编辑期间丢弃旧读取、保存串行）；mpv 用 `time-pos/duration/volume/mute/pause/speed` 属性事件维护缓存，UI/AI state 不再每帧同步查询；无窗口模式也泵事件。进度条区分预览/最终定位，预览 120ms 节流 + keyframes，松手 exact 且不丢最后目标；子窗口可见性仅变化时调用。连续 5 次 seek 后无长帧、0 丢帧。待办：工作台轮询/播放上报仍为同步 HTTP，绑定任务且后端异常时需同样异步化 |
+| M22 | 点击/seek 卡顿治理 | 实测两个 UI 线程阻塞源：后端未监听时样式 HTTP 同步等待约 2.1s；seek 繁忙时每帧 5 次 mpv `get_property` 中 `props` 曾达 959ms。样式读写改后台线程 + channel 回传（编辑期间丢弃旧读取、保存串行）；mpv 用 `time-pos/duration/volume/mute/pause/speed` 属性事件维护缓存，UI/AI state 不再每帧同步查询；无窗口模式也泵事件。进度条区分预览/最终定位，预览 120ms 节流 + keyframes，松手 exact 且不丢最后目标；子窗口可见性仅变化时调用。连续 5 次 seek 后无长帧、0 丢帧。M23 已接手处理剩余同步 HTTP |
+| M23 | 工作台与字幕表不再卡 UI | 工作台字幕/状态轮询、播放位置上报全部改后台线程 + channel，单请求在途、结果回 UI 线程合并；位置上报限 250ms，避免每帧打后端。字幕表定时刷新、800ms 自动保存同样异步化；编辑版本号防止旧保存响应清掉保存期间的新输入，失败保留 dirty 且只弹一次。切换任务/提交翻译/导出前仅在确有必要时等待保存。修正 `sub_offset` 时间轴：rows 保存 ASR 原始时间，表格显示、点击 seek、当前句、进度条刻度和高亮统一使用 `原始时间 + sub_offset`，并随工作台状态同步偏移 |
 
 ### AI 接入的三层模型（**这是这个项目的设计核心，务必理解**）
 
@@ -171,7 +172,7 @@ cargo build --release
 .\target\release\subtrans-player.exe --mcp --mute            # MCP 服务器（stdio）
 
 # 测试基线（2026-12-04：当前应当全绿）
-cargo test                              # 134 passed, 2 ignored（需本机后端/显式启用）
+cargo test                              # 139 passed, 2 ignored（需本机后端/显式启用）
 cd D:\Work\OpenCodeProject\subtrans
 .venv\Scripts\python.exe scripts\test_units.py   # 210 项全部通过
 ```

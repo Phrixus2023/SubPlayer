@@ -999,7 +999,7 @@ pub fn run(app: &mut crate::PlayerApp, name: &str, args: &Value) -> Result<Value
             {
                 // 表格可能因启动时后端还没起来而缺失；这种情况允许重试，
                 // 已有表格则绝不重拉，避免冲掉未落盘编辑。
-                if app.table.is_none() {
+                if app.table.is_none() && app.table_load_in_flight.is_none() {
                     app.load_table(&job_id);
                 }
                 return Ok(ok_value());

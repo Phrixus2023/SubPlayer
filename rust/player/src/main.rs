@@ -401,6 +401,11 @@ struct PlayerApp {
     wb_source: String,
     /// 字幕表（挂着工作台任务时才有）
     table: Option<table::SegTable>,
+    /// 首次/切换任务的整表加载在后台进行；结果按 job_id 校验后才采用。
+    table_load_rx: mpsc::Receiver<table::LoadResult>,
+    table_load_tx: mpsc::Sender<table::LoadResult>,
+    table_load_in_flight: Option<u64>,
+    table_load_generation: u64,
     /// 字幕表展开着吗
     show_table: bool,
     /// 字幕样式（后端是唯一真源，这里只是缓存 + 面板上的当前值）
@@ -669,11 +674,13 @@ impl PlayerApp {
         let Some(t) = self.table.as_mut() else {
             return Ok(());
         };
+        if !t.editable() && (t.dirty || t.saving) {
+            return Err("任务正在执行，字幕修改暂时无法保存".to_string());
+        }
+        // 等正在进行的后台请求收尾，避免紧接着发出第二个写请求。
+        t.wait_for_save()?;
         if !t.dirty {
             return Ok(());
-        }
-        if !t.editable() {
-            return Err("任务正在执行，字幕修改暂时无法保存".to_string());
         }
         let ep = self.backend.clone();
         t.save(&ep)
@@ -685,6 +692,8 @@ impl PlayerApp {
     fn clear_workbench_binding(&mut self) {
         self.workbench = None;
         self.table = None;
+        // 让仍在途中的旧任务加载结果失效，防止写回已解除绑定的任务表。
+        self.table_load_in_flight = None;
         self.show_table = false;
         self.wb_status.clear();
         self.wb_source.clear();
@@ -1021,10 +1030,7 @@ impl PlayerApp {
         let Some(mut wb) = self.workbench.take() else {
             return;
         };
-        if !wb.due() {
-            self.workbench = Some(wb);
-            return;
-        }
+        // poll 只收取后台结果并在到期时发起请求，不会等待网络。
         let updates = wb.poll();
         for u in updates {
             match u {
@@ -1088,17 +1094,25 @@ impl PlayerApp {
         // 转录中字幕后半段会陆续出现，不重拉的话表一直只有开头那几句；
         // 有未落盘的改动时 SegTable::apply 自己会保住用户改过的行。
         if let Some(st) = wb.state() {
-            let need = self
-                .table
-                .as_ref()
-                .map(|t| t.job_id == wb.job_id() && (t.total != st.segments || t.status != st.status))
-                .unwrap_or(false);
+            let mut need = false;
+            if let Some(t) = self.table.as_mut() {
+                if t.job_id == wb.job_id() {
+                    // 网页端可能随时调整整体偏移；不必等句数/状态变化才同步。
+                    t.sub_offset = st.sub_offset;
+                    // 有编辑/保存在途时不请求整表详情；等合并安全后再拉。
+                    need = !t.dirty
+                        && !t.saving
+                        && (t.total != st.segments || t.status != st.status);
+                }
+            } else if self.table_load_in_flight.is_none() {
+                // 启动时的首次加载失败后，状态轮询仍可触发重试。
+                need = true;
+            }
             if need {
-                let ep = self.backend.clone();
                 if let Some(t) = self.table.as_mut() {
-                    if let Err(e) = t.refresh(&ep) {
-                        eprintln!("刷新字幕表失败：{e}");
-                    }
+                    t.request_refresh(&self.backend);
+                } else if self.table_load_in_flight.is_none() {
+                    self.load_table(wb.job_id());
                 }
             }
         }
@@ -1115,24 +1129,25 @@ impl PlayerApp {
     /// 该落盘就落盘（每帧调，`due_save` 自己判断停手够不够久）
     fn flush_table_edits(&mut self) {
         let ep = self.backend.clone();
-        let mut first_error = None;
+        let mut events = Vec::new();
         {
             let Some(t) = self.table.as_mut() else {
                 return;
             };
-            if !t.due_save() {
-                return;
+            // 先收后台结果，再判断是否该发下一轮；全程不等待网络。
+            events.extend(t.poll_saves());
+            if t.due_save() {
+                t.request_save(&ep);
             }
-            let quiet = t.error.is_none();
-            if let Err(e) = t.save(&ep) {
-                if quiet {
-                    first_error = Some(e);
-                }
+            if let Some(e) = t.poll_refresh() {
+                eprintln!("刷新字幕表失败：{e}");
             }
         }
-        // 错误在表头一直显示；只在第一次失败时弹一下，别每 800ms 弹一次
-        if let Some(e) = first_error {
-            self.toast(format!("字幕保存失败：{e}"));
+        for event in events {
+            // 错误在表头一直显示；只在第一次失败时弹一下，别每轮重试都弹。
+            if let table::TableEvent::SaveFailed { message, notify: true } = event {
+                self.toast(format!("字幕保存失败：{message}"));
+            }
         }
     }
 
@@ -1232,24 +1247,59 @@ impl PlayerApp {
         }
     }
 
-    /// 把一个任务的字幕表载进来（切换任务时调）
+    /// 后台载入一个任务的字幕表（切换任务/启动时调用）。
+    /// 不在 UI 线程等待后端；迟到的旧任务响应会被丢弃。
     fn load_table(&mut self, job_id: &str) {
-        match table::SegTable::load(&self.backend, job_id) {
-            Ok(mut t) => {
-                // 存盘格式/内容沿用上次的选择（表自己的默认是 ASS + 双语）
-                t.save_fmt = table::norm_fmt(self.prefs.get_or("save_fmt", table::SAVE_FMT_DEFAULT));
-                t.save_kind =
-                    table::norm_kind(self.prefs.get_or("save_kind", table::SAVE_KIND_DEFAULT));
-                eprintln!("字幕表已载入：{} 句（{}）", t.rows.len(), t.status);
-                self.table = Some(t);
-                // 挂了任务就把表打开：用户点「新建转录」之后想看的就是这个
-                self.show_table = true;
+        self.table = None;
+        self.show_table = false;
+        self.table_load_generation = self.table_load_generation.wrapping_add(1);
+        let generation = self.table_load_generation;
+        self.table_load_in_flight = Some(generation);
+        let ep = self.backend.clone();
+        let tx = self.table_load_tx.clone();
+        let job = job_id.to_string();
+        std::thread::spawn(move || {
+            let result = table::load_detail(&ep, &job);
+            let _ = tx.send(table::LoadResult {
+                job_id: job,
+                generation,
+                result,
+            });
+        });
+    }
+
+    fn poll_table_load(&mut self) {
+        while let Ok(result) = self.table_load_rx.try_recv() {
+            if self.table_load_in_flight != Some(result.generation) {
+                continue;
             }
-            Err(e) => {
-                // 载不到表不该影响播放：记一笔，界面上没有表而已
-                eprintln!("载入字幕表失败：{e}");
-                self.table = None;
-                self.show_table = false;
+            self.table_load_in_flight = None;
+            // 用户可能在请求期间已经切到别的任务；只接受当前绑定的这一份。
+            if self
+                .workbench
+                .as_ref()
+                .map(|w| w.job_id())
+                != Some(result.job_id.as_str())
+            {
+                continue;
+            }
+            match result.result {
+                Ok(mut t) => {
+                    t.save_fmt =
+                        table::norm_fmt(self.prefs.get_or("save_fmt", table::SAVE_FMT_DEFAULT));
+                    t.save_kind = table::norm_kind(
+                        self.prefs.get_or("save_kind", table::SAVE_KIND_DEFAULT),
+                    );
+                    eprintln!("字幕表已载入：{} 句（{}）", t.rows.len(), t.status);
+                    self.table = Some(t);
+                    self.show_table = true;
+                }
+                Err(e) => {
+                    // 载不到表不该影响播放：下一轮状态变化会允许重试。
+                    eprintln!("载入字幕表失败：{e}");
+                    self.table = None;
+                    self.show_table = false;
+                }
             }
         }
     }
@@ -1264,9 +1314,13 @@ impl PlayerApp {
                 self.toast("还有改动没存上，先别重载");
                 return;
             }
+            if t.saving {
+                self.toast("字幕正在保存，等完成后再重载");
+                return;
+            }
         }
         self.load_table(&job_id);
-        self.toast("字幕已重载");
+        self.toast("正在重新载入字幕…");
     }
 
     /// 把表里的改动落盘（失败时返回原因，成功返回 None）
@@ -1278,6 +1332,12 @@ impl PlayerApp {
         let Some(t) = self.table.as_mut() else {
             return None;
         };
+        // 用户点击翻译/导出时必须等上一轮自动保存结束，再保存最新文本。
+        if t.saving {
+            if let Err(e) = t.wait_for_save() {
+                return Some(e);
+            }
+        }
         if !t.dirty {
             return None;
         }
@@ -1571,8 +1631,15 @@ impl PlayerApp {
                     .map(|s| s.display().to_string())
             })
             .collect();
-        let tick_positions: Vec<f64> =
-            self.subtitles.cues.iter().map(|c| c.start).collect();
+        let tick_positions: Vec<f64> = match self.table.as_ref() {
+            // 表里是 ASR 原始时间；进度条和 mpv 一样使用媒体时间轴。
+            Some(t) => t
+                .rows
+                .iter()
+                .map(|r| t.media_time(r.start))
+                .collect(),
+            None => self.subtitles.cues.iter().map(|c| c.start).collect(),
+        };
 
         // ---- render API 模式：先把画面画进纹理，再让 egui 贴上去 ----
         // 顺序很重要：egui 采样的是纹理，纹理里得已经有画面。
@@ -1851,6 +1918,7 @@ fn caption_at(
     pos: f64,
 ) -> Option<Caption> {
     if let Some(t) = table {
+        // row_covering 接收媒体时间，内部会减去整体字幕偏移。
         if let Some(i) = t.row_covering(pos) {
             let r = &t.rows[i];
             return Some(Caption {
@@ -2089,6 +2157,7 @@ impl ApplicationHandler for PlayerApp {
         // 额外加到固定 sleep 上（否则 60Hz + 33ms 会变成约 50ms 一帧）。
         self.frame_started = Instant::now();
         self.poll_style_results();
+        self.poll_table_load();
 
         // ---- 外部命令（AI 接入）----
         self.drain_control();
@@ -2604,6 +2673,7 @@ fn run() -> Result<()> {
     let prefs = Prefs::load_default();
     let speed = preferred_speed(&prefs);
     let (style_tx, style_rx) = mpsc::channel();
+    let (table_load_tx, table_load_rx) = mpsc::channel();
     let mut app = PlayerApp {
         window: None,
         player: None,
@@ -2640,6 +2710,10 @@ fn run() -> Result<()> {
         wb_status,
         wb_source: String::new(),
         table: None,
+        table_load_rx,
+        table_load_tx,
+        table_load_in_flight: None,
+        table_load_generation: 0,
         show_table: false,
         sub_style: style::SubStyle::default(),
         style_open: false,
@@ -2685,6 +2759,7 @@ impl PlayerApp {
     /// 造一个不带引擎的播放器：测命令分发用，不碰 mpv
     fn test_app() -> PlayerApp {
         let (style_tx, style_rx) = mpsc::channel();
+        let (table_load_tx, table_load_rx) = mpsc::channel();
         PlayerApp {
             window: None,
             player: None,
@@ -2714,6 +2789,10 @@ impl PlayerApp {
             wb_status: String::new(),
             wb_source: String::new(),
             table: None,
+            table_load_rx,
+            table_load_tx,
+            table_load_in_flight: None,
+            table_load_generation: 0,
             show_table: false,
             sub_style: style::SubStyle::default(),
             style_open: false,
@@ -2764,6 +2843,7 @@ mod tests {
             }],
             total: 1,
             status: "transcribed".into(),
+            sub_offset: 0.0,
             dirty: false,
             last_edit: None,
             saving: false,
@@ -2778,6 +2858,7 @@ mod tests {
             save_kind: table::SAVE_KIND_DEFAULT.into(),
             find: Default::default(),
             focus_row: None,
+            io: Default::default(),
         }
     }
 
