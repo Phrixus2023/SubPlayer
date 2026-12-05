@@ -5,10 +5,6 @@ __pycache__/
 *$py.class
 .pytest_cache/
 
-# ---- Node / Electron ----
-node_modules/
-npm-debug.log*
-
 # ---- Rust ----
 rust/player/target/
 **/*.rs.bk
@@ -43,3 +39,4 @@ desktop.ini
 
 # ---- 本机工作记录（开发助手写的项目备忘 / 日志，只在本机）----
 .workbuddy/
+.trae/

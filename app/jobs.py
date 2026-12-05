@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import shutil
 import subprocess
 import threading
@@ -79,7 +78,7 @@ class Job:
     # 字幕整体偏移（秒）：ASR 时间轴按字数比例分配，会有系统性早晚，
     # 播放时用滑杆校正，这里只存最终值
     sub_offset: float = 0.0
-    # 浏览器播不了的封装（MKV/AVI）转一份 MP4 代理的状态
+    # 旧任务遗留的 MP4 代理状态（网页时代为浏览器转码用，现在只作兼容显示）
     proxy_status: str = ""      # "" | running | done | error
     proxy_progress: float = 0.0
     proxy_mode: str = ""        # copy（只换封装）| h264（重编码）
@@ -88,14 +87,8 @@ class Job:
     ckpt_segments: list = field(default_factory=list)
     ckpt_offset: float = 0.0
     # ---- 播放联动（纯内存态：不进 to_dict，也不落盘）----
-    # 各播放源上报的播放位置：{"player": {...}, "web": {...}}
+    # 播放器上报的播放位置：{"position":…, "paused":…, "duration":…, "at":…}
     playback: dict = field(default_factory=dict)
-    # 跳句指令：网页端点行时写进来，外部播放器轮询到就跳
-    seek_seq: int = 0
-    seek_time: float = -1.0
-    seek_ack: int = 0
-    seek_at: float = 0.0          # 指令下达时刻：过期的指令播放器不该执行
-    seek_ack_at: float = 0.0     # 播放器已执行的指令时刻
 
     def display_segments(self) -> list:
         """界面要显示的字幕。
@@ -137,6 +130,13 @@ class Job:
             "proxy_mode": self.proxy_mode,
             "proxy_error": self.proxy_error,
         }
+        # 列表不发送整份字幕，但任务中心仍需显示句数。只取长度，不复制列表；
+        # 转录进行中显示检查点，其余状态显示正式字幕。
+        d["segment_count"] = (
+            len(self.ckpt_segments)
+            if self.status == "running" and self.ckpt_segments
+            else len(self.segments)
+        )
         if with_segments:
             d["segments"] = self.display_segments()
         return d
@@ -208,7 +208,8 @@ def _norm_fmt(fmt: str | None) -> str:
 
 def submit(source_path: str, source_name: str | None = None, language: str | None = None,
            asr_engine: str = "qwen3", auto_save: bool = True,
-           save_fmt: str = "ass", is_upload: bool = False) -> Job:
+           save_kind: str = "bilingual", save_fmt: str = "ass",
+           is_upload: bool = False) -> Job:
     """提交 ① 转录任务。"""
     job = Job(
         id=uuid.uuid4().hex[:12],
@@ -217,6 +218,7 @@ def submit(source_path: str, source_name: str | None = None, language: str | Non
         language=language or None,
         asr_engine=(asr_engine or "qwen3").lower(),
         auto_save=auto_save,
+        save_kind=save_kind if save_kind in ("source", "target", "bilingual") else "bilingual",
         save_fmt=_norm_fmt(save_fmt),
         is_upload=is_upload,
     )
@@ -485,11 +487,7 @@ def _extract_audio(src: str, dst: str) -> None:
 
 
 def media_file(job: Job) -> str:
-    """播放器要流式播放的文件。
-
-    有 MP4 代理就优先用它——Chromium 播不了 MKV/AVI，
-    代理是「浏览器能播的那一份」。
-    """
+    """本机播放器要播放的文件；旧任务已有代理 MP4 时继续兼容使用。"""
     proxy = proxy_path(job)
     if os.path.exists(proxy):
         return proxy
@@ -498,89 +496,6 @@ def media_file(job: Job) -> str:
 
 def proxy_path(job: Job) -> str:
     return os.path.join(WORK_DIR, job.id, "proxy.mp4")
-
-
-def start_proxy(job: Job) -> None:
-    """后台把源文件转成浏览器能播的 MP4。
-
-    先试「只换封装不重编码」（快，磁盘 IO 级别），失败再退回重编码（慢）。
-    港片十有八九是 MKV，不转的话播放器里就是一片黑。
-    """
-    if job.proxy_status == "running":
-        return
-    if job.proxy_status == "done" and os.path.exists(proxy_path(job)):
-        return          # 已经有能用的代理了，别重复转
-    job.proxy_status = "running"
-    job.proxy_progress = 0.0
-    job.proxy_mode = ""
-    job.proxy_error = ""
-    persist_meta(job)
-    threading.Thread(target=_run_proxy, args=(job,), daemon=True).start()
-
-
-def _ffmpeg_run(job: Job, args: list[str], dst: str) -> tuple[bool, str, str]:
-    """跑一次 ffmpeg，边跑边报进度。返回 (成功?, 错误说明, ffmpeg 模式)。"""
-    cmd = [FFMPEG, "-y", "-i", job.source_path] + args + [dst]
-    flags = 0x08000000 if os.name == "nt" else 0   # CREATE_NO_WINDOW
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                            creationflags=flags, text=True, encoding="utf-8",
-                            errors="replace")
-    try:
-        from .translator import set_low_priority
-        set_low_priority(proc)
-    except Exception:  # noqa: BLE001
-        pass
-    tail = ""
-    for line in proc.stderr:
-        tail = line.strip()
-        m = re.search(r"time=(\d+):(\d+):(\d+)", tail)
-        if m and job.duration:
-            t = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
-            job.proxy_progress = max(0.0, min(1.0, t / max(1.0, job.duration)))
-    proc.wait()
-    ok = (proc.returncode == 0 and os.path.exists(dst)
-          and os.path.getsize(dst) > 1024)
-    return ok, tail[-300:]
-
-
-def _run_proxy(job: Job) -> None:
-    dst = proxy_path(job)
-    try:
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        if os.path.exists(dst):
-            os.remove(dst)
-        # 第一步：只换封装，不重编码。H.264/AAC 的 MKV 基本都能秒转。
-        ok, err = _ffmpeg_run(job, ["-c", "copy", "-movflags", "+faststart"], dst)
-        mode = "copy"
-        if not ok:
-            # 第二步：封装不兼容（AVI 之类）只能重编码，慢但能用
-            job.proxy_progress = 0.0
-            ok, err = _ffmpeg_run(job, [
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-                "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
-            ], dst)
-            mode = "h264"
-        if ok:
-            job.proxy_status = "done"
-            job.proxy_mode = mode
-            job.proxy_progress = 1.0
-            log.info("proxy ready for job %s (%s) -> %s", job.id, mode, dst)
-        else:
-            job.proxy_status = "error"
-            job.proxy_error = err or "ffmpeg 转码失败"
-            # 半截文件留在那儿会被当成可用代理（media_file 会优先用它），必须清掉
-            if os.path.exists(dst):
-                try:
-                    os.remove(dst)
-                except OSError:
-                    pass
-            log.warning("proxy failed for job %s: %s", job.id, err)
-    except Exception as e:  # noqa: BLE001
-        job.proxy_status = "error"
-        job.proxy_error = str(e)
-        log.exception("proxy build failed for job %s", job.id)
-    finally:
-        persist_meta(job)
 
 
 def save_subtitle(job: Job, kind: str | None = None, fmt: str | None = None,
@@ -710,10 +625,16 @@ def _run_transcribe(job: Job, resume: bool = False):
         job.progress = 0.87
         log.info("job %s: %d segments on %s", job.id, len(segs), engine.device)
 
-        # 转录阶段到此为止：识别模型全部卸载，显存/内存交还。
-        # 翻译模型在 ② 提交时自己再加载，两边不同时在场。
-        job.stage = "卸载识别模型"
-        unload_all()
+        # 转录阶段到此为止。串行档把识别模型卸掉、显存交还（翻译模型在 ② 提交时
+        # 自己再加载，两边不同时在场）；并行档常驻——显存装得下，下一个任务
+        # 不用再等一遍加载。
+        from . import hardware
+
+        if hardware.current()["keep_warm"]:
+            job.stage = "识别模型常驻（显存够，不用卸载）"
+        else:
+            job.stage = "卸载识别模型"
+            unload_all()
         job.progress = 0.93
 
         if job.auto_save and segs:
@@ -823,11 +744,15 @@ def _run_translate(job: Job):
         job.elapsed_mt = time.time() - t0
         if job.status in ("done", "cancelled", "error"):
             _persist(job, final=True)   # 补写最终耗时（快照此前落后于 finally）
-        # 翻译完/取消都卸载：常驻要吃掉 ~1.5G 工作集 / 7G 提交 + 5G 显存，下次再起（约 8 秒）
-        try:
-            get_server().stop()
-        except Exception:  # noqa: BLE001
-            pass
+        # 串行档翻译完/取消都卸载：常驻要吃掉 ~1.5G 工作集 / 7G 提交 + 5G 显存，
+        # 下次再起（约 8 秒）。并行档留着，和识别模型一起常驻。
+        from . import hardware
+
+        if not hardware.current()["keep_warm"]:
+            try:
+                get_server().stop()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def _cleanup_audio(job: Job) -> None:

@@ -16,28 +16,10 @@ use crate::http::{self, Endpoint};
 
 /// 轮询间隔
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
-/// 播放位置上报间隔：足够让网页高亮跟上，又不会每帧打一次后端。
+/// 播放位置上报间隔：足够让界面高亮跟上，又不会每帧打一次后端。
 const REPORT_INTERVAL: Duration = Duration::from_millis(250);
 /// 单次请求超时
 const TIMEOUT: Duration = Duration::from_secs(5);
-/// 跳句指令的有效期：超过这个时间的指令直接忽略
-const SEEK_TTL: Duration = Duration::from_secs(30);
-
-/// 现在的 Unix 时间（秒）
-fn now_unix() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
-}
-
-/// 跳句指令该不该执行。
-///
-/// 太老的指令不执行——别把播放器拽回十分钟前点的那一句。
-/// （工作台和播放器跑在同一台机器上，时钟是同一个，随便比。）
-fn seek_fresh(at: f64, now: f64) -> bool {
-    at > 0.0 && (now - at) >= 0.0 && (now - at) <= SEEK_TTL.as_secs_f64()
-}
 
 /// 工作台任务的状态（后端 /api/jobs/{id}/state 返回的）
 #[derive(Debug, Clone, Default)]
@@ -48,16 +30,13 @@ pub struct WorkbenchState {
     pub sub_offset: f64,
     pub source_name: String,
     pub has_translation: bool,
+    /// 已翻条数：翻译阶段句数不变、状态不变，只有这个数在长。
+    /// 字幕表靠它判断「又译好了一批，该重拉了」
+    pub translated: usize,
     /// 进度 0.0 ~ 1.0（顶栏进度条用）
     pub progress: f64,
     /// 阶段文案（"转录中 12/128" 之类，直接显示给用户）
     pub stage: String,
-    /// 跳句指令序号：比已确认的大就说明工作台又点了新的一句
-    pub seek_seq: u64,
-    /// 跳句目标（媒体时间轴的秒数）
-    pub seek_time: f64,
-    /// 指令下达时刻（Unix 秒）：太老的指令就别执行了
-    pub seek_at: f64,
 }
 
 /// 轮询回来的结果
@@ -68,8 +47,6 @@ pub enum Update {
     SubtitleReloaded(PathBuf),
     /// 状态变了（转录进度、句数等）
     StateChanged,
-    /// 工作台点了某一句：跳过去（媒体时间轴的秒数）
-    SeekRequested(f64),
 }
 
 /// 一次后台轮询的原始结果。合并状态、判断跳句和写临时字幕都留在
@@ -115,8 +92,6 @@ pub struct Workbench {
     subtitle_ready: bool,
     /// 连续失败次数（用来决定要不要吭声）
     errors: u32,
-    /// 已经确认（上报给后端）的跳句指令时刻
-    ack_at: f64,
     /// 上报播放位置连续失败次数（第一次吭声，之后安静）
     report_errors: u32,
     /// 上一次发出位置上报的时刻。
@@ -145,7 +120,6 @@ impl Workbench {
             last_poll: Instant::now() - POLL_INTERVAL,
             subtitle_ready: false,
             errors: 0,
-            ack_at: 0.0,
             report_errors: 0,
             last_report: Instant::now() - POLL_INTERVAL,
             poll_in_flight: false,
@@ -189,6 +163,11 @@ impl Workbench {
             "http://{}:{}/api/jobs/{}/playback",
             self.endpoint.host, self.endpoint.port, self.job_id
         )
+    }
+
+    /// 偏移等一次性修改后，允许下一轮立即拉取新 ASS，而不是等满 2 秒。
+    pub fn force_poll(&mut self) {
+        self.last_poll = Instant::now() - POLL_INTERVAL;
     }
 
     /// 推进后台轮询并收取已完成的结果。没有结果时立即返回，绝不等待网络。
@@ -280,21 +259,11 @@ impl Workbench {
                             old.status != st.status
                                 || old.segments != st.segments
                                 || old.has_translation != st.has_translation
+                                || old.translated != st.translated
                         })
                         .unwrap_or(true);
                     if changed {
                         out.push(Update::StateChanged);
-                    }
-                    // 跳句指令：时间戳比上次执行的新 = 工作台点了新的一句。
-                    // 用时间戳而不是序号：后端重启后序号会归零，
-                    // 用序号的话播放器会以为「这条已经执行过了」而永远不跳。
-                    if st.seek_at > self.ack_at {
-                        self.ack_at = st.seek_at;
-                        if seek_fresh(st.seek_at, now_unix()) {
-                            out.push(Update::SeekRequested(st.seek_time));
-                        } else {
-                            eprintln!("跳句指令过期，忽略");
-                        }
                     }
                     self.last_state = Some(st);
                 }
@@ -302,13 +271,10 @@ impl Workbench {
         }
     }
 
-    /// 把自己的播放位置报给工作台（联动的「反向」通道）。
+    /// 把自己的播放位置报给工作台。
     ///
-    /// 网页端拿到这个位置就会把表格高亮跟着挪过来，
+    /// 界面拿到这个位置就会把表格高亮跟着挪过来，
     /// 「用外部播放器看、用工作台审校字幕」就能对上行。
-    ///
-    /// `ack_at` 顺手把已执行的跳句指令时刻报回去——后端据此销掉指令，
-    /// 不然每轮询一次就会重复跳同一条。
     pub fn report_playback(&mut self, position: f64, paused: bool, duration: f64) {
         while let Ok(result) = self.report_rx.try_recv() {
             self.report_in_flight = false;
@@ -329,11 +295,10 @@ impl Workbench {
         self.last_report = Instant::now();
         self.report_in_flight = true;
         let body = format!(
-            "{{\"source\":\"player\",\"position\":{:.3},\"paused\":{},\"duration\":{:.3},\"ack_at\":{:.3}}}",
+            "{{\"source\":\"player\",\"position\":{:.3},\"paused\":{},\"duration\":{:.3}}}",
             position.max(0.0),
             if paused { "true" } else { "false" },
-            duration.max(0.0),
-            self.ack_at
+            duration.max(0.0)
         );
         let req = ReportRequest {
             endpoint: self.endpoint.clone(),
@@ -372,11 +337,9 @@ fn parse_state(json: &str) -> Option<WorkbenchState> {
     st.segments = json_number(json, "segments").unwrap_or(0.0) as usize;
     st.sub_offset = json_number(json, "sub_offset").unwrap_or(0.0);
     st.has_translation = json_bool(json, "has_translation").unwrap_or(false);
+    st.translated = json_number(json, "translated").unwrap_or(0.0).max(0.0) as usize;
     st.progress = json_number(json, "progress").unwrap_or(0.0).clamp(0.0, 1.0);
     st.stage = json_string(json, "stage").unwrap_or_default();
-    st.seek_seq = json_number(json, "seek_seq").unwrap_or(0.0).max(0.0) as u64;
-    st.seek_time = json_number(json, "seek_time").unwrap_or(-1.0);
-    st.seek_at = json_number(json, "seek_at").unwrap_or(0.0);
     Some(st)
 }
 
@@ -446,6 +409,16 @@ mod tests {
     }
 
     #[test]
+    fn parses_translated_count() {
+        // 翻译阶段的进度信号：句数不动，只有这个数在长
+        let st = parse_state(r#"{"status":"translating","segments":240,"translated":60}"#).unwrap();
+        assert_eq!(st.segments, 240);
+        assert_eq!(st.translated, 60);
+        // 老后端没有这个字段：当 0，不能让解析失败
+        assert_eq!(parse_state(r#"{"status":"running"}"#).unwrap().translated, 0);
+    }
+
+    #[test]
     fn progress_is_clamped_and_optional() {
         // 后端偶尔会给出略超 100% 的估算值：进度条吃不下超过 1.0 的数
         assert_eq!(parse_state(r#"{"progress":1.8}"#).unwrap().progress, 1.0);
@@ -454,66 +427,6 @@ mod tests {
         let st = parse_state(r#"{"status":"running"}"#).unwrap();
         assert_eq!(st.progress, 0.0);
         assert_eq!(st.stage, "");
-    }
-
-    #[test]
-    fn parses_state_with_seek_command() {
-        let json = r#"{"id":"abc","status":"done","phase":"translate","segments":10,
-                       "sub_offset":0.0,"source_name":"a.mp4","has_translation":true,
-                       "seek_seq":7,"seek_time":123.5,"seek_at":1700000000.0}"#;
-        let st = parse_state(json).unwrap();
-        assert_eq!(st.seek_seq, 7);
-        assert_eq!(st.seek_time, 123.5);
-        assert_eq!(st.seek_at, 1700000000.0);
-    }
-
-    #[test]
-    fn seek_command_must_be_fresh() {
-        let now = 1_000_000.0;
-        // 刚下达的指令要执行
-        assert!(seek_fresh(now - 2.0, now));
-        // 超过有效期的指令不执行：别把播放器拽回十分钟前
-        assert!(!seek_fresh(now - 120.0, now));
-        // 还没下达过指令
-        assert!(!seek_fresh(0.0, now));
-        // 时钟倒挂（后端重启之类）时保守起见不执行
-        assert!(!seek_fresh(now + 60.0, now));
-    }
-
-    #[test]
-    fn repeated_seek_command_is_applied_only_once() {
-        let mut wb = Workbench::new(Endpoint::default(), "job7");
-        let at = now_unix() - 1.0;
-        let state = format!(
-            r#"{{"status":"done","segments":3,"seek_time":12.5,"seek_at":{at:.3}}}"#
-        );
-        let result = || PollResult {
-            subtitle: Ok(http::Response {
-                status: 304,
-                body: Vec::new(),
-                etag: None,
-            }),
-            state: Some(http::Response {
-                status: 200,
-                body: state.clone().into_bytes(),
-                etag: None,
-            }),
-        };
-
-        let mut first = Vec::new();
-        wb.merge_poll_result(result(), &mut first);
-        assert!(first
-            .iter()
-            .any(|u| matches!(u, Update::SeekRequested(t) if (*t - 12.5).abs() < 1e-9)));
-
-        let mut second = Vec::new();
-        wb.merge_poll_result(result(), &mut second);
-        assert!(
-            !second
-                .iter()
-                .any(|u| matches!(u, Update::SeekRequested(_))),
-            "同一条指令在 ack 前可能被多轮轮询读到，不能反复跳转"
-        );
     }
 
     #[test]

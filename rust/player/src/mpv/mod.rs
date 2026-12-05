@@ -189,6 +189,12 @@ impl Mpv {
         self.check(rc, &format!("订阅属性 {name}"))
     }
 
+    pub fn observe_i64(&self, name: &str) -> Result<()> {
+        let n = CString::new(name)?;
+        let rc = unsafe { (self.api.observe_property)(self.ctx, 0, n.as_ptr(), MPV_FORMAT_INT64) };
+        self.check(rc, &format!("订阅属性 {name}"))
+    }
+
     pub fn get_double(&self, name: &str) -> Result<f64> {
         let n = CString::new(name)?;
         let mut out: f64 = 0.0;

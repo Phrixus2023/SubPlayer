@@ -1,66 +1,79 @@
-"""一键启动：拉起本地服务并打开浏览器。"""
+"""启动 Rust 桌面播放器；本机 Python 后端由播放器按需托管。"""
 from __future__ import annotations
 
 import os
-import socket
 import subprocess
 import sys
-import time
-import webbrowser
+from pathlib import Path
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-VENV_PY = os.path.join(ROOT, ".venv", "Scripts", "python.exe")
-PORT = int(os.environ.get("SUBT_PORT", "8765"))
-HOST = "127.0.0.1"
+ROOT = Path(__file__).resolve().parent.parent
+PLAYER_DIR = ROOT / "rust" / "player"
+PLAYER_NAME = "subtrans-player.exe"
 
 
-def port_open(host: str, port: int) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.settimeout(0.5)
-        return s.connect_ex((host, port)) == 0
+def find_player() -> Path | None:
+    """优先 release，其次 debug。"""
+    for profile in ("release", "debug"):
+        exe = PLAYER_DIR / "target" / profile / PLAYER_NAME
+        if exe.is_file():
+            return exe
+    return None
 
 
-def main():
+def player_arguments(args: list[str]) -> list[str]:
+    """保留所有播放器参数，并兼容旧的 SUBT_PORT 设置。"""
+    forwarded = list(args)
+    port = os.environ.get("SUBT_PORT")
+    if port and "--workbench-url" not in forwarded:
+        try:
+            port_num = int(port)
+            if not 1 <= port_num <= 65535:
+                raise ValueError
+        except ValueError:
+            raise SystemExit(f"SUBT_PORT 不是有效端口：{port!r}")
+        forwarded.extend(["--workbench-url", f"127.0.0.1:{port_num}"])
+    return forwarded
+
+
+def main(argv: list[str] | None = None) -> int:
     os.chdir(ROOT)
-    os.makedirs(os.path.join(ROOT, "logs"), exist_ok=True)
+    args = player_arguments(list(sys.argv[1:] if argv is None else argv))
+    exe = find_player()
+    if exe is None:
+        print(
+            "未找到 Rust 播放器 subtrans-player.exe。\n"
+            "已检查：\n"
+            f"  {PLAYER_DIR / 'target' / 'release' / PLAYER_NAME}\n"
+            f"  {PLAYER_DIR / 'target' / 'debug' / PLAYER_NAME}\n\n"
+            "请先在 rust/player 目录构建：\n"
+            f"  cd {PLAYER_DIR}\n"
+            "  cargo build --release --bin subtrans-player\n\n"
+            "也可以使用调试构建：cargo build --bin subtrans-player。\n"
+            "本启动器不会安装 npm、启动 Electron 或打开浏览器。",
+            file=sys.stderr,
+        )
+        return 1
 
-    if port_open(HOST, PORT):
-        print(f"服务已在运行: http://{HOST}:{PORT}")
-        webbrowser.open(f"http://{HOST}:{PORT}")
-        return
-
-    py = VENV_PY if os.path.exists(VENV_PY) else sys.executable
-    log_path = os.path.join(ROOT, "logs", "server.log")
-    logf = open(log_path, "a", encoding="utf-8")
-    flags = 0x08000000 if os.name == "nt" else 0
-
-    proc = subprocess.Popen(
-        [py, "-m", "uvicorn", "app.main:app", "--host", HOST, "--port", str(PORT)],
-        stdout=logf, stderr=subprocess.STDOUT, cwd=ROOT, creationflags=flags,
-    )
-    print("启动中，等待服务就绪…")
-    for _ in range(60):
-        if port_open(HOST, PORT):
-            break
-        if proc.poll() is not None:
-            print("启动失败，详见 logs/server.log")
-            return
-        time.sleep(0.5)
-    else:
-        print("启动超时，详见 logs/server.log")
-        return
-
-    url = f"http://{HOST}:{PORT}"
-    print(f"已启动: {url}")
-    print("识别模型在第一次任务时加载（约 8 秒）；识别占用显卡，翻译时会自动切回。")
-    webbrowser.open(url)
-    print("按 Ctrl+C 可关闭服务")
     try:
-        while proc.poll() is None:
-            time.sleep(1)
+        proc = subprocess.Popen([str(exe), *args], cwd=ROOT)
+    except OSError as exc:
+        print(f"启动播放器失败：{exc}", file=sys.stderr)
+        return 1
+
+    try:
+        return proc.wait()
     except KeyboardInterrupt:
-        proc.terminate()
+        # 控制台 Ctrl+C 通常也会送达播放器；先让它正常收尾并关闭托管的后端。
+        try:
+            return proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                return proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                return 130
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

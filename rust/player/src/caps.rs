@@ -285,6 +285,24 @@ pub const COMMANDS: &[Command] = &[
                 required: false,
                 desc: "目标语言（默认 zh）",
             },
+            Param {
+                name: "auto_save",
+                ty: "boolean",
+                required: false,
+                desc: "翻译完成后自动保存到媒体同目录（默认 true）",
+            },
+            Param {
+                name: "save_kind",
+                ty: "string",
+                required: false,
+                desc: "保存内容：bilingual / target / source（默认 bilingual；也接受 kind）",
+            },
+            Param {
+                name: "save_fmt",
+                ty: "string",
+                required: false,
+                desc: "保存格式：ass / srt / vtt / ttml / json / md（默认 ass；也接受 fmt）",
+            },
         ],
         mutating: true,
     },
@@ -400,6 +418,24 @@ pub const COMMANDS: &[Command] = &[
                 ty: "string",
                 required: false,
                 desc: "识别引擎，默认 qwen3",
+            },
+            Param {
+                name: "auto_save",
+                ty: "boolean",
+                required: false,
+                desc: "完成后自动保存（默认 true）",
+            },
+            Param {
+                name: "save_kind",
+                ty: "string",
+                required: false,
+                desc: "保存内容：bilingual / target / source（默认 bilingual）",
+            },
+            Param {
+                name: "save_fmt",
+                ty: "string",
+                required: false,
+                desc: "保存格式：ass / srt / vtt / ttml / json / md（默认 ass）",
             },
         ],
         mutating: true,
@@ -836,6 +872,12 @@ pub fn run(app: &mut crate::PlayerApp, name: &str, args: &Value) -> Result<Value
                         .unwrap_or("zh"),
                 ),
             );
+            body.set(
+                "auto_save",
+                Value::Bool(args.get("auto_save").and_then(Value::as_bool).unwrap_or(true)),
+            );
+            body.set("save_kind", Value::from(save_kind_arg_as(args, "save_kind")?));
+            body.set("save_fmt", Value::from(save_fmt_arg_as(args, "save_fmt")?));
             wb_post(app, &format!("/api/jobs/{job_id}/translate"), &body)
         }
         "job_export" => {
@@ -902,9 +944,13 @@ pub fn run(app: &mut crate::PlayerApp, name: &str, args: &Value) -> Result<Value
                         .unwrap_or("qwen3"),
                 ),
             );
-            // 和网页版一致：转录完成自动把字幕写到视频同目录
-            body.set("auto_save", Value::from(true));
-            body.set("save_fmt", Value::from("ass"));
+            // 兼容旧调用：未提供时仍自动保存 ASS；原生新建表单可显式覆盖。
+            body.set(
+                "auto_save",
+                Value::Bool(args.get("auto_save").and_then(Value::as_bool).unwrap_or(true)),
+            );
+            body.set("save_kind", Value::from(save_kind_arg_as(args, "save_kind")?));
+            body.set("save_fmt", Value::from(save_fmt_arg_as(args, "save_fmt")?));
             wb_post(app, "/api/local", &body)
         }
         "subtitle_style" => {
@@ -1315,20 +1361,42 @@ fn need_str(args: &Value, key: &str) -> Result<String, String> {
 /// 这里**不复用 table::norm_kind 的回落**：回落只适合读偏好文件（那是用户手改的），
 /// 命令参数给错就得说清楚——否则 AI 要 VTT 却拿到 ASS，还看不出哪儿错了。
 fn save_kind_arg(args: &Value) -> Result<String, String> {
-    match args.get("kind").and_then(|v| v.as_str()) {
+    save_kind_arg_as(args, "kind")
+}
+
+fn save_kind_arg_as(args: &Value, name: &str) -> Result<String, String> {
+    let value = args.get(name).or_else(|| {
+        if name == "save_kind" {
+            args.get("kind")
+        } else {
+            None
+        }
+    });
+    match value.and_then(|v| v.as_str()) {
         None => Ok(crate::table::SAVE_KIND_DEFAULT.to_string()),
         Some(k) if crate::table::valid_kind(k) => Ok(k.to_string()),
-        Some(k) => Err(format!("kind 只能是 bilingual / target / source，收到 {k}")),
+        Some(k) => Err(format!("{name} 只能是 bilingual / target / source，收到 {k}")),
     }
 }
 
 /// 导出/存盘的格式：不给就是 ASS，认不出的值报错
 fn save_fmt_arg(args: &Value) -> Result<String, String> {
-    match args.get("fmt").and_then(|v| v.as_str()) {
+    save_fmt_arg_as(args, "fmt")
+}
+
+fn save_fmt_arg_as(args: &Value, name: &str) -> Result<String, String> {
+    let value = args.get(name).or_else(|| {
+        if name == "save_fmt" {
+            args.get("fmt")
+        } else {
+            None
+        }
+    });
+    match value.and_then(|v| v.as_str()) {
         None => Ok(crate::table::SAVE_FMT_DEFAULT.to_string()),
         Some(f) if crate::table::valid_fmt(f) => Ok(f.to_string()),
         Some(f) => Err(format!(
-            "fmt 只能是 ass / srt / vtt / ttml / json / md，收到 {f}"
+            "{name} 只能是 ass / srt / vtt / ttml / json / md，收到 {f}"
         )),
     }
 }
@@ -1604,6 +1672,63 @@ mod tests {
         let req = handle.join().unwrap();
         assert!(req.starts_with("POST /api/jobs/abc/offset "));
         assert!(req.contains("\"offset\":0.5"));
+    }
+
+    #[test]
+    fn translate_save_options_reach_the_backend() {
+        let (port, handle) = fake_backend("{\"ok\":true}");
+        let mut app = app_for(port);
+        let mut args = Value::object();
+        args.set("job_id", Value::from("job-1"));
+        args.set("target_lang", Value::from("zh"));
+        args.set("auto_save", Value::Bool(false));
+        args.set("save_kind", Value::from("target"));
+        args.set("save_fmt", Value::from("vtt"));
+        run(&mut app, "job_translate", &args).unwrap();
+        let req = handle.join().unwrap();
+        assert!(req.starts_with("POST /api/jobs/job-1/translate "));
+        assert!(req.contains("\"auto_save\":false"), "{req}");
+        assert!(req.contains("\"save_kind\":\"target\""), "{req}");
+        assert!(req.contains("\"save_fmt\":\"vtt\""), "{req}");
+
+        // 旧 AI 调用只给 kind/fmt 时仍能识别；缺省值与后端一致。
+        let (port, handle) = fake_backend("{\"ok\":true}");
+        let mut app = app_for(port);
+        let mut legacy = Value::object();
+        legacy.set("job_id", Value::from("j"));
+        legacy.set("kind", Value::from("source"));
+        legacy.set("fmt", Value::from("srt"));
+        run(&mut app, "job_translate", &legacy).unwrap();
+        let req = handle.join().unwrap();
+        assert!(req.contains("\"save_kind\":\"source\""), "{req}");
+        assert!(req.contains("\"save_fmt\":\"srt\""), "{req}");
+        assert!(req.contains("\"auto_save\":true"), "{req}");
+
+        let mut bad = Value::object();
+        bad.set("job_id", Value::from("j"));
+        bad.set("save_kind", Value::from("nope"));
+        assert!(run(&mut app, "job_translate", &bad).is_err());
+    }
+
+    #[test]
+    fn start_forwards_all_new_job_options() {
+        let (port, handle) = fake_backend("{\"job_id\":\"j\"}");
+        let mut app = app_for(port);
+        let mut args = Value::object();
+        args.set("path", Value::from("D:\\media\\demo.mkv"));
+        args.set("language", Value::from("ja"));
+        args.set("asr_engine", Value::from("qwen3"));
+        args.set("auto_save", Value::Bool(false));
+        args.set("save_kind", Value::from("source"));
+        args.set("save_fmt", Value::from("md"));
+        run(&mut app, "job_start", &args).unwrap();
+        let req = handle.join().unwrap();
+        assert!(req.starts_with("POST /api/local "));
+        assert!(req.contains("\"path\":\"D:\\\\media\\\\demo.mkv\""), "{req}");
+        assert!(req.contains("\"language\":\"ja\""), "{req}");
+        assert!(req.contains("\"auto_save\":false"), "{req}");
+        assert!(req.contains("\"save_kind\":\"source\""), "{req}");
+        assert!(req.contains("\"save_fmt\":\"md\""), "{req}");
     }
 
     #[test]

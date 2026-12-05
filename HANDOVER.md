@@ -1,8 +1,15 @@
 # 任务转交清单
 
 > **给接手的一方**：读完这一份就能直接干活，不用翻历史对话。
-> 快照时间：2026-12-04 · 分支 `main` · M21–M22 已提交于 `2a780fa` · M23 工作台/字幕表异步化与时间轴修正待提交
+> 快照时间：2026-12-04 · 分支 `main` · M21–M22 已提交于 `2a780fa` · M23 与「播放器唯一工作台」迁移已提交
 > 项目路径：`D:\Work\OpenCodeProject\subtrans`
+>
+> **2026-12-05 当前入口更新**：网页与 Electron 已删除，Rust 播放器是唯一界面和工作台。
+> `scripts/start.py` / `start.bat` 改为启动 release（其次 debug）播放器；普通播放器按需托管
+> 受支持的启动方式仅绑定 `127.0.0.1` 的 Python 后端，不再打开浏览器。仅网页使用的
+> `/api/jobs/{id}/layout`、`/api/jobs/{id}/seek` 跳句信箱和 `web` 播放源也已一并移除，
+> 播放器报位置只走 `/api/jobs/{id}/playback`。下文标注为历史里程碑/快照的内容保留当时事实，
+> 当前操作以 `README.md` 为准；`work/` 与旧 `uploads/` 用户数据不得删除。
 
 ---
 
@@ -15,20 +22,19 @@
 1. **① 语音转录** —— 识别模型用时加载，转录完自动卸载 → 人工确认/修改字幕原文
 2. **② 字幕翻译** —— 点「提交翻译」才跑，翻完自动卸载 → 译文可再编辑
 
-网页工作台的**页面顶部就是播放器**：拖进视频立刻开播，转录跑着的时候字幕实时上屏，翻译完再把译文叠上去——不用导出再丢给 PotPlayer 来回倒腾。
+当前由 **Rust 原生播放器**在同一窗口提供播放、任务中心、字幕表格和翻译导出；Python 只是本机后端。
+2026-12-04 之前的网页工作台与 Electron 壳已删除，以下历史描述仅用于理解迁移前的功能和坑。
 
-仓库里有**两条并行的播放路线**：
-
-| | 技术栈 | 状态 |
+| 路线 | 技术栈 | 当前状态 |
 |---|---|---|
-| 网页工作台 | Python/FastAPI + 原生 JS 单页 + Electron 壳 | **完成**，主力 |
-| Rust 桌面播放器 | Rust + egui + libmpv | **完成到 M8**，跨端路线（Windows → macOS → Android，iOS 放弃） |
+| Rust 桌面播放器 | Rust + egui + libmpv | **唯一界面与工作台**；Windows 为当前主要验证平台 |
+| 网页工作台 / Electron | 原生 JS 单页 + Electron 壳 | **已于 2026-12-05 删除**，不再是入口 |
 
 ---
 
 ## 二、跑到哪了
 
-### 网页工作台（主力，已完成）
+### 历史网页工作台（功能已迁入原生播放器，源码已删除）
 
 拖入文件 → 转录 → 校对原文 → 翻译 → 校对译文 → 自动保存双语 ASS 到视频同目录。
 播放器支持拖放、播放列表、进度条带字幕刻度、字幕偏移校正（±2 秒）、点表格时间跳句、
@@ -116,14 +122,14 @@ MCP      = 接口标准    --mcp，标准 JSON-RPC 2.0（stdio）
 | 文件 | 行数 | 职责 |
 |---|---|---|
 | `jobs.py` | 620 | `Job` 模型、转录/翻译状态机、**内存态**（playback / seek_*）、`display_segments()` |
-| `main.py` | 594 | FastAPI 路由：`/api/jobs`、`/state`、`/playback`、`/seek`、`/offset`、`/proxy`、`/translate`、`/export`、`/save`、`/layout`、`/subtitles.ass`、`/api/subtitle-style`、`/api/media/{id}` |
+| `main.py` | 594 | FastAPI 路由：`/api/jobs`、`/state`、`/playback`、`/seek`、`/offset`、`/translate`、`/export`、`/save`、`/layout`、`/subtitles.ass`、`/api/subtitle-style`、`/api/media/{id}` |
 | `translator.py` | 366 | 翻译侧 llama-server 托管、显存调度 |
 | `asr_ext.py` | 316 | 识别侧 qwen3-asr 托管 |
 | `subtitles.py` | 521 | **字幕排版 + 样式真源 + 六种导出格式**：`STYLE_DEFAULTS` 一处定义字号/描边/贴底/断句，`FORMAT_META` 一处定义扩展名/MIME/BOM；ASS 导出、网页叠加层、Rust 播放器共用同一套排版；译文在上原文在下 |
 | `pickers.py` | 65 | 模型/引擎路径探测 |
 | `textclean.py` | 48 | 文本清洗 |
 
-其他：`web/index.html`（单页）、`electron/`（桌面壳）、`scripts/`（脚本）、`rust/player/`（Rust 播放器）。
+其他：`scripts/`（启动、守护与测试脚本）、`rust/player/`（当前唯一界面）。`web/` 与 `electron/` 已删除。
 
 ---
 
@@ -156,8 +162,12 @@ MCP      = 接口标准    --mcp，标准 JSON-RPC 2.0（stdio）
 ### 日常命令
 
 ```powershell
-# 后端（守护方式）
+# 当前默认入口：Rust 播放器（release 优先，其次 debug；不打开浏览器）
 cd D:\Work\OpenCodeProject\subtrans
+.venv\Scripts\python.exe scripts\start.py
+# 或直接双击 scripts\start.bat / rust\player\target\release\subtrans-player.exe
+
+# 可选：独立后端守护（普通桌面使用无需先运行；固定 127.0.0.1）
 .venv\Scripts\python.exe scripts\run_backend.py --detach    # 放到后台托管
 .venv\Scripts\python.exe scripts\run_backend.py --status    # 看状态
 .venv\Scripts\python.exe scripts\run_backend.py --stop      # 停掉（连后端一起，含孤儿）
@@ -187,7 +197,8 @@ args        = ["--mcp", "--mute"]
 timeout_ms  = 30000
 ```
 
-⚠️ **改完 release 二进制后必须 toggle 一遍**（`mcp_server_update` enabled:false → enabled），
+⚠️ MCP/control/`--no-window` 不会自动拉起 Python 后端；使用 `job_*` 前先开普通播放器或运行 `run_backend.py`。
+改完 release 二进制后必须 toggle 一遍（`mcp_server_update` enabled:false → enabled），
 否则宿主还握着旧二进制不放。
 
 ### 验收方法
@@ -265,13 +276,13 @@ timeout_ms  = 30000
 
 ## 七、遗留工作（按优先级）
 
-### P1 · 后端 / 网页侧（影响日常使用）
+### P1 · 历史网页侧（源码已删除；下列事项仅作迁移记录）
 
-- ~~**字幕搜索 + 批量替换**（`web/index.html`）——424 句的表翻起来很痛苦~~ **已完成**：
+- ~~**字幕搜索 + 批量替换**（`web/index.html`）——424 句的表翻起来很痛苦~~ **网页版已完成，原生版由 M11 替代**：
   原文/译文/两者范围、区分大小写、正则、↑↓ 跳转、只看匹配、替换本条/全部替换。
   纯匹配逻辑（`findCompile` / `findCount` / `findReplace`）在 `index.html` 里用
   `==FIND-PURE-START==` 标记圈出，`scripts/test_units.py` 会截出来交给 node 跑 16 项断言。
-  **注意**：这套交互现在只在网页版里，还没移植到 Rust 字幕表（见 P2）。
+  **现状**：网页实现已随 `web/` 删除；Rust 字幕表已有原生查找/替换（见 M11/P2），网页正则能力未原样迁移。
 - ~~**字幕样式可调**~~ **已完成（M12，后端+网页）**：样式只在 `subtitles.STYLE_DEFAULTS`
   定义一次，`GET/PUT /api/subtitle-style` 下发、存 `work/subtitle_style.json`；网页播放器
   「样式」按钮里可调主/副行字号、描边、贴底，拖动即时上屏、停手 350ms 落盘；ASS 的 ETag
@@ -320,8 +331,8 @@ timeout_ms  = 30000
 
 - **macOS** → **Android**（Android 跑不了 Python 管线，工作台与播放器逻辑要分家）
 - **安装包**（Windows 安装程序 / macOS .dmg / Android .apk）
-- **Electron 壳接入 Rust 播放器入口**（现在是两套独立的播放体验）
-- **后端启动时扫描 `work/` 27 个任务目录**（现在是打开页面时只恢复最近一个未收尾的任务）
+- ~~**Electron 壳接入 Rust 播放器入口**~~：Electron 已删除，不再需要
+- **后端启动时扫描 `work/` 27 个任务目录**（任务中心已能列历史；无参数启动只尝试恢复上次绑定的任务）
 
 ### P4 · 工程化
 
@@ -370,7 +381,7 @@ work/{任务id}/  +  models/ +  vendor/
 
 ---
 
-## 十、当前运行中的东西（交接时确认还在不在）
+## 十、2026-12-04 历史运行快照（非实时状态；交接时重新检查）
 
 | 组件 | 状态 | 备注 |
 |---|---|---|

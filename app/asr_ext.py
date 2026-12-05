@@ -24,11 +24,17 @@ log = logging.getLogger("subtrans.asr_ext")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VENDOR_LLAMA = os.path.join(ROOT, "vendor", "llama", "llama-server.exe")
-# 现役：日语优化微调版（minimalcorp/Qwen3-ASR-1.7B-JA，日 CER 8.2% vs 原版 11.5%）。
-# 原版权重保留在 models/qwen3-asr/ 供回滚（改回下面两个文件名即可）。
-QWEN_GGUF = os.path.join(ROOT, "models", "qwen3-asr-ja", "Qwen3-ASR-1.7B-JA-Q8_0.gguf")
-QWEN_MMPROJ = os.path.join(ROOT, "models", "qwen3-asr-ja", "mmproj-Qwen3-ASR-1.7B-JA-Q8_0.gguf")
+# 权重不再写死在这里：`models.current()` 读 work/model_settings.json（界面上可切）。
+# 现役默认还是日语优化微调版（minimalcorp/Qwen3-ASR-1.7B-JA，日 CER 8.2% vs 原版 11.5%），
+# 原版权重留在 models/qwen3-asr/，在「模型」面板里点一下就切回去。
 QWEN_PORT = int(os.environ.get("SUBT_ASR_PORT", "8091"))
+
+
+def active_paths() -> tuple[str, str]:
+    """当前识别权重的 (主权重, mmproj)。缺投影时第二项为空串。"""
+    from . import models
+
+    return models.asr_paths()
 
 VAD_BLOCK_S = 60.0
 SENT_RE = re.compile(r"(?<=[。．！？!?…])\s*")
@@ -57,16 +63,15 @@ def _lang_hint(language: str | None) -> str | None:
 def model_label() -> str:
     """按实际加载的模型文件名生成显示名——界面能看出跑的是哪个版本，
     换模型/回滚后无需改代码，标签自动跟随。"""
-    base = os.path.basename(QWEN_GGUF)
+    base = os.path.basename(active_paths()[0])
     tag = "JA 日语优化" if "-JA-" in base else "原版"
     return f"Qwen3-ASR 1.7B（{tag}）"
 
 
 def available() -> dict[str, bool]:
     """模型文件在不在，前端用它决定引擎是否可选。"""
-    return {
-        "qwen3": os.path.exists(QWEN_GGUF) and os.path.exists(QWEN_MMPROJ),
-    }
+    gguf, proj = active_paths()
+    return {"qwen3": bool(gguf) and os.path.exists(gguf) and bool(proj) and os.path.exists(proj)}
 
 
 # ---------- 共用：VAD 切段 ----------
@@ -261,10 +266,17 @@ def _run_common(backend, wav_path: str, duration: float | None, progress,
 
 class Qwen3Asr:
     name = "qwen3"
+
     @property
     def label(self) -> str:
         return model_label()
-    device = "cuda"
+
+    @property
+    def device(self) -> str:
+        """实际推理设备。由硬件档位决定：显卡装不下就退回 cpu，界面上要如实显示。"""
+        from . import hardware
+
+        return hardware.setup("asr")["device"]
 
     def __init__(self):
         self._proc: subprocess.Popen | None = None
@@ -276,13 +288,14 @@ class Qwen3Asr:
         return self._healthy()
 
     def describe(self) -> dict:
+        gguf, proj = active_paths()
         return {
             "engine": self.label, "device": self.device,
             "compute_type": "GGUF Q8_0", "loaded": self.ready,
-            "model_dir": QWEN_GGUF, "model_file": os.path.basename(QWEN_GGUF),
+            "model_dir": gguf, "model_file": os.path.basename(gguf),
+            "mmproj": os.path.basename(proj) if proj else "",
             "prefer": "",
         }
-
     def _healthy(self) -> bool:
         if time.time() < self._neg_until:
             return False
@@ -297,26 +310,46 @@ class Qwen3Asr:
         self._neg_until = 0.0   # 生命周期决策弃用缓存
         if self._healthy():
             return
-        for p in (VENDOR_LLAMA, QWEN_GGUF, QWEN_MMPROJ):
+        gguf, proj = active_paths()
+        if not proj:
+            raise RuntimeError(
+                f"识别模型缺少 mmproj 投影：{os.path.basename(gguf)}"
+                "（在「模型」面板里换一个，或把投影文件放到同目录）"
+            )
+        for p in (VENDOR_LLAMA, gguf, proj):
             if not os.path.exists(p):
                 raise RuntimeError(f"缺少文件: {p}")
+        from . import hardware
+
+        plan = hardware.current()
+        setup = plan["asr"]
         if on_stage:
-            on_stage("加载 Qwen3-ASR（约 2.4 GB 显存）")
-        # 翻译服务在跑的话先停掉，8GB 卡装不下两个 llama-server
+            on_stage("加载 Qwen3-ASR（CPU 推理，会比较慢）"
+                     if not setup["ngl"] else "加载 Qwen3-ASR（约 2.4 GB 显存）")
+        # 串行档才让出显存：并行档（显存装得下两份）里翻译服务可以继续留着，
+        # 下次翻译不用再等一遍加载
         from .translator import release_for_vram, set_low_priority
 
-        release_for_vram()
-        log.info("starting qwen3-asr server ...")
+        if not plan["concurrent"]:
+            release_for_vram()
+
+        log.info("starting qwen3-asr server (%s, ngl=%s) ...",
+                 setup["device"], setup["ngl"])
         log_dir = os.path.join(ROOT, "logs")
         os.makedirs(log_dir, exist_ok=True)
         if self._log is None or self._log.closed:
             self._log = open(os.path.join(log_dir, "asr-server.log"), "a", encoding="utf-8")
         flags = 0x08000000 if os.name == "nt" else 0
+        args = [VENDOR_LLAMA, "-m", gguf, "--mmproj", proj]
+        if setup["ngl"]:
+            # 投影上显卡只在真有显卡时加：CPU 档把这条也传过去，
+            # 少数构建会因为它去找 CUDA 设备而直接起不来
+            args.append("--mmproj-offload")
+        args += ["--jinja", "-ngl", str(setup["ngl"]), "-c", "4096",
+                 "-t", str(setup["threads"]),
+                 "--host", "127.0.0.1", "--port", str(QWEN_PORT), "--no-webui"]
         self._proc = subprocess.Popen(
-            [VENDOR_LLAMA, "-m", QWEN_GGUF, "--mmproj", QWEN_MMPROJ, "--mmproj-offload",
-             "--jinja", "-ngl", "99", "-c", "4096", "-t", "6",
-             "--host", "127.0.0.1", "--port", str(QWEN_PORT), "--no-webui"],
-            stdout=self._log, stderr=subprocess.STDOUT, creationflags=flags,
+            args, stdout=self._log, stderr=subprocess.STDOUT, creationflags=flags,
         )
         set_low_priority(self._proc)
         deadline = time.time() + 240

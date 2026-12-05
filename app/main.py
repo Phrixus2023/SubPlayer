@@ -7,23 +7,21 @@ import time
 from logging.handlers import RotatingFileHandler
 from typing import Literal
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 
 from . import jobs as jobs_mod
+from . import hardware
 from .jobs import cue_index_at, near_index_at
 from .subtitles import (
     FORMAT_META, apply_offset, build_ass, build_subtitle, get_style,
-    layout_segments, load_style_file, reset_style, save_style_file,
+    load_style_file, reset_style, save_style_file,
     segments_sig, style_rev, update_style,
 )
-from .translator import LANG_NAMES, get_server
+from .translator import LANG_NAMES, get_server, model_path as translate_model_path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-WEB_DIR = os.path.join(ROOT, "web")
-UPLOAD_DIR = os.path.join(ROOT, "work", "uploads")
-os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 LOG_DIR = os.path.join(ROOT, "logs")
 os.makedirs(LOG_DIR, exist_ok=True)
@@ -31,6 +29,9 @@ os.makedirs(LOG_DIR, exist_ok=True)
 # 字幕样式落盘：改一次收一次，重启后还是用户挑的那套
 STYLE_FILE = os.path.join(ROOT, "work", "subtitle_style.json")
 load_style_file(STYLE_FILE)
+
+# 模型选择落盘：识别权重 / 翻译权重各一份，切换后下次转录、翻译按它拉起
+MODEL_FILE = os.path.join(ROOT, "work", "model_settings.json")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -100,7 +101,8 @@ class LocalReq(BaseModel):
     language: str = "auto"
     asr_engine: str = "qwen3"
     auto_save: bool = True
-    save_fmt: str = "ass"
+    save_kind: Literal["source", "target", "bilingual"] = "bilingual"
+    save_fmt: Literal["ass", "srt", "vtt", "ttml", "json", "md"] = "ass"
 
 
 class TranslateReq(BaseModel):
@@ -171,30 +173,6 @@ def _subtitle_response(job, segments: list[dict], kind: str, fmt: str) -> Respon
     )
 
 
-def _sweep_old_uploads(days: int = 7) -> None:
-    """work/uploads 里是网页版复制进来的副本，只进不出会撑爆磁盘，启动时清旧的。"""
-    cutoff = time.time() - days * 86400
-    try:
-        for name in os.listdir(UPLOAD_DIR):
-            p = os.path.join(UPLOAD_DIR, name)
-            if os.path.isfile(p) and os.path.getmtime(p) < cutoff:
-                os.remove(p)
-                log.info("swept old upload: %s", name)
-    except Exception:  # noqa: BLE001
-        pass
-
-
-_sweep_old_uploads()
-
-
-@app.get("/", response_class=HTMLResponse)
-def index():
-    path = os.path.join(WEB_DIR, "index.html")
-    if not os.path.exists(path):
-        return HTMLResponse("<h1>web/index.html 缺失</h1>", status_code=500)
-    return FileResponse(path)
-
-
 @app.get("/api/status")
 def status():
     from .asr_engine import engine_choices, get_engine
@@ -206,43 +184,12 @@ def status():
         "asr": eng.describe(),
         "engines": engine_choices(),
         "translate_ready": get_server().healthy(),
+        "translate_model": os.path.basename(translate_model_path() or ""),
         "languages": LANG_NAMES,
         "asr_languages": ASR_LANGS,
+        # 这台机器能怎么跑（串行/并行/CPU）：界面据此提示，播放器模型面板也显示
+        "plan": hardware.current(),
     }
-
-
-@app.post("/api/pick")
-def api_pick():
-    """弹出系统原生文件对话框，返回真实路径（不复制文件）。"""
-    from .pickers import pick_media
-
-    try:
-        paths = pick_media()
-    except Exception as e:  # noqa: BLE001
-        raise HTTPException(500, f"打开文件对话框失败：{e}")
-    return {"paths": paths}
-
-
-@app.post("/api/upload")
-async def upload(file: UploadFile = File(...), language: str = Form("auto"),
-                 asr_engine: str = Form("qwen3"), auto_save: bool = Form(True),
-                 save_fmt: str = Form("ass")):
-    """网页版没法拿真实路径，只能上传副本（转录完成后 7 天自动清理）。"""
-    name = os.path.basename(file.filename or "input")
-    os.makedirs(UPLOAD_DIR, exist_ok=True)  # 目录可能被清理过，每次兜底创建
-    dst = os.path.join(UPLOAD_DIR, f"{int(time.time())}_{name}")
-    try:
-        with open(dst, "wb") as f:
-            while chunk := await file.read(8 * 1024 * 1024):
-                f.write(chunk)
-        if os.path.getsize(dst) == 0:
-            raise RuntimeError("上传内容为空")
-    except Exception as e:  # noqa: BLE001
-        raise HTTPException(500, f"保存上传文件失败：{e}")
-    job = jobs_mod.submit(dst, name, None if language in ("", "auto") else language,
-                          asr_engine=asr_engine, auto_save=auto_save, save_fmt=save_fmt,
-                          is_upload=True)
-    return {"job_id": job.id}
 
 
 @app.post("/api/local")
@@ -252,7 +199,7 @@ def local(req: LocalReq):
     job = jobs_mod.submit(req.path, os.path.basename(req.path),
                           None if req.language in ("", "auto") else req.language,
                           asr_engine=req.asr_engine, auto_save=req.auto_save,
-                          save_fmt=req.save_fmt)
+                          save_kind=req.save_kind, save_fmt=req.save_fmt)
     return {"job_id": job.id}
 
 
@@ -283,6 +230,21 @@ def job_segments_save(job_id: str, req: SegmentsReq):
     except ValueError as e:
         raise HTTPException(409, str(e)) from e
     return {"ok": True, "segments": len(segs)}
+
+
+class SavePrefsReq(BaseModel):
+    save_kind: Literal["source", "target", "bilingual"]
+    save_fmt: Literal["ass", "srt", "vtt", "ttml", "json", "md"]
+
+
+@app.post("/api/jobs/{job_id}/save-prefs")
+def job_save_prefs(job_id: str, req: SavePrefsReq):
+    """只记住该任务的导出/自动保存选择，不改字幕、不启动任务。"""
+    job = _get_job_or_404(job_id)
+    job.save_kind = req.save_kind
+    job.save_fmt = req.save_fmt
+    jobs_mod.persist_meta(job)
+    return {"ok": True, "save_kind": job.save_kind, "save_fmt": job.save_fmt}
 
 
 @app.post("/api/jobs/{job_id}/translate")
@@ -347,7 +309,7 @@ def media(job_id: str):
     """把源文件流式吐给播放器。
 
     Starlette 的 FileResponse 自带 Range 支持（206），拖进度条、精确跳转都能用。
-    有 MP4 代理时优先给代理——Chromium 播不了 MKV/AVI。
+    旧任务目录里还留着网页时代转的 proxy.mp4 时优先给代理，其余直接给源文件。
     """
     job = _get_job_or_404(job_id)
     path = jobs_mod.media_file(job)
@@ -355,23 +317,6 @@ def media(job_id: str):
         raise HTTPException(404, "媒体文件不存在")
     return FileResponse(path, media_type=_media_type(path),
                         headers={"Accept-Ranges": "bytes", "Cache-Control": "no-store"})
-
-
-@app.get("/api/jobs/{job_id}/layout")
-def job_layout(job_id: str, mode: str = "bilingual"):
-    """播放器字幕层用的排版结果（与导出的 ASS 同一套断句）。
-
-    样式也一起带回去：网页播放器的字号/描边/贴底全从这儿取，
-    不再自己写一份常量，改了样式两端一起变。
-    """
-    job = _get_job_or_404(job_id)
-    mode = mode if mode in ("source", "target", "bilingual") else "bilingual"
-    segs = job.display_segments()
-    return {
-        "segments": layout_segments(segs, mode=mode) if segs else [],
-        "style": get_style(),
-        "style_rev": style_rev(),
-    }
 
 
 class StyleReq(BaseModel):
@@ -393,6 +338,217 @@ class StyleReq(BaseModel):
     wrap_cjk: float | None = None
     wrap_latin: float | None = None
     reset: bool = False
+
+
+class ModelsReq(BaseModel):
+    """切模型：只给要改的那一栏，另一栏不动。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    asr: str | None = None
+    mt: str | None = None
+
+
+class LiveReq(BaseModel):
+    """看直播：给一个抖音直播间地址或房间号。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str = ""
+
+
+def _models_payload() -> dict:
+    """清单 + 当前选择 + 各自是否已经在跑（界面据此显示「使用中/已加载」）。"""
+    from . import models as models_mod
+    from .asr_engine import get_engine
+
+    catalog = models_mod.scan()
+    return {
+        **catalog,
+        "current": models_mod.current(settings_file=MODEL_FILE),
+        "running": {
+            "asr": get_engine().ready,
+            "mt": get_server().healthy(),
+        },
+        "defaults": {"asr": models_mod.DEFAULT_ASR, "mt": models_mod.DEFAULT_MT},
+        # 权重变了要占多少显存也跟着变，所以档位和清单一起返回
+        "plan": hardware.current(),
+    }
+
+
+@app.get("/api/models")
+def models_list():
+    """可用权重清单。
+
+    扫描 `models/` 目录得来，不用手工维护白名单：丢一份新 gguf 进去、刷新界面就能选。
+    """
+    return _models_payload()
+
+
+@app.put("/api/models")
+def set_models(req: ModelsReq):
+    """切换识别/翻译权重。
+
+    只改「下次启动用哪个」。如果这一栏正在跑，就地停掉对应的侧车——否则界面写着 A、
+    实际推理的是 B，出了问题根本查不出来。停掉不影响已有任务数据，下次转录/翻译自动重启。
+    """
+    from . import models as models_mod
+
+    before = models_mod.current(settings_file=MODEL_FILE)
+    try:
+        after = models_mod.set_settings(asr=req.asr, mt=req.mt, settings_file=MODEL_FILE)
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
+
+    stopped = []
+    if after["asr"] != before["asr"]:
+        eng = get_engine()
+        if eng.ready:
+            eng.unload()
+            stopped.append("识别")
+        log.info("识别模型切到 %s", after["asr"])
+    if after["mt"] != before["mt"]:
+        srv = get_server()
+        if srv.healthy():
+            srv.stop(wait=True)
+            stopped.append("翻译")
+        log.info("翻译模型切到 %s", after["mt"])
+    # 换权重 = 显存占用变了：档位（能不能并行、要不要退回 CPU）必须重算
+    hardware.reset_cache()
+    return {**_models_payload(), "stopped": stopped}
+
+
+@app.get("/api/hardware")
+def hardware_info():
+    """这台机器该怎么跑：内存/显存、每份权重吃多少、落在哪一档。
+
+    纯诊断接口，界面上不必轮询（`/api/status` 和 `/api/models` 里都带着同一份）。
+    """
+    return {"hw": hardware.probe(), "plan": hardware.current(),
+            "need": {"asr_mb": hardware.need_mb("asr"),
+                     "mt_mb": hardware.need_mb("mt")}}
+
+
+@app.post("/api/live/resolve")
+def live_resolve(req: LiveReq, request: Request):
+    """把抖音直播间地址换成 mpv 能直接放的直链。
+
+    这是整个后端唯一会访问公网的地方：只连 live.douyin.com 和它的 CDN，
+    不录制、不转存。直链带签名和有效期，所以不缓存到磁盘（只在内存里
+    留 20 秒，防用户连点两次）。
+
+    失败一律 400 + 中文原因，播放器直接显示在地址条下面。
+    """
+    from . import live
+
+    try:
+        out = live.resolve(req.url)
+    except live.LiveError as e:
+        raise HTTPException(400, str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        log.exception("解析直播地址失败")
+        raise HTTPException(400, f"解析直播地址出错：{e}") from e
+
+    # 播放器放的是这个本机地址，不是 CDN 直链：抖音 CDN 对 mpv 的 HTTP
+    # 客户端一律 403，由后端中转才拉得动（详见 live.pump）
+    room = out.get("room_id") or ""
+    if room:
+        base = str(request.base_url).rstrip("/")
+        out = {**out, "play_url": f"{base}/api/live/stream/{room}"}
+    return out
+
+
+@app.get("/api/live/stream/{room}")
+def live_stream(room: str, request: Request):
+    """直播流入口：FLV 直接中转；HLS 重写后交给 mpv。
+
+    只做字节搬运/播放列表改写，不落盘、不转码。客户端断开时生成器随之结束，
+    上游连接也会关掉。
+    """
+    from . import live
+
+    resolved = live.resolve(room)
+    if ".m3u8" in str(resolved.get("url") or ""):
+        return _live_hls_room(room, request)
+
+    # 先连上 CDN 再回响应头：连不上时能给个 502 + 中文原因，
+    # 而不是让播放器收到一个空流后报「unrecognized file format」
+    try:
+        stream = live.open_stream(room)
+    except live.LiveError as flv_error:
+        # 某些房间的 FLV 签名/节点不可用，但 HLS 是好的。只在真正建立 FLV
+        # 连接失败时兜底；已经开始传输后的断流交给 mpv/重连，不在这里双开。
+        if resolved.get("hls"):
+            try:
+                return _live_hls_room(room, request)
+            except HTTPException:
+                pass
+        raise HTTPException(502, str(flv_error)) from flv_error
+    return StreamingResponse(
+        live.pump(stream),
+        media_type="video/x-flv",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _live_hls_room(room: str, request: Request):
+    from . import live
+
+    try:
+        cdn_url, upstream = live.open_hls_room(room)
+        # m3u8 很小，先完整读入再重写；不能一边流式输出一边替换 URI。
+        text = upstream.read(2 * 1024 * 1024).decode("utf-8-sig", "replace")
+        upstream.close()
+        local_origin = str(request.base_url).rstrip("/")
+        playlist = live.rewrite_playlist(text, cdn_url, local_origin)
+    except live.LiveError as e:
+        raise HTTPException(502, str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, f"读取 HLS 直播列表失败：{e}") from e
+    return Response(
+        content=playlist.encode("utf-8"),
+        media_type="application/vnd.apple.mpegurl",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/api/live/hls/{token_with_suffix}")
+def live_hls_resource(token_with_suffix: str, request: Request):
+    """已登记的 HLS 子播放列表、密钥或分片；不接受任意上游 URL。"""
+    from . import live
+
+    token = token_with_suffix.split(".", 1)[0]
+    try:
+        upstream = live.open_hls_token(token)
+    except live.LiveError as e:
+        raise HTTPException(404, str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, f"读取直播资源失败：{e}") from e
+
+    cdn_url = upstream.geturl()
+    is_playlist = (
+        token_with_suffix.lower().endswith(".m3u8")
+        or ".m3u8" in cdn_url.split("?", 1)[0].lower()
+    )
+    if is_playlist:
+        try:
+            text = upstream.read(2 * 1024 * 1024).decode("utf-8-sig", "replace")
+            playlist = live.rewrite_playlist(
+                text, cdn_url, str(request.base_url).rstrip("/")
+            )
+        finally:
+            upstream.close()
+        return Response(
+            content=playlist.encode("utf-8"),
+            media_type="application/vnd.apple.mpegurl",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    return StreamingResponse(
+        live.pump(upstream),
+        media_type="video/mp2t" if ".ts" in cdn_url else "application/octet-stream",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/api/subtitle-style")
@@ -459,121 +615,71 @@ def job_state(job_id: str):
         "sub_offset": round(job.sub_offset, 3),
         "source_name": job.source_name,
         "has_translation": any(s.get("translation") or "" for s in segs),
+        # 已翻条数：翻译是逐批写回 job.segments 的，句数和状态都不变，
+        # 播放器只看这两个字段就永远发现不了「译文又多了一批」——得给它一个计数器
+        "translated": sum(1 for s in segs if (s.get("translation") or "").strip()),
         # 进度与阶段：播放器顶栏要显示「转录中 62%」，
         # 这两个字段本来就跟着 job 走，塞进这个轻量接口比再拉一次 /api/jobs 划算
         "progress": round(float(job.progress or 0.0), 4),
         "stage": job.stage or "",
-        # 跳句指令：播放器看到时间戳变了就跳
-        "seek_seq": job.seek_seq,
-        "seek_time": job.seek_time,
-        "seek_at": job.seek_at,
         "playback": _playback_view(job, segs),
     }
 
 
-# ---------- 双向联动：工作台 ⇄ 播放器 ----------
+# ---------- 播放联动：播放器 → 后端 ----------
 #
-# 两条通道，都以媒体时间轴（秒）为准：
-#   工作台 → 播放器：网页端点一行 → POST /seek 写指令 → 播放器轮询 /state 时执行
-#   播放器 → 工作台：播放器定期 POST /playback 上报位置 → 网页端轮询 /playback 跟过去
-#
-# 指令与进度都只放在内存里：进度每 2 秒变一次，落盘没意义；
-# 指令丢了顶多下次点一次，不值得为它写文件。
+# 播放器定期 POST /playback 上报位置，界面读 /playback 把高亮跟过去。
+# 位置只放在内存里：每 2 秒变一次，落盘没意义。
 
-# 播放源多久没上报就算离线（秒）
+# 多久没上报就算离线（秒）
 PLAYBACK_TIMEOUT = 10.0
 
 
 class PlaybackReq(BaseModel):
-    source: str = "player"      # player（外部 Rust 播放器）| web（网页内嵌播放器）
     position: float = 0.0       # 媒体时间轴上的秒数
     paused: bool = False
     duration: float = 0.0
-    ack_at: float = 0.0         # 已经执行到哪条跳句指令（下达时刻）
-
-
-class SeekReq(BaseModel):
-    time: float = 0.0           # 媒体时间轴上的目标秒数
-    cue: int = -1               # 或者给句索引，后端按当前偏移换算
 
 
 def _playback_view(job, segs: list) -> dict:
-    """把各播放源的上报整理成给前端看的结构。"""
+    """把播放器上报的状态整理成给界面看的结构。"""
     now = time.time()
-    out = {}
-    for src in ("player", "web"):
-        p = job.playback.get(src) or {}
-        at = float(p.get("at") or 0.0)
-        pos = float(p.get("position") or 0.0)
-        out[src] = {
-            "position": round(pos, 3),
-            "paused": bool(p.get("paused")),
-            "duration": round(float(p.get("duration") or 0.0), 2),
-            "at": round(at, 3),
-            # 超过 PLAYBACK_TIMEOUT 没上报就是离线了（播放器关了或者后端重启）
-            "online": bool(at) and (now - at) < PLAYBACK_TIMEOUT,
-            # cue：此刻屏幕上正显示第几句（-1 = 正好在两句之间的空档）
-            "cue": cue_index_at(segs, job.sub_offset, pos) if at else -1,
-            # near：刚经过的是第几句——空档里也用它，高亮才不会闪断
-            "near": near_index_at(segs, job.sub_offset, pos) if at else -1,
-        }
-    return out
+    p = job.playback.get("player") or {}
+    at = float(p.get("at") or 0.0)
+    pos = float(p.get("position") or 0.0)
+    return {
+        "position": round(pos, 3),
+        "paused": bool(p.get("paused")),
+        "duration": round(float(p.get("duration") or 0.0), 2),
+        "at": round(at, 3),
+        # 超过 PLAYBACK_TIMEOUT 没上报就是离线了（播放器关了或者后端重启）
+        "online": bool(at) and (now - at) < PLAYBACK_TIMEOUT,
+        # cue：此刻屏幕上正显示第几句（-1 = 正好在两句之间的空档）
+        "cue": cue_index_at(segs, job.sub_offset, pos) if at else -1,
+        # near：刚经过的是第几句——空档里也用它，高亮才不会闪断
+        "near": near_index_at(segs, job.sub_offset, pos) if at else -1,
+    }
 
 
 @app.post("/api/jobs/{job_id}/playback")
 def job_playback_report(job_id: str, req: PlaybackReq):
-    """播放器上报自己的播放位置（联动的「反向」通道）。
-
-    ``ack_at`` 是播放器已经执行到哪条跳句指令（用下达时刻表示）——
-    后端据此把指令销掉，否则播放器每次轮询都会重复跳同一条。
-    用时刻而不是序号：后端重启后序号会归零，用序号的话
-    播放器会误以为指令已经执行过，从此再也不跳。
-    """
+    """播放器上报自己的播放位置。"""
     job = _get_job_or_404(job_id)
-    src = req.source if req.source in ("player", "web") else "player"
-    job.playback[src] = {
+    job.playback["player"] = {
         "position": max(0.0, float(req.position or 0.0)),
         "paused": bool(req.paused),
         "duration": max(0.0, float(req.duration or 0.0)),
         "at": time.time(),
     }
-    if req.ack_at and req.ack_at > job.seek_ack_at:
-        job.seek_ack_at = req.ack_at
-    return {"ok": True, "ack_at": job.seek_ack_at}
+    return {"ok": True}
 
 
 @app.get("/api/jobs/{job_id}/playback")
 def job_playback(job_id: str):
-    """各播放源的当前状态——网页端靠它跟着外部播放器走。"""
+    """播放器当前状态——界面靠它跟着播放器的位置走。"""
     job = _get_job_or_404(job_id)
     segs = job.display_segments()
-    return {
-        "sources": _playback_view(job, segs),
-        "seek_seq": job.seek_seq,
-        "seek_time": job.seek_time,
-        "seek_at": job.seek_at,
-        "seek_ack_at": job.seek_ack_at,
-    }
-
-
-@app.post("/api/jobs/{job_id}/seek")
-def job_seek(job_id: str, req: SeekReq):
-    """工作台 → 播放器的跳句指令。
-
-    指令存在后端当信箱：外部播放器轮询 /state 时看到新的 seq 就跳过去。
-    ``time`` 是**媒体时间轴**的绝对秒数——发起方算好，后端不碰偏移，
-    这样网页端和外部播放器一定落在同一帧上。
-    """
-    job = _get_job_or_404(job_id)
-    segs = job.display_segments()
-    t = float(req.time or 0.0)
-    if 0 <= req.cue < len(segs):
-        # 给的是句索引：原始时间轴 + 当前偏移 = 媒体时间轴
-        t = float(segs[req.cue].get("start") or 0.0) + job.sub_offset
-    job.seek_seq += 1
-    job.seek_time = max(0.0, t)
-    job.seek_at = time.time()
-    return {"ok": True, "seq": job.seek_seq, "time": job.seek_time, "at": job.seek_at}
+    return _playback_view(job, segs)
 
 
 @app.post("/api/jobs/{job_id}/offset")
@@ -583,13 +689,3 @@ def job_offset(job_id: str, req: OffsetReq):
     job.sub_offset = max(-10.0, min(10.0, float(req.offset or 0.0)))
     jobs_mod.persist_meta(job)
     return {"offset": job.sub_offset}
-
-
-@app.post("/api/jobs/{job_id}/proxy")
-def job_proxy(job_id: str):
-    """起一个后台任务，把源文件转成浏览器能播的 MP4。"""
-    job = _get_job_or_404(job_id)
-    if not os.path.exists(job.source_path):
-        raise HTTPException(404, "源文件不存在")
-    jobs_mod.start_proxy(job)
-    return {"status": job.proxy_status}

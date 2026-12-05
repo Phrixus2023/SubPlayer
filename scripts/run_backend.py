@@ -25,7 +25,8 @@ uvicorn 的 "Shutting down"。而 stdout 是块缓冲的，进程被杀时缓冲
     python scripts/run_backend.py --stop     # 停掉守护进程和后端
     python scripts/run_backend.py --status   # 看当前状态
 
-只依赖标准库，不引新依赖。
+只依赖标准库，不引新依赖。后端固定监听 127.0.0.1，不向局域网开放；
+普通桌面启动无需运行本守护，Rust 播放器会按需拉起并托管后端。
 """
 from __future__ import annotations
 
@@ -488,7 +489,10 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="subtrans 后端守护进程")
-    ap.add_argument("--host", default=os.environ.get("SUBT_HOST", "127.0.0.1"))
+    ap.add_argument(
+        "--host", default="127.0.0.1", choices=["127.0.0.1"],
+        help="仅允许本机回环地址（固定为 127.0.0.1）",
+    )
     ap.add_argument("--port", type=int, default=int(os.environ.get("SUBT_PORT", "8765")))
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--watch", action="store_true", help="在前台守护（默认行为）")

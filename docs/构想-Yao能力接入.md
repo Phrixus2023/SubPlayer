@@ -6,6 +6,10 @@
 > `D:\Work\OpenCodeProject\Yao-Desktop\docs\构想-万物节点与能力网络.md`、
 > `D:\Work\OpenCodeProject\Yao-Android\TASK-mobile-app.md` §1.3
 > 一句话结论：**subtrans 不需要"加入 Yao 节点"，它需要"把能力注册到 Yao 节点"。用现有 resident MCP 连接器把 `subtrans-player.exe --mcp` 挂上去，Android App 就能遥控桌面播放器；不要为了接 Yao 再编一个 Go 节点进播放器。**
+>
+> **当前边界（2026-12-05）**：本文仍是未实施的未来构想，不是当前手机/局域网工作台说明。
+> 当前唯一界面是本机 Rust 播放器，受支持的 Python 启动方式只监听 `127.0.0.1`；不存在网页远程入口。
+> 下文手机场景必须经由未来的 Yao 授权中继，不代表已实现或已验证，也不能据此直接访问桌面 8765 端口。
 
 ---
 
@@ -36,12 +40,12 @@ Android App（或任何获准节点）
 
 ## 2. 为什么不要"每个应用自带一个节点"
 
-subtrans 是 Rust + Electron + Python 三条栈；Yao Core 是 Go。把节点硬塞进 subtrans 会带来：
+subtrans 是 Rust + Python 两条栈（网页/Electron 已删除）；Yao Core 是 Go。把节点硬塞进 subtrans 会带来：
 
 - 双节点、双端口、双身份：用户不知道哪张卡代表播放器；
 - 升级不同步：播放器发版要跟着重编 Go 节点；
 - 权限面膨胀：播放器进程本来不该持有网络身份与转发能力；
-- 生命周期冲突：播放器退出、Electron 重启、MCP 常驻进程谁管谁。
+- 生命周期冲突：播放器退出、Python 后端回收、MCP 常驻进程谁管谁。
 
 更合理的形态是《万物节点与能力网络》里已经写过的：
 
@@ -183,7 +187,7 @@ subtrans 的 `/api/media/{job_id}` 已经支持 HTTP Range，可以作为 A 方�
 | 风险 | 对策 |
 |---|---|
 | MCP 常驻进程与手动打开的播放器抢窗口/抢引擎 | 约定单实例；MCP 进程就是播放器窗口；重复启动检测 |
-| Electron/Python 后端没跑，`job_*` 命令失败 | 连接器健康探测；失败返回 `E_UNAVAILABLE`，不假装在线 |
+| Python 后端没跑，`job_*` 命令失败（MCP/无窗口模式不会自动拉起后端） | 连接器健康探测；先启动普通播放器或独立后端，失败返回 `E_UNAVAILABLE`，不假装在线 |
 | `--mcp` 无窗口时不能出画面 | 视频播放用正常窗口；`--no-window` 只用于查询/音频/无头场景 |
 | 31 条命令权限过宽 | 只映射白名单方法；gated 确认；路径根目录限制 |
 | 3 秒 svc 预算 | 长任务异步化，job_id + 轮询 |

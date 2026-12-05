@@ -26,8 +26,10 @@ pub enum VideoTarget {
 pub enum EngineEvent {
     /// 文件已加载（可以开始显示了）
     FileLoaded,
-    /// 播放到文件末尾
-    EndFile,
+    /// 播放结束。带原因码（见 ffi 的 `MPV_END_FILE_REASON_*`）：
+    /// 只有 EOF / ERROR 才算真的结束，STOP / REDIRECT / QUIT 是我们自己
+    /// 换片或停机造成的，上层不能当「放完了」处理。
+    EndFile(c_int),
     /// 空闲（没在播）
     Idle,
     /// 出错了
@@ -42,6 +44,8 @@ pub trait Engine {
     fn pause(&mut self) -> Result<()>;
     fn set_pause(&mut self, paused: bool) -> Result<()>;
     fn is_paused(&self) -> bool;
+    /// 停掉当前媒体（直播断开、回到「没有媒体」的状态）
+    fn stop(&mut self) -> Result<()>;
     fn seek(&mut self, secs: f64) -> Result<()>;
     /// 拖动预览时可用关键帧快速定位；默认实现与普通 seek 相同。
     fn seek_with_mode(&mut self, secs: f64, preview: bool) -> Result<()> {
@@ -79,6 +83,10 @@ pub trait Engine {
     fn performance_stats(&self) -> String {
         String::new()
     }
+    /// 原始视频尺寸；尚未探测到时为 None。
+    fn video_size(&self) -> Option<(u32, u32)> {
+        None
+    }
 }
 
 /// libmpv 实现。
@@ -100,6 +108,35 @@ pub struct MpvEngine {
     muted: bool,
     paused: bool,
     speed: f64,
+    /// 当前视频的原始像素尺寸，由 mpv 属性事件维护，不做同步查询。
+    video_size: (u32, u32),
+}
+
+/// 网络媒体统一带浏览器 UA + Referer。
+///
+/// 抖音的 FLV CDN 用 mpv 自己的 UA 会直接回 403（同一个地址用 Python 拉却 200），
+/// 换成浏览器 UA 并带上直播间 Referer 才认。本地文件/局域网地址用不到这些头，
+/// 带上也无害。
+fn net_headers(mpv: &Mpv) {
+    let _ = mpv.set_option(
+        "user-agent",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+         (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    );
+    let _ = mpv.set_option(
+        "http-header-fields",
+        "Referer: https://live.douyin.com/,Accept: */*,Accept-Language: zh-CN,zh;q=0.9",
+    );
+    // 断流自动重连。直播走到一半网络抖一下就会 EOF，没有这几个选项的话
+    // mpv 会老老实实报「播放结束」，界面就把直播停了 —— 而 StreamCap 给
+    // ffmpeg 一直带着 `-reconnect_streamed -reconnect_at_eof`，直播录制才
+    // 能连着一小时不断。我们播的又是本机中转，重连会顺带重新解析一次直链，
+    // 签名过期也一起治了。
+    let _ = mpv.set_option(
+        "stream-lavf-o",
+        "reconnect=1,reconnect_streamed=1,reconnect_at_eof=1,reconnect_delay_max=5",
+    );
+    let _ = mpv.set_option("network-timeout", "30");
 }
 
 impl MpvEngine {
@@ -110,14 +147,16 @@ impl MpvEngine {
         mpv.set_option("wid", &format!("{}", hwnd as usize))?;
         mpv.set_option("force-window", "yes")?; // 用 wid 时必须显式开窗
         mpv.set_option("config", "no")?; // M0 先用固定配置，不读用户 mpv.conf
+        net_headers(&mpv);
         mpv.set_option("hwdec", "auto-safe")?;
         mpv.set_option("keep-open", "yes")?;
         // OSD 关掉：时间/进度由我们自己的 egui 界面显示，
         // mpv 的 OSD 会叠在画面左上角，和我们的 UI 打架
         mpv.set_option("osd-level", "0")?;
-        // 画面填满容器：容器尺寸由 egui 布局决定，比例不对就裁掉，
-        // 不要留黑边（视频本身的比例我们按 ASS 的样式在字幕上处理）
-        mpv.set_option("keepaspect", "no")?;
+        // 始终保持视频的显示宽高比。容器由 egui 布局缩小到真实视频矩形；
+        // 元数据尚未到达时，mpv 也只能在容器内留黑，不能把竖屏拉成横屏。
+        mpv.set_option("keepaspect", "yes")?;
+        mpv.set_option("panscan", "0")?;
         mpv.set_option("audio-display", "no")?;
         mpv.set_option("input-default-bindings", "no")?; // 按键我们自己处理
         // 调试日志：SUBT_MPV_LOG=路径
@@ -139,6 +178,10 @@ impl MpvEngine {
         mpv.observe_flag("mute")?;
         mpv.observe_flag("pause")?;
         mpv.observe_double("speed")?;
+        // dwidth/dheight 是实际显示尺寸，包含旋转和显示宽高比修正；
+        // width/height 是未应用旋转的原始解码尺寸，竖拍视频可能正好相反。
+        mpv.observe_i64("dwidth")?;
+        mpv.observe_i64("dheight")?;
         Ok(MpvEngine {
             mpv,
             events: Vec::new(),
@@ -149,6 +192,7 @@ impl MpvEngine {
             muted: false,
             paused: true,
             speed: 1.0,
+            video_size: (0, 0),
         })
     }
 
@@ -170,6 +214,8 @@ impl MpvEngine {
         // 使用 auto-safe，本机可正常选择 d3d11va。
         mpv.set_option("hwdec", "auto-safe")?;
         mpv.set_option("keep-open", "yes")?;
+        mpv.set_option("keepaspect", "yes")?;
+        mpv.set_option("panscan", "0")?;
         mpv.set_option("osd-level", "0")?;
         mpv.set_option("audio-display", "no")?;
         mpv.set_option("input-default-bindings", "no")?;
@@ -241,6 +287,7 @@ impl Drop for MpvEngine {
 impl Engine for MpvEngine {
     fn open(&mut self, path: &Path) -> Result<()> {
         let p = path.to_string_lossy().to_string();
+        self.video_size = (0, 0);
         self.mpv.command(&["loadfile", &p, "replace"])?;
         if let Some(render) = &self.render {
             render.mark_pending();
@@ -251,6 +298,7 @@ impl Engine for MpvEngine {
     fn open_url(&mut self, url: &str) -> Result<()> {
         // mpv 自己会发 HTTP Range 请求，后端 FileResponse 支持 206，
         // 所以拖进度条精确跳转也没问题。
+        self.video_size = (0, 0);
         self.mpv.command(&["loadfile", url, "replace"])?;
         if let Some(render) = &self.render {
             render.mark_pending();
@@ -274,6 +322,15 @@ impl Engine for MpvEngine {
 
     fn is_paused(&self) -> bool {
         self.paused
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        // 直播断了要回到「没有媒体」：stop 之后 position/duration 都归零，
+        // 界面上那条直播进度就不至于停在半截
+        self.mpv.command(&["stop"])?;
+        self.position = 0.0;
+        self.duration = 0.0;
+        Ok(())
     }
 
     fn seek(&mut self, secs: f64) -> Result<()> {
@@ -453,6 +510,16 @@ impl Engine for MpvEngine {
                             "pause" if prop.format == MPV_FORMAT_FLAG && !prop.data.is_null() => {
                                 self.paused = *(prop.data as *const c_int) != 0;
                             }
+                            "dwidth" | "dheight"
+                                if prop.format == MPV_FORMAT_INT64 && !prop.data.is_null() =>
+                            {
+                                let value = (*(prop.data as *const i64)).max(0) as u32;
+                                if name == "dwidth" {
+                                    self.video_size.0 = value;
+                                } else {
+                                    self.video_size.1 = value;
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -462,7 +529,14 @@ impl Engine for MpvEngine {
                     self.duration = 0.0;
                     self.events.push(EngineEvent::FileLoaded);
                 }
-                MPV_EVENT_END_FILE => self.events.push(EngineEvent::EndFile),
+                MPV_EVENT_END_FILE => {
+                    let reason = if ev.data.is_null() {
+                        MPV_END_FILE_REASON_EOF
+                    } else {
+                        unsafe { (*(ev.data as *const MpvEventEndFile)).reason }
+                    };
+                    self.events.push(EngineEvent::EndFile(reason));
+                }
                 MPV_EVENT_IDLE => self.events.push(EngineEvent::Idle),
                 MPV_EVENT_LOG_MESSAGE => {
                     // 调试用：mpv 的日志级别默认较高，只在出错时打
@@ -477,6 +551,11 @@ impl Engine for MpvEngine {
             }
         }
         std::mem::take(&mut self.events)
+    }
+
+    fn video_size(&self) -> Option<(u32, u32)> {
+        let (w, h) = self.video_size;
+        (w > 0 && h > 0).then_some((w, h))
     }
 
     fn performance_stats(&self) -> String {
@@ -501,9 +580,13 @@ impl Engine for MpvEngine {
     fn describe(&self) -> String {
         // mpv 的 client name 默认是 "main"，顶栏显示「客户端 main」对用户没意义，
         // 换成 mpv 自己报的用户代理串（形如 "mpv 0.42.0"）。
+        // 注意：我们给网络媒体统一设了浏览器 UA（见 net_headers），
+        // 所以只有看起来像 mpv 自己的 UA 才拿来显示，否则会变成一长串
+        // Chrome 字符串，日志和按钮上都难看。
         if let Some(ua) = self.mpv.get_string("user-agent") {
-            if !ua.trim().is_empty() {
-                return ua;
+            let ua = ua.trim();
+            if ua.starts_with("mpv") {
+                return ua.to_string();
             }
         }
         format!("libmpv · 客户端 {}", self.mpv.client_name())

@@ -42,6 +42,15 @@ def _raises(fn) -> bool:
     return False
 
 
+def _raises_msg(fn) -> str:
+    """跑一下，把异常文案取出来（报错要说人话，文案本身也要断言）。"""
+    try:
+        fn()
+    except Exception as e:  # noqa: BLE001
+        return str(e)
+    return ""
+
+
 # ---- 时间格式 ----
 ok("srt_time", srt_time(3661.5) == "01:01:01,500")
 ok("srt_time 负数钳零", srt_time(-1) == "00:00:00,000")
@@ -152,6 +161,351 @@ except ValueError:
 ok("未知样式项报错", _raised)
 reset_style()
 ok("恢复默认样式", get_style() == STYLE_DEFAULTS, get_style())
+
+# ---- 模型设置：扫目录、配对 mmproj、切换与回落 ----
+import os as _mos  # noqa: E402
+import shutil as _msh  # noqa: E402
+import tempfile as _mtf  # noqa: E402
+from app import models as _models  # noqa: E402
+
+
+def _fake_models(root: Path) -> tuple[str, str]:
+    """造一棵假 models 目录：JA 版（配套投影）、原版（缺投影）、两个翻译模型。"""
+    m = root / "models"
+    ja = m / "qwen3-asr-ja"
+    ja.mkdir(parents=True)
+    (ja / "Qwen3-ASR-1.7B-JA-Q8_0.gguf").write_bytes(b"x" * 2048)
+    (ja / "mmproj-Qwen3-ASR-1.7B-JA-Q8_0.gguf").write_bytes(b"x" * 1024)
+    old = m / "qwen3-asr"
+    old.mkdir()
+    (old / "Qwen3-ASR-1.7B-Q8_0.gguf").write_bytes(b"x" * 2048)
+    mt = m / "hy-mt3-7b"
+    mt.mkdir()
+    (mt / "Hy-MT3-7B-Q4_K_M.gguf").write_bytes(b"x" * 4096)
+    chat = m / "chat"
+    chat.mkdir()
+    (chat / "Chat-7B-Q4.gguf").write_bytes(b"x" * 512)
+    return str(m), str(root / "work" / "model_settings.json")
+
+
+_JA = "models/qwen3-asr-ja/Qwen3-ASR-1.7B-JA-Q8_0.gguf"
+_OLD = "models/qwen3-asr/Qwen3-ASR-1.7B-Q8_0.gguf"
+_MT = "models/hy-mt3-7b/Hy-MT3-7B-Q4_K_M.gguf"
+_CHAT = "models/chat/Chat-7B-Q4.gguf"
+
+_root = Path(_mtf.mkdtemp())
+try:
+    _mdir, _file = _fake_models(_root)
+    _ko = {"models_dir": _mdir, "settings_file": _file, "root": str(_root)}
+    _cat = _models.scan(_mdir, str(_root))
+
+    ok("识别模型按 asr 归堆", [e["key"] for e in _cat["asr"]] == [_JA, _OLD],
+       [e["key"] for e in _cat["asr"]])
+    ok("翻译模型归到另一堆", sorted(e["key"] for e in _cat["mt"]) == sorted([_MT, _CHAT]))
+    ok("投影按同名自动配对",
+       next(e for e in _cat["asr"] if e["key"] == _JA)["mmproj"]
+       == "models/qwen3-asr-ja/mmproj-Qwen3-ASR-1.7B-JA-Q8_0.gguf")
+    _old_entry = next(e for e in _cat["asr"] if e["key"] == _OLD)
+    ok("缺投影标不可用", not _old_entry["usable"] and "mmproj" in _old_entry["note"],
+       _old_entry)
+    ok("可用项排在不可用之前", _cat["asr"][0]["usable"] and _cat["asr"][0]["key"] == _JA)
+    ok("大小写成人话", _cat["mt"][0]["size"].endswith(("GB", "MB")), _cat["mt"][0]["size"])
+
+    # 默认值指向真实仓库里的权重，假目录里没有 → 回落到第一个能用的
+    ok("默认权重缺失时回落", _models.current(**_ko)["asr"] == _JA, _models.current(**_ko))
+    ok("默认翻译权重同理", _models.current(**_ko)["mt"] in (_MT, _CHAT))
+
+    ok("切到缺投影的模型被拒",
+       _raises(lambda: _models.set_settings(asr=_OLD, **_ko)))
+    ok("切到不存在的模型被拒",
+       _raises(lambda: _models.set_settings(mt="models/nope/Nope.gguf", **_ko)))
+    _after = _models.set_settings(mt=_CHAT, **_ko)
+    ok("切换后 immediate 生效", _after["mt"] == _CHAT, _after)
+    ok("切换落盘", _json.loads(Path(_file).read_text(encoding="utf-8"))["mt"] == _CHAT)
+    ok("没动的那一栏保持原样", _after["asr"] == _JA, _after)
+
+    ok("识别主权重 + 投影都给了",
+       _models.asr_paths(**_ko)[0].endswith("Qwen3-ASR-1.7B-JA-Q8_0.gguf")
+       and _models.asr_paths(**_ko)[1].endswith("mmproj-Qwen3-ASR-1.7B-JA-Q8_0.gguf"))
+    ok("翻译路径指向所选项", _models.mt_path(**_ko).endswith("Chat-7B-Q4.gguf"))
+
+    # 手改坏的设置文件不能把服务带崩，也不能把选择卡死
+    Path(_file).write_text("not json", encoding="utf-8")
+    ok("坏设置文件当没设置过", _models.current(**_ko)["asr"] == _JA)
+
+    # 选中的权重被删掉：回落到还能用的，不能一直指着不存在的文件
+    Path(_mdir, "chat", "Chat-7B-Q4.gguf").unlink()
+    ok("选中的权重消失后回落", _models.current(**_ko)["mt"] == _MT, _models.current(**_ko))
+
+    # key 从 HTTP 来，绝对路径 / 穿越一律不认
+    ok("拒绝路径穿越", _models.resolve("../../windows/x.gguf") is None)
+    ok("拒绝绝对路径", _models.resolve("C:/windows/x.gguf") is None
+       and _models.resolve("/etc/passwd") is None)
+    ok("正常相对路径放行", _models.resolve("models/a/b.gguf", str(_root)) is not None)
+finally:
+    _msh.rmtree(_root, ignore_errors=True)
+
+# ---- 硬件分档：装得下两份才并行，装不下就串行，再不行退回 CPU ----
+from app import hardware as _hw  # noqa: E402
+
+# 现役权重的量级：识别约 2.9 GB、翻译约 5.9 GB（含上下文与计算缓冲）
+_A_NEED, _M_NEED = 2900, 5900
+
+
+def _plan(vram=8192, ram=16384, cores=12, force_cpu=False):
+    return _hw.plan({"gpu": "某显卡" if vram else "", "vram_mb": vram,
+                     "ram_mb": ram, "cores": cores, "cpu": "某 CPU"},
+                    _A_NEED, _M_NEED, force_cpu=force_cpu)
+
+
+_p24 = _plan(24576)
+ok("24 GB 显存：两份同时驻留", _p24["tier"] == "parallel" and _p24["concurrent"], _p24["tier"])
+ok("并行档两个模型都上显卡",
+   _p24["asr"]["ngl"] == 99 and _p24["mt"]["ngl"] == 99)
+ok("并行档才允许常驻", _p24["keep_warm"] and _p24["label"].count("显存") == 1, _p24["label"])
+
+_p8 = _plan(8192)
+ok("8 GB 显存：串行（一次跑一个）", _p8["tier"] == "serial", _p8["tier"])
+ok("串行档不并行也不常驻", not _p8["concurrent"] and not _p8["keep_warm"])
+ok("串行档单个仍走显卡", _p8["asr"]["device"] == "cuda" and _p8["mt"]["device"] == "cuda")
+
+# 6 GB：识别装得下（2.9 + 1 GB 余量），翻译装不下（5.9 + 1 GB）
+_p6 = _plan(6144)
+ok("6 GB 显存：识别上显卡、翻译退 CPU", _p6["tier"] == "partial", _p6["tier"])
+ok("半档的设备各自正确",
+   _p6["asr"]["device"] == "cuda" and _p6["mt"]["device"] == "cpu", _p6)
+ok("CPU 那一侧 -ngl 归零", _p6["mt"]["ngl"] == 0)
+ok("半档说明里点明是谁退回了 CPU", "CPU" in _p6["reason"] and "翻译" in _p6["reason"],
+   _p6["reason"])
+
+_p3 = _plan(3072)
+ok("3 GB 显存：全退 CPU", _p3["tier"] == "cpu", _p3["tier"])
+ok("全 CPU 时两侧 ngl 都是 0",
+   _p3["asr"]["ngl"] == 0 and _p3["mt"]["ngl"] == 0)
+
+_p0 = _plan(0)
+ok("没有独显：CPU 档且提示可换显卡",
+   _p0["tier"] == "cpu" and "显卡" in _p0["label"], _p0["label"])
+
+_p_fail = _plan(0, ram=0)
+ok("内存探不到不算低配", _p_fail["tier"] != "insufficient", _p_fail["tier"])
+
+_p_low = _plan(8192, ram=6144)
+ok("内存 6 GB：明确不建议", _p_low["tier"] == "insufficient", _p_low["tier"])
+ok("不建议时强制 CPU，不能去抢显存",
+   _p_low["asr"]["device"] == "cpu" and _p_low["mt"]["device"] == "cpu")
+ok("不建议时给出具体内存数字", "6.0 GB" in _p_low["label"], _p_low["label"])
+
+_p_force = _plan(24576, force_cpu=True)
+ok("强行 CPU（SUBT_DEVICE=cpu）压过显存判断",
+   _p_force["tier"] == "cpu" and _p_force["mt"]["ngl"] == 0)
+
+ok("CPU 线程数按物理核估且不超过 8", _p3["asr"]["threads"] == 6, _p3["asr"])
+ok("核少的机器至少给 2 线程", _plan(0, cores=2)["asr"]["threads"] == 2)
+ok("显卡档线程数固定（识别 6 / 翻译 4）",
+   _p24["asr"]["threads"] == 6 and _p24["mt"]["threads"] == 4)
+ok("每一档都有标签和说明", all(
+    _plan(v)["label"] and _plan(v)["reason"] for v in (24576, 8192, 6144, 3072, 0)))
+ok("档位名只有约定的四种", {_plan(v)["tier"] for v in (24576, 8192, 6144, 3072, 0)}
+   == {"parallel", "serial", "partial", "cpu"})
+ok("显存需求随权重文件大小算（不是写死的常量）", _hw.need_mb("asr") > 0
+   and _hw.need_mb("mt") > _hw.need_mb("asr"), _hw.need_mb("mt"))
+
+# ---- 抖音直播：地址归一、选流档位、没开播要说人话 ----
+from app import live as _live  # noqa: E402
+
+ok("直播地址：标准网页地址取房间号",
+   _live.parse_room("https://live.douyin.com/348768206786") == ("rid", "348768206786"))
+ok("直播地址：带查询串和结尾斜杠也认",
+   _live.parse_room(" https://live.douyin.com/123456789/?enter_from=web_live ") == ("rid", "123456789"))
+ok("直播地址：直接粘房间号", _live.parse_room("348768206786") == ("rid", "348768206786"))
+# 抖音号形式的房间（live.douyin.com/yall1102）网页版真能打开。之前只认纯数字，
+# 把它当短链处理，拿到的 room_id 是内部数字 ID，再拿去解析就找不到房间 ——
+# 表现正是「显示一下直播间名称就断开」。
+ok("直播地址：抖音号形式也算房间号",
+   _live.parse_room("https://live.douyin.com/yall1102") == ("rid", "yall1102"))
+ok("直播地址：抖音号带查询串",
+   _live.parse_room("https://live.douyin.com/AKAYCX?from=x") == ("rid", "AKAYCX"))
+# 播放器拉中转用的是后端给的 room_id，抖音号房间就是裸的 "AKAYCX"，
+# 这里也必须认，否则中转那一步会回「看不出这是直播间地址」。
+ok("直播地址：裸的抖音号也认",
+   _live.parse_room("AKAYCX") == ("rid", "AKAYCX"))
+ok("直播地址：短链交给下一步跟跳转",
+   _live.parse_room("https://v.douyin.com/iAbCdEf/")[0] == "url")
+ok("直播地址：分享文案里夹着链接也认",
+   _live.parse_room("7- 长按复制此条消息，打开抖音搜索，看TA直播！https://live.douyin.com/123456789 复制")[1]
+   == "123456789")
+ok("直播地址：不是地址就明确报错",
+   _raises(lambda: _live.parse_room("今晚八点开播")) and
+   _raises(lambda: _live.parse_room("")))
+
+_STREAM = {
+    "flv_pull_url": {"SD1": "http://cdn/sd.flv", "HD1": "http://cdn/hd.flv",
+                     "FULL_HD1": "http://cdn/full.flv"},
+    "hls_pull_url_map": {"FULL_HD1": "http://cdn/full.m3u8"},
+    "hls_pull_url": "http://cdn/any.m3u8",
+}
+ok("选流：FLV 优先且挑最高档",
+   _live.pick_stream(_STREAM) == ("FULL_HD1", "http://cdn/full.flv"))
+ok("选流：没有全高清就退一档",
+   _live.pick_stream({"flv_pull_url": {"HD1": "http://cdn/hd.flv",
+                                        "SD1": "http://cdn/sd.flv"}})
+   == ("HD1", "http://cdn/hd.flv"))
+ok("选流：没有 FLV 才用 HLS",
+   _live.pick_stream({"hls_pull_url_map": {"HD1": "http://cdn/hd.m3u8"}})
+   == ("HD1(HLS)", "http://cdn/hd.m3u8"))
+ok("选流：只剩一条地址也认",
+   _live.pick_stream({"hls_pull_url": "http://cdn/a.m3u8"}) == ("HLS", "http://cdn/a.m3u8"))
+ok("选流：什么都没有时报错而不是返回空串",
+   _raises(lambda: _live.pick_stream({})))
+
+# h265 装在 FLV 里是非标封装，mpv 放不出来（StreamCap 也绕开这条路）
+ok("选地址：h264 的 FLV 直接用",
+   _live.pick_url("http://cdn/a.flv?codec=h264", "http://cdn/a.m3u8") == "http://cdn/a.flv?codec=h264")
+ok("选地址：h265 的 FLV 改用 HLS",
+   _live.pick_url("http://cdn/a.flv?codec=h265", "http://cdn/a.m3u8") == "http://cdn/a.m3u8")
+ok("选地址：只有 h265 的 FLV 也别返回空",
+   _live.pick_url("http://cdn/a.flv?codec=h265", "") == "http://cdn/a.flv?codec=h265")
+ok("选地址：没 FLV 就给 HLS",
+   _live.pick_url("", "http://cdn/a.m3u8") == "http://cdn/a.m3u8")
+
+# HTTPS 只作为备用协议：部分抖音节点会跳到证书不匹配的 IPv6 主机。
+ok("拉流：http 直链可生成 https 备用地址",
+   _live.secure("http://cdn/a.flv?codec=h264") == "https://cdn/a.flv?codec=h264")
+ok("拉流：已经是 https 就不动",
+   _live.secure("https://cdn/a.m3u8") == "https://cdn/a.m3u8")
+ok("拉流：只换 http 前缀，别碰查询串里的 http",
+   _live.secure("http://cdn/a.flv?r=http://x") == "https://cdn/a.flv?r=http://x")
+
+# HLS：相对分片/密钥/子码率地址必须按最终 CDN URL 补全，并换成本机令牌。
+_registered = []
+
+
+def _reg(u, h=None):
+    _registered.append(u)
+    return f"tok{len(_registered)}"
+
+
+_hls_text = """#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-KEY:METHOD=AES-128,URI="key.bin?k=1"
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:5,
+segments/a.ts?s=1
+#EXT-X-ENDLIST
+"""
+_rewritten = _live.rewrite_playlist(
+    _hls_text,
+    "https://cdn/live/index.m3u8?sign=x",
+    "http://127.0.0.1:8765",
+    _reg,
+)
+ok("HLS：相对分片和 URI 属性都换成本机令牌",
+   _rewritten.count("http://127.0.0.1:8765/api/live/hls/tok") == 3
+   and "segments/a.ts" not in _rewritten
+   and 'URI="key.bin?k=1"' not in _rewritten, _rewritten)
+ok("HLS：相对地址按播放列表所在目录解析",
+   _registered == [
+       "https://cdn/live/key.bin?k=1",
+       "https://cdn/live/init.mp4",
+       "https://cdn/live/segments/a.ts?s=1",
+   ], str(_registered))
+ok("HLS：分片保留 .ts 后缀且播放列表以换行结束",
+   "/tok3.ts\n" in _rewritten and _rewritten.endswith("\n"))
+
+_master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nsub/hd.m3u8?x=1\n"
+_registered.clear()
+_master_out = _live.rewrite_playlist(
+    _master, "https://cdn/live/master.m3u8", "http://127.0.0.1:8765", _reg
+)
+ok("HLS：master 子流标记为 m3u8",
+   "/tok1.m3u8" in _master_out and _registered == ["https://cdn/live/sub/hd.m3u8?x=1"])
+
+_live._hls_tokens.clear()
+_tok = _live.register_hls_url("https://cdn/secret.ts", {"User-Agent": "test"})
+ok("HLS：令牌只能取回登记过的 URL 和请求头",
+   _live.take_hls_url(_tok) == ("https://cdn/secret.ts", {"User-Agent": "test"}))
+try:
+    _live.take_hls_url("not-registered")
+    ok("HLS：未知令牌拒绝", False)
+except _live.LiveError:
+    ok("HLS：未知令牌拒绝", True)
+_live._hls_tokens.clear()
+
+_OK_PAYLOAD = {"status_code": 0, "data": {"data": [{
+    "status": 2, "title": "暗区最蛆之人",
+    "owner": {"nickname": "某主播"},
+    "stream_url": _STREAM,
+}]}}
+_out = _live.extract(_OK_PAYLOAD, "348768206786")
+ok("解析：标题、主播、房间号、直链都对",
+   (_out["title"], _out["anchor"], _out["room_id"], _out["quality"])
+   == ("暗区最蛆之人", "某主播", "348768206786", "FULL_HD1"), _out)
+ok("解析：没有标题就用主播名兜底",
+   _live.extract({"status_code": 0, "data": {"data": [{
+       "status": 2, "owner": {"nickname": "某主播"}, "stream_url": _STREAM}]}})["title"]
+   == "某主播 的直播")
+ok("解析：房间不存在要说「可能已下播」",
+   "下播" in str(_raises_msg(lambda: _live.extract({"status_code": 0, "data": {"data": []}}))))
+ok("解析：没在播（status=4）明确告知",
+   "没在播" in str(_raises_msg(lambda: _live.extract({"status_code": 0, "data": {"data": [{
+       "status": 4, "stream_url": _STREAM}]}}))))
+ok("解析：接口报错误码要说清是限流",
+   "错误码" in str(_raises_msg(lambda: _live.extract({"status_code": 10011}))))
+
+# 两条链路都失败时，界面该显示哪句话：具体的结论优先，别甩 JSONDecodeError
+_e1 = _live.LiveError("解析直播流失败（JSONDecodeError: Expecting value）")
+_e2 = _live.LiveError("这个直播间当前没在播（某主播）")
+ok("两条链路都失败：优先给具体的「没在播」",
+   "没在播" in str(_live._both_failed(_e1, _e2)))
+ok("两条链路都失败：只有网络错误时给可行动的提示",
+   "等十几秒" in str(_live._both_failed(_e1, _live.LiveError("连不上抖音直播（URLError）")))
+   and "JSONDecode" not in str(_live._both_failed(_e1, _e1)))
+
+# 被风控时 StreamGet 回「当前服务繁忙」，而 enter 接口的 data.data 此时是空的，
+# 会被判成「没在播」。同一个直播明明在播，这句话是误导 —— 限流优先。
+_busy = _live.LiveError("解析直播流失败（Exception: 当前服务繁忙，请稍后重试）")
+ok("两条链路都失败：限流的结论优先于「没在播」",
+   "限流" in str(_live._both_failed(_busy, _e2)))
+
+# 拉流的请求头：抖音不挑 Referer/Cookie（StreamCap 的 record_headers 里没有
+# douyin），只要 UA 像浏览器。移动端 UA 排前面，桌面 Chrome 垫底。
+_hdrs = _live._pull_headers()
+ok("拉流头：两套候选，第一套是移动端 UA",
+   len(_hdrs) >= 2 and "Android" in _hdrs[0]["User-Agent"])
+ok("拉流头：候选里一定有 UA，且不硬塞 Cookie",
+   all("User-Agent" in h for h in _hdrs)
+   and all("Cookie" not in h for h in _hdrs))
+
+# StreamGet 刚失败过就别再试：冷却期内直接走自研路径，省掉 5 秒白等
+import time as _time  # noqa: E402
+
+_live._cache.clear()
+_live._sg_down_at = _time.time()
+_called = {"sg": False, "builtin": False}
+
+
+def _fake_sg(target, room_id):
+    _called["sg"] = True
+    raise AssertionError("冷却期内不该再试 StreamGet")
+
+
+def _fake_builtin(kind, value):
+    _called["builtin"] = True
+    return {"room_id": value, "title": "t", "anchor": "a", "quality": "原画",
+            "url": "http://cdn/x.flv", "hls": "", "source": "builtin"}
+
+
+_orig_sg, _orig_builtin = _live._via_streamget, _live._via_builtin
+_live._via_streamget, _live._via_builtin = _fake_sg, _fake_builtin
+try:
+    _r = _live.resolve("348768206786")
+finally:
+    _live._via_streamget, _live._via_builtin = _orig_sg, _orig_builtin
+    _live._sg_down_at = 0.0
+    _live._cache.clear()
+ok("StreamGet 冷却期内直接走兜底路径",
+   _called == {"sg": False, "builtin": True} and _r["source"] == "builtin", str(_called))
 
 # ---- 折行 ----
 ok("折行 CJK 窄行宽", len(wrap_text("一" * 40).splitlines()) == 2)
@@ -347,6 +701,58 @@ _real_workdir = _jm.WORK_DIR
 _jm.WORK_DIR = _d
 try:
     with TestClient(_fastapi_app) as _c:
+        _st = _c.get("/api/status")
+        ok("状态端点返回 200", _st.status_code == 200, _st.status_code)
+        ok("状态端点带语言与引擎", "languages" in _st.json() and "engines" in _st.json())
+        _jl = _c.get("/api/jobs")
+        ok("任务列表端点返回 200", _jl.status_code == 200 and isinstance(_jl.json(), list),
+           _jl.status_code)
+        _jl0 = _jl.json()[0] if _jl.json() else {}
+        ok("任务列表带轻量句数且不发送 segments",
+           "segment_count" in _jl0 and "segments" not in _jl0 if _jl0 else True,
+           {k: _jl0.get(k) for k in ("id", "segment_count")})
+        for _path in ("/", "/api/pick", "/api/upload", "/api/jobs/wbtest/proxy",
+                      "/api/jobs/wbtest/layout", "/api/jobs/wbtest/seek"):
+            for _method in ("get", "post"):
+                _gone = getattr(_c, _method)(_path)
+                ok(f"网页路由已移除 {_method.upper()} {_path}",
+                   _gone.status_code in (404, 405), _gone.status_code)
+
+        for _fmt in ("ass", "srt", "vtt", "ttml", "json", "md"):
+            for _kind in ("source", "target", "bilingual"):
+                _ex = _c.post("/api/jobs/wbtest/export", json={"fmt": _fmt, "kind": _kind})
+                _label = f"导出 {_fmt}/{_kind}"
+                if _ex.status_code != 200:
+                    ok(_label, False, _ex.status_code)
+                    continue
+                _bytes = _ex.content
+                _text = _bytes.decode("utf-8-sig")
+                _wanted = "Hello" if _kind == "source" else "你好"
+                _other = "你好" if _kind == "source" else "Hello"
+                _good = _wanted in _text and (_kind == "bilingual" or _other not in _text)
+                if _fmt == "json":
+                    try:
+                        _data = json.loads(_text)
+                        _good = _good and isinstance(_data, (list, dict))
+                    except ValueError:
+                        _good = False
+                ok(_label, _good and len(_bytes) > 20,
+                   f"{len(_bytes)} bytes; {_text[:100]!r}")
+        _sp = _c.post("/api/jobs/wbtest/save-prefs", json={"kind": "bad"})
+        ok("保存偏好拒绝无效内容", _sp.status_code == 422, _sp.status_code)
+        _sp = _c.post("/api/jobs/wbtest/save-prefs", json={"save_kind": "target", "save_fmt": "srt"})
+        ok("任务保存偏好可更新", _sp.status_code == 200 and _sp.json()["save_kind"] == "target"
+           and _sp.json()["save_fmt"] == "srt", _sp.text[:200])
+        _spj = _c.get("/api/jobs/wbtest").json()
+        ok("任务保存偏好持久返回", _spj["save_kind"] == "target" and _spj["save_fmt"] == "srt")
+
+        ok("ASS 导出带 UTF-8 BOM",
+           _c.post("/api/jobs/wbtest/export", json={"fmt": "ass"}).content.startswith(b"\xef\xbb\xbf"))
+        ok("SRT 导出带 UTF-8 BOM",
+           _c.post("/api/jobs/wbtest/export", json={"fmt": "srt"}).content.startswith(b"\xef\xbb\xbf"))
+        ok("VTT 导出不带 BOM",
+           not _c.post("/api/jobs/wbtest/export", json={"fmt": "vtt"}).content.startswith(b"\xef\xbb\xbf"))
+
         _r = _c.get("/api/jobs/wbtest/subtitles.ass")
         ok("ASS 端点返回 200", _r.status_code == 200, _r.status_code)
         ok("ASS 端点带 BOM", _r.content.startswith(b"\xef\xbb\xbf"))
@@ -367,6 +773,18 @@ try:
         ok("状态端点字段齐", _sj["id"] == "wbtest" and _sj["status"] == "transcribed"
            and _sj["segments"] == 1 and _sj["has_translation"] is True, _sj)
         ok("状态端点带偏移", abs(_sj["sub_offset"] - 2.0) < 1e-6, _sj)
+        # 已翻条数：翻译阶段的唯一进度信号（句数不动，只有它在长）。
+        # 用一个独立任务，别动上面那条——后面还有依赖它内容和 ETag 的断言
+        _tr = Job(id="wbtrans", source_name="t.mp4", source_path=os.path.join(_d, "t.mp4"),
+                  status="translating")
+        _tr.segments = [{"start": 0.0, "end": 1.0, "text": "a", "translation": "甲"},
+                        {"start": 1.0, "end": 2.0, "text": "b"}]
+        _jm._jobs["wbtrans"] = _tr
+        ok("状态端点带已翻条数",
+           _c.get("/api/jobs/wbtrans/state").json()["translated"] == 1)
+        _tr.segments[1]["translation"] = "乙"
+        ok("翻译中计数跟着长",
+           _c.get("/api/jobs/wbtrans/state").json()["translated"] == 2)
 
         _c.post("/api/jobs/wbtest/offset", json={"offset": 0.0})
         _empty = Job(id="wbempty", source_name="x.mp4", source_path=os.path.join(_d, "x.mp4"))
@@ -388,44 +806,23 @@ try:
         ok("最近句 落在空档也有值", near_index_at(_csegs, 0.0, 4.5) == 1)
         ok("最近句 字幕之前", near_index_at(_csegs, 0.0, -1.0) == -1)
 
-        # 播放器上报播放位置 → 网页端能拉到
+        # 播放器上报播放位置 → 界面能拉到
         _rp = _c.post("/api/jobs/wbtest/playback",
-                      json={"source": "player", "position": 1.5, "paused": False})
+                      json={"position": 1.5, "paused": False})
         ok("播放位置上报返回 200", _rp.status_code == 200, _rp.status_code)
         _pb = _c.get("/api/jobs/wbtest/playback").json()
-        ok("播放位置能查到", abs(_pb["sources"]["player"]["position"] - 1.5) < 1e-6, _pb)
-        ok("播放位置标为在线", _pb["sources"]["player"]["online"] is True, _pb)
-        ok("播放位置算出当前句", _pb["sources"]["player"]["cue"] == 0, _pb)
-        ok("播放位置带最近句", _pb["sources"]["player"]["near"] == 0, _pb)
-        ok("另一个播放源不受影响", _pb["sources"]["web"]["online"] is False, _pb)
+        ok("播放位置能查到", abs(_pb["position"] - 1.5) < 1e-6, _pb)
+        ok("播放位置标为在线", _pb["online"] is True, _pb)
+        ok("播放位置算出当前句", _pb["cue"] == 0, _pb)
+        ok("播放位置带最近句", _pb["near"] == 0, _pb)
+        ok("不再分网页/播放器两个播放源", "sources" not in _pb and "web" not in _pb, _pb)
 
         # 超过有效期就算离线（模拟把上报时间改老）
         _wb.playback["player"]["at"] = time.time() - 60
         _pb2 = _c.get("/api/jobs/wbtest/playback").json()
-        ok("超时后判为离线", _pb2["sources"]["player"]["online"] is False, _pb2)
-
-        # 工作台点行 → 跳句指令进信箱，序号递增
-        _sk = _c.post("/api/jobs/wbtest/seek", json={"time": 12.5}).json()
-        ok("跳句指令有回执", _sk.get("ok") and _sk.get("seq", 0) >= 1, _sk)
-        ok("跳句指令带目标时间", abs(_sk.get("time", 0) - 12.5) < 1e-6, _sk)
-        _sk2 = _c.post("/api/jobs/wbtest/seek", json={"time": 20.0}).json()
-        ok("跳句指令序号递增", _sk2["seq"] == _sk["seq"] + 1, (_sk, _sk2))
-        _st2 = _c.get("/api/jobs/wbtest/state").json()
-        ok("状态端点带跳句指令", _st2["seek_seq"] == _sk2["seq"]
-           and abs(_st2["seek_time"] - 20.0) < 1e-6, _st2)
-        ok("状态端点带指令时间戳", _st2["seek_at"] > 0, _st2)
-
-        # 给句索引也行：后端按当前偏移换算成媒体时间
-        _sk3 = _c.post("/api/jobs/wbtest/seek", json={"cue": 0}).json()
-        ok("按句索引跳句", abs(_sk3["time"] - 1.0) < 1e-6, _sk3)
-
-        # 播放器回执：指令被销掉，播放器不会反复跳同一条
-        _at = _c.post("/api/jobs/wbtest/seek", json={"time": 20.0}).json()
-        _c.post("/api/jobs/wbtest/playback",
-                json={"source": "player", "position": 20.0, "ack_at": _at["at"]})
-        _pb3 = _c.get("/api/jobs/wbtest/playback").json()
-        ok("回执记下了已执行的指令", _pb3["seek_ack_at"] == _at["at"], _pb3)
-        ok("指令带下达时刻", _at["at"] > 0, _at)
+        ok("超时后判为离线", _pb2["online"] is False, _pb2)
+        ok("状态端点不再带跳句信箱",
+           not any(k.startswith("seek_") for k in _sj), _sj)
 
         # ---- 内容签名：改字 / 挪 0.1 秒都要让 ETag 变 ----
         # 否则播放器一直收到 304，用户改了字幕却看不到变化
@@ -444,7 +841,7 @@ try:
         ok("挪 0.1 秒后 ETag 变了", _r_nudge.headers.get("etag") != _etag_text, _etag_text)
         ok("挪 0.1 秒后 ASS 时间变了", "0:00:01.10" in _r_nudge.text, _r_nudge.text[-300:])
 
-        # ---- 字幕样式：一份真源，导出 / 网页 / Rust 播放器共用 ----
+        # ---- 字幕样式：一份真源，导出 / Rust 播放器共用 ----
         import app.main as _main  # noqa: E402
         _real_style_file = _main.STYLE_FILE
         _main.STYLE_FILE = os.path.join(_d, "subtitle_style.json")
@@ -459,8 +856,6 @@ try:
             _r4 = _c.get("/api/jobs/wbtest/subtitles.ass")
             ok("ASS 用新字号", "Style: Main,Microsoft YaHei,48," in _r4.text, _r4.text[:400])
             ok("样式变了 ETag 也变", _r4.headers.get("etag") != _r3.headers.get("etag"))
-            _lay = _c.get("/api/jobs/wbtest/layout").json()
-            ok("layout 带回样式", _lay["style"]["fs_main"] == 48 and len(_lay["segments"]) == 1, _lay)
             _bad = _c.put("/api/subtitle-style", json={"nope": 1})
             ok("未知样式项回 422", _bad.status_code == 422, _bad.status_code)
             _clamp = _c.put("/api/subtitle-style", json={"fs_main": 999}).json()
@@ -610,158 +1005,6 @@ finally:
     jobs_mod._jobs = _jobs_before
     jobs_mod.WORK_DIR = _workdir
 
-# ---- 字幕查找 / 替换的纯逻辑 ----
-# 实现在 web/index.html 内联脚本里（单文件前端，没有构建步骤），
-# 这里按标记截出纯函数段交给 node 跑断言——正则转义、替换里的 $ 这类
-# 细节最容易写错又最难手测，值得单独守住。
-import json as _json  # noqa: E402
-import re as _re  # noqa: E402
-import shutil as _shutil  # noqa: E402
-import subprocess as _sub  # noqa: E402
-import tempfile as _tmp  # noqa: E402
-
-
-def _js_block(tag: str, exports: str) -> str | None:
-    """从 web/index.html 里截出一段纯逻辑，附上导出语句交给 node。"""
-    p = Path(__file__).resolve().parent.parent / "web" / "index.html"
-    m = _re.search(rf"// =={tag}-START==(.*?)// =={tag}-END==",
-                   p.read_text(encoding="utf-8"), _re.S)
-    if not m:
-        return None
-    return m.group(1) + "\nmodule.exports = { " + exports + " };\n"
-
-
-def _find_js_source() -> str | None:
-    return _js_block("FIND-PURE", "findEscape, findCompile, findCount, findReplace")
-
-
-def _style_js_source() -> str | None:
-    return _js_block("STYLE-PURE", "plSubPx")
-
-
-_FIND_DRIVER = r'''
-const fs = require("fs");
-const L = require(process.argv[2]);
-const St = require(process.argv[3]);
-const out = [];
-function eq(a, b, what) {
-  if (a !== b) {
-    throw new Error((what ? what + "：" : "") + "期望 " + JSON.stringify(b) + " 实得 " + JSON.stringify(a));
-  }
-  return true;
-}
-function near(a, b, what) {
-  if (!(Math.abs(a - b) < 1e-6)) {
-    throw new Error((what ? what + "：" : "") + "期望 " + b + " 实得 " + a);
-  }
-  return true;
-}
-function t(name, fn) {
-  try { fn(); out.push({ name, pass: true, detail: "" }); }
-  catch (e) { out.push({ name, pass: false, detail: e.message }); }
-}
-
-// ---- 字幕样式：字号/描边/贴底全是算出来的，不该再有第二份常量 ----
-t("字幕像素按 1080p 基准缩放", () => {
-  const p = St.plSubPx({ fs_main: 36, fs_sub: 30, margin_v: 30, outline_main: 1.8, outline_sub: 1.5 }, 0.5, false);
-  near(p.main, 18, "main");
-  near(p.sub, 15, "sub");
-  near(p.pad, 15, "pad");
-  near(p.outlineMain, 0.9, "outline");
-  return true;
-});
-t("大字幕是 1.35 倍", () => {
-  near(St.plSubPx({ fs_main: 40 }, 1, true).main, 54);
-  return true;
-});
-t("缺字段时回落到港片默认值", () => {
-  const p = St.plSubPx({}, 1, false);
-  near(p.main, 36);
-  near(p.sub, 30);
-  near(p.pad, 30);
-  return true;
-});
-t("脏值不把布局搞成 NaN", () => {
-  const p = St.plSubPx({ fs_main: "48", fs_sub: null, margin_v: NaN }, 0.5, false);
-  near(p.main, 18);
-  near(p.sub, 15);
-  near(p.pad, 15);
-  return true;
-});
-
-t("字面量查询里的 . 不当作通配符", () => {
-  const re = L.findCompile("a.b", {});
-  eq(L.findCount("a.b", re), 1, "a.b");
-  eq(L.findCount("axb", re), 0, "axb");
-  return true;
-});
-t("字面量查询里的括号不报错", () => {
-  eq(L.findCount("（笑）(笑)", L.findCompile("(笑)", {})), 1);
-  return true;
-});
-t("默认忽略大小写", () => {
-  eq(L.findCount("Hello World", L.findCompile("hello", {})), 1);
-  return true;
-});
-t("可以改成区分大小写", () => {
-  eq(L.findCount("Hello World", L.findCompile("hello", { caseSensitive: true })), 0);
-  return true;
-});
-t("正则模式匹配数字", () => {
-  eq(L.findCount("第 12 句", L.findCompile("\\d+", { regex: true })), 1);
-  return true;
-});
-t("非法正则返回 null", () => {
-  eq(L.findCompile("(", { regex: true }), null);
-  return true;
-});
-t("空查询返回 null", () => {
-  eq(L.findCompile("", {}), null);
-  return true;
-});
-t("同一行多处匹配全部计数", () => {
-  eq(L.findCount("哈哈哈", L.findCompile("哈", {})), 3);
-  return true;
-});
-t("空匹配不死循环", () => {
-  const n = L.findCount("abc", L.findCompile("x*", { regex: true }));
-  eq(n <= 4, true, "n=" + n);
-  return true;
-});
-t("空文本计数为 0", () => {
-  eq(L.findCount("", L.findCompile("a", {})), 0);
-  return true;
-});
-t("非正则替换时 $1 是字面量", () => {
-  eq(L.findReplace("价格 1", L.findCompile("1", {}), "$1", false), "价格 $1");
-  return true;
-});
-t("非正则替换时 $& 是字面量", () => {
-  eq(L.findReplace("a", L.findCompile("a", {}), "$&", false), "$&");
-  return true;
-});
-t("正则替换支持分组引用", () => {
-  eq(L.findReplace("第12句", L.findCompile("(\\d+)", { regex: true }), "[$1]", true), "第[12]句");
-  return true;
-});
-t("替换覆盖一行内所有出现", () => {
-  eq(L.findReplace("a-a-a", L.findCompile("a", {}), "b", false), "b-b-b");
-  return true;
-});
-t("替换为空串即删除", () => {
-  eq(L.findReplace("嗯，你好", L.findCompile("嗯，", {}), "", false), "你好");
-  return true;
-});
-t("忽略大小写替换命中大小写变体", () => {
-  eq(L.findReplace("Hi hi", L.findCompile("HI", {}), "x", false), "x x");
-  return true;
-});
-
-fs.writeFileSync(process.argv[4], JSON.stringify(out));
-'''
-
-_node = _shutil.which("node")
-
 # ---- 后端守护：后台进程必须真无窗口（否则关掉黑窗→后端死→又冒一个） ----
 import importlib.util as _ilu  # noqa: E402
 
@@ -780,25 +1023,5 @@ ok("退出码 3221225786 能读懂", "Ctrl+C" in _rb.explain_code(3221225786),
    _rb.explain_code(3221225786))
 ok("有符号写法也一样", "Ctrl+C" in _rb.explain_code(-1073741510))
 ok("正常退出码不误判", _rb.explain_code(0) == "正常退出", _rb.explain_code(0))
-
-_src = _find_js_source()
-_style_src = _style_js_source()
-if not _src or not _style_src:
-    raise AssertionError("web/index.html 里找不到 FIND-PURE / STYLE-PURE 标记，前端纯逻辑失去了测试覆盖")
-if not _node:
-    print("  --  跳过前端纯逻辑测试（本机没有 node）")
-else:
-    _dir = Path(_tmp.mkdtemp())
-    try:
-        (_dir / "findlib.js").write_text(_src, encoding="utf-8")
-        (_dir / "stylelib.js").write_text(_style_src, encoding="utf-8")
-        (_dir / "driver.js").write_text(_FIND_DRIVER, encoding="utf-8")
-        _sub.run([_node, str(_dir / "driver.js"), str(_dir / "findlib.js"),
-                  str(_dir / "stylelib.js"), str(_dir / "out.json")],
-                 check=True, capture_output=True)
-        for _c in _json.loads((_dir / "out.json").read_text(encoding="utf-8")):
-            ok("前端 " + str(_c["name"]), bool(_c["pass"]), str(_c.get("detail") or ""))
-    finally:
-        _shutil.rmtree(_dir, ignore_errors=True)
 
 print(f"\n{PASS} 项全部通过")

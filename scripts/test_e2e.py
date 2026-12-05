@@ -1,8 +1,9 @@
 """端到端冒烟测试：起服务 → ①qwen3 转录（验证自动卸载）→ ②翻译（验证自动卸载）→ 导出/保存
 → whisper 转录回归。
 
-用法：先起服务  .venv\\Scripts\\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8790
-再跑    .venv\\Scripts\\python.exe scripts\\test_e2e.py
+用法：先起仅监听 127.0.0.1 的测试 API（不提供网页界面）：
+      .venv\\Scripts\\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8790
+再跑  .venv\\Scripts\\python.exe scripts\\test_e2e.py
 """
 from __future__ import annotations
 
@@ -176,16 +177,11 @@ if __name__ == "__main__":
     try:
         if len(sys.argv) > 1 and sys.argv[1] == "verify":
             verify_persist()
-        else:
+        elif len(sys.argv) == 1:
             main()
-    except urllib.error.HTTPError as e:
-        print(f"HTTP {e.code}: {e.read().decode('utf-8', 'ignore')[:300]}")
-        sys.exit(1)
-
-
-if __name__ == "__main__":
-    try:
-        main()
+        else:
+            print("用法：python scripts/test_e2e.py [verify]")
+            sys.exit(2)
     except urllib.error.HTTPError as e:
         print(f"HTTP {e.code}: {e.read().decode('utf-8', 'ignore')[:300]}")
         sys.exit(1)

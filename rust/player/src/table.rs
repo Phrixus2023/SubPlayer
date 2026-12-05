@@ -17,8 +17,9 @@
 //!
 //! 两者都要维持 `rows` 按 `start` 升序——`row_at` 的二分定位靠它。
 
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::find::{self, FindState, Query};
 use crate::http::{self, Endpoint};
@@ -36,6 +37,13 @@ const MIN_DUR: f64 = 0.05;
 pub struct SaveResult {
     pub revision: u64,
     pub result: Result<(), String>,
+    /// 本地文件保存成功后的新快照；任务保存为 None。
+    pub saved_local: Option<LocalSaved>,
+}
+
+pub struct LocalSaved {
+    pub original: String,
+    pub modified: Option<SystemTime>,
 }
 
 /// 后台刷新结果；任务详情在 UI 线程合并，避免覆盖正在编辑的行。
@@ -52,8 +60,12 @@ pub struct LoadResult {
 
 /// 后台请求在 UI 线程合并后产生的提示。
 pub enum TableEvent {
+    /// 一次已合并的保存成功；job_id 供宿主继续翻译/导出。
+    Saved { job_id: String },
     /// 自动保存失败；`notify` 只在这是该错误第一次出现时为真。
-    SaveFailed { message: String, notify: bool },
+    SaveFailed { job_id: String, message: String, notify: bool },
+    /// 本地字幕已写入磁盘，播放器可以热重载。
+    SavedLocal { path: PathBuf },
 }
 
 struct SaveRequest {
@@ -62,6 +74,15 @@ struct SaveRequest {
     body: String,
     revision: u64,
     tx: mpsc::Sender<SaveResult>,
+}
+
+/// 后台写本地字幕所需的快照；不能把 `SegTable` 整个跨线程移动。
+#[derive(Clone)]
+pub struct LocalSave {
+    pub path: PathBuf,
+    pub original: String,
+    pub rows: Vec<SegRow>,
+    pub source_lines: Vec<Option<usize>>,
 }
 
 struct RefreshRequest {
@@ -155,6 +176,32 @@ pub fn norm_kind(kind: &str) -> String {
     }
 }
 
+/// 导出文件扩展名；未知格式回退 ASS。
+pub fn fmt_ext(fmt: &str) -> &'static str {
+    match norm_fmt(fmt).as_str() {
+        "srt" => "srt",
+        "vtt" => "vtt",
+        "ttml" => "ttml",
+        "json" => "json",
+        "md" => "md",
+        _ => "ass",
+    }
+}
+
+/// 从最终文件名识别导出格式；不认识的扩展名返回 None，
+/// 避免把 ASS 内容写成 .srt/.txt 这类名不副实的文件。
+pub fn fmt_from_extension(ext: &str) -> Option<&'static str> {
+    match ext.trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "ass" | "ssa" => Some("ass"),
+        "srt" => Some("srt"),
+        "vtt" => Some("vtt"),
+        "ttml" | "xml" => Some("ttml"),
+        "json" => Some("json"),
+        "md" | "markdown" => Some("md"),
+        _ => None,
+    }
+}
+
 /// 格式在界面上显示成什么（下拉框的选中文字、按钮提示）
 pub fn fmt_label(fmt: &str) -> &str {
     SAVE_FMTS
@@ -193,10 +240,26 @@ pub struct SegRow {
 
 /// 字幕表的可编辑状态
 pub struct SegTable {
+    /// 工作台任务 id；本地字幕使用 `local:<路径>` 仅作标识，不会发给后端。
     pub job_id: String,
+    /// true = 独立字幕文件，自动保存/退出保存走本机文件，不走任务 segments API。
+    pub local: bool,
+    /// 本地字幕路径；工作台表为 None。
+    pub local_path: Option<std::path::PathBuf>,
+    /// 载入/上次保存时的文件修改时间，用于发现外部程序的并发修改。
+    pub local_modified: Option<SystemTime>,
+    /// 每行对应的 ASS 源文件行号；SRT/VTT 为 None。
+    pub local_source_lines: Vec<Option<usize>>,
+    /// 最近一次读取的原文；ASS 保存时保留文件头、样式和未修改文本标签。
+    pub local_original: String,
+    /// 右侧字幕表宽度（点）。只由用户拖拽改变，窗口缩放时不重算。
+    pub width: f32,
     pub rows: Vec<SegRow>,
     /// 载入时的句数：落盘时带给后端做「没被别人改过」的校验
     pub total: usize,
+    /// 载入时已翻好的条数。翻译阶段句数和状态都不变，只有它在长——
+    /// 不盯它就不会重拉，表里的译文停在开始翻译那一刻
+    pub translated: usize,
     /// 任务状态（running/transcribed/…）：执行中不许编辑
     pub status: String,
     /// 整体字幕偏移。`rows` 里保存的是 ASR 原始时间，显示、高亮和跳句
@@ -248,8 +311,15 @@ pub fn load_detail(ep: &Endpoint, job_id: &str) -> Result<SegTable, String> {
     let v = Value::parse(&resp.text()).ok_or_else(|| "任务详情不是合法 JSON".to_string())?;
     let mut t = SegTable {
         job_id: job_id.to_string(),
+        local: false,
+        local_path: None,
+        local_modified: None,
+        local_source_lines: Vec::new(),
+        local_original: String::new(),
+        width: 480.0,
         rows: Vec::new(),
         total: 0,
+        translated: 0,
         status: String::new(),
         sub_offset: 0.0,
         dirty: false,
@@ -311,8 +381,22 @@ impl SegTable {
             })
             .collect();
         self.total = n;
+        self.translated = self
+            .rows
+            .iter()
+            .filter(|r| !r.translation.trim().is_empty())
+            .count();
         // 整表换过了：查找结果作废（行号可能整个错位）
         self.find.mark_stale();
+    }
+
+    /// 服务端进度和本地这份表对不对得上（要不要重拉整表）。
+    ///
+    /// 三个维度缺一不可：转录阶段只有 `segments` 在长；翻译阶段句数和
+    /// 状态都不动、只有 `translated` 在涨——只比前两个的话，表里的译文
+    /// 会永远停在开始翻译那一刻。
+    pub fn differs(&self, segments: usize, status: &str, translated: usize) -> bool {
+        self.total != segments || self.status != status || self.translated != translated
     }
 
     /// 收后台刷新结果。返回失败原因，由调用方决定是否写日志。
@@ -439,6 +523,20 @@ impl SegTable {
         n
     }
 
+    /// 批量去除标点（不清英文小数点），返回删掉的字符数。
+    pub fn strip_punctuation(&mut self, scope: find::Scope, mode: find::Punctuation) -> usize {
+        if !self.editable() {
+            return 0;
+        }
+        let n = find::strip_punctuation(&mut self.rows, scope, mode);
+        if n > 0 {
+            self.note_edit();
+            self.find.idx = 0;
+            self.ensure_find();
+        }
+        n
+    }
+
     /// 该落盘了吗（停手 800ms 之后）
     pub fn due_save(&self) -> bool {
         if !self.dirty || self.saving || !self.editable() {
@@ -454,6 +552,34 @@ impl SegTable {
         if self.saving || !self.editable() {
             return false;
         }
+        let Some(local) = self.local_save_snapshot() else {
+            if self.local {
+                self.error = Some("本地字幕路径丢失，无法保存".to_string());
+                return false;
+            }
+            self.request_job_save(ep);
+            return true;
+        };
+        self.saving = true;
+        let revision = self.next_revision();
+        self.io.save_revision = Some(revision);
+        let tx = self.io.save_tx.clone();
+        std::thread::spawn(move || {
+            let result = write_local_subtitle(&local);
+            let saved_local = result.as_ref().ok().map(|(original, modified)| LocalSaved {
+                original: original.clone(),
+                modified: *modified,
+            });
+            let _ = tx.send(SaveResult {
+                revision,
+                result: result.map(|_| ()),
+                saved_local,
+            });
+        });
+        true
+    }
+
+    fn request_job_save(&mut self, ep: &Endpoint) {
         self.saving = true;
         let revision = self.next_revision();
         self.io.save_revision = Some(revision);
@@ -482,9 +608,21 @@ impl SegTable {
             let _ = req.tx.send(SaveResult {
                 revision: req.revision,
                 result,
+                saved_local: None,
             });
         });
-        true
+    }
+
+    fn local_save_snapshot(&self) -> Option<LocalSave> {
+        if !self.local {
+            return None;
+        }
+        Some(LocalSave {
+            path: self.local_path.clone()?,
+            original: self.local_original.clone(),
+            rows: self.rows.clone(),
+            source_lines: self.local_source_lines.clone(),
+        })
     }
 
     /// 收取后台保存结果。UI 线程每帧调用，不等待网络。
@@ -499,7 +637,19 @@ impl SegTable {
             let stale = result.revision != self.io.edit_revision;
             match result.result {
                 Ok(()) => {
+                    let mut local_saved_path = None;
+                    if let Some(local) = result.saved_local {
+                        self.local_original = local.original;
+                        self.local_modified = local.modified;
+                        local_saved_path = self.local_path.clone();
+                    }
+                    if let Some(path) = local_saved_path {
+                        events.push(TableEvent::SavedLocal { path });
+                    }
                     self.saved_at = Some(Instant::now());
+                    if !stale {
+                        events.push(TableEvent::Saved { job_id: self.job_id.clone() });
+                    }
                     if stale {
                         // 请求发出后用户又改了内容：新版本仍然 dirty，
                         // 由防抖逻辑紧接着再保存一次。
@@ -516,7 +666,7 @@ impl SegTable {
                     self.error = Some(msg.clone());
                     // 失败后不要每帧重试；从现在起再走一次防抖。
                     self.last_edit = Some(Instant::now());
-                    events.push(TableEvent::SaveFailed { message: msg, notify });
+                    events.push(TableEvent::SaveFailed { job_id: self.job_id.clone(), message: msg, notify });
                 }
             }
         }
@@ -534,6 +684,10 @@ impl SegTable {
                 self.saving = false;
                 self.io.save_revision = None;
                 let stale = result.revision != self.io.edit_revision;
+                if let Some(local) = result.saved_local {
+                    self.local_original = local.original;
+                    self.local_modified = local.modified;
+                }
                 match result.result {
                     Ok(()) if !stale => {
                         self.dirty = false;
@@ -560,7 +714,7 @@ impl SegTable {
                 self.saving = false;
                 self.io.save_revision = None;
                 self.dirty = true;
-                Err("等待字幕保存超时，请确认工作台后端仍在运行".to_string())
+                Err("等待字幕保存超时，请稍后重试".to_string())
             }
         }
     }
@@ -571,10 +725,36 @@ impl SegTable {
             return Err("上一次保存还没完成，请稍候".to_string());
         }
         if !self.editable() {
-            return Err("任务正在执行，暂时不能保存".to_string());
+            return Err("字幕正在执行任务，暂时不能保存".to_string());
         }
         self.saving = true;
         let revision = self.next_revision();
+        if self.local {
+            let Some(local) = self.local_save_snapshot() else {
+                self.saving = false;
+                return Err("本地字幕路径丢失，无法保存".to_string());
+            };
+            let result = write_local_subtitle(&local);
+            self.saving = false;
+            return match result {
+                Ok((original, modified)) => {
+                    self.local_original = original;
+                    self.local_modified = modified;
+                    self.saved_at = Some(Instant::now());
+                    self.error = None;
+                    if revision == self.io.edit_revision {
+                        self.dirty = false;
+                        self.last_edit = None;
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    self.dirty = true;
+                    self.error = Some(e.clone());
+                    Err(e)
+                }
+            };
+        }
         let body = self.body_json().to_json();
         let r = http::post_json(
             ep,
@@ -767,6 +947,280 @@ impl SegTable {
     }
 }
 
+impl SegTable {
+    /// 从已经解析的本地字幕建立可编辑表。
+    pub fn from_local_cues(
+        path: PathBuf,
+        original: String,
+        modified: Option<SystemTime>,
+        cues: &[crate::subs::Cue],
+    ) -> Self {
+        let rows: Vec<SegRow> = cues
+            .iter()
+            .map(|c| SegRow {
+                start: c.start,
+                end: c.end,
+                text: c.text.clone(),
+                translation: c.translation.clone(),
+            })
+            .collect();
+        let translated = rows.iter().filter(|r| !r.translation.trim().is_empty()).count();
+        let source_lines = cues.iter().map(|c| c.source_line).collect();
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let save_fmt = match ext.as_str() {
+            "ssa" | "ass" => "ass",
+            "vtt" => "vtt",
+            _ => "srt",
+        };
+        let save_kind = if translated > 0 { "bilingual" } else { "source" };
+        Self {
+            job_id: format!("local:{}", path.display()),
+            local: true,
+            local_path: Some(path),
+            local_modified: modified,
+            local_source_lines: source_lines,
+            local_original: original,
+            width: 480.0,
+            total: rows.len(),
+            translated,
+            status: "local".to_string(),
+            sub_offset: 0.0,
+            dirty: false,
+            last_edit: None,
+            saving: false,
+            saved_at: None,
+            error: None,
+            follow: true,
+            scroll_to: None,
+            current: None,
+            sel: None,
+            target_lang: "zh".to_string(),
+            save_fmt: save_fmt.to_string(),
+            save_kind: save_kind.to_string(),
+            find: FindState::default(),
+            focus_row: None,
+            io: TableIo::default(),
+            rows,
+        }
+    }
+}
+
+/// 读取本地字幕原文和修改时间。
+pub fn read_local_source(path: &Path) -> Result<(String, Option<SystemTime>), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("读取字幕失败：{e}"))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| "字幕不是 UTF-8 文本；请先用编辑器另存为 UTF-8".to_string())?;
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    Ok((text, modified))
+}
+
+fn write_local_subtitle(save: &LocalSave) -> Result<(String, Option<SystemTime>), String> {
+    let path = &save.path;
+    let (current, _) = read_local_source(path)?;
+    if current != save.original {
+        return Err("字幕已被其他程序修改；请重新载入后再编辑，避免覆盖外部改动".to_string());
+    }
+    if save.rows.is_empty() {
+        return Err("字幕表为空，已拒绝覆盖原文件".to_string());
+    }
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let output = match ext.as_str() {
+        "ass" | "ssa" => update_ass(&save.original, save)?,
+        "vtt" => generate_plain(&save.rows, Format::Vtt, save.original.starts_with('\u{feff}')),
+        _ => generate_plain(&save.rows, Format::Srt, save.original.starts_with('\u{feff}')),
+    };
+
+    // 首次保存时保留一份原始字幕；已有 .bak 不覆盖，免得连续自动保存把
+    // 最原始的备份冲成上一轮的中间版本。
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| "字幕路径没有文件名".to_string())?
+        .to_string_lossy()
+        .to_string();
+    let backup = path.with_file_name(format!("{file_name}.bak"));
+    if !backup.exists() {
+        std::fs::copy(path, &backup)
+            .map_err(|e| format!("创建字幕备份失败，已取消保存：{e}"))?;
+    }
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(
+        ".{file_name}.subtrans-{}-{}.tmp",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let write_result = std::fs::write(&tmp, output.as_bytes())
+        .and_then(|_| std::fs::rename(&tmp, path));
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写入字幕失败：{e}"));
+    }
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    Ok((output, modified))
+}
+
+#[derive(Clone, Copy)]
+enum Format {
+    Srt,
+    Vtt,
+}
+
+fn generate_plain(rows: &[SegRow], fmt: Format, bom: bool) -> String {
+    let mut out = String::new();
+    if bom {
+        out.push('\u{feff}');
+    }
+    if matches!(fmt, Format::Vtt) {
+        out.push_str("WEBVTT\n\n");
+    }
+    for (i, row) in rows.iter().enumerate() {
+        let start = match fmt {
+            Format::Srt => srt_time(row.start),
+            Format::Vtt => vtt_time(row.start),
+        };
+        let end = match fmt {
+            Format::Srt => srt_time(row.end),
+            Format::Vtt => vtt_time(row.end),
+        };
+        let mut body = String::new();
+        if !row.translation.trim().is_empty() {
+            body.push_str(row.translation.trim());
+            body.push('\n');
+        }
+        body.push_str(row.text.trim());
+        match fmt {
+            Format::Srt => {
+                out.push_str(&format!("{}\n{start} --> {end}\n{body}\n\n", i + 1));
+            }
+            Format::Vtt => {
+                out.push_str(&format!("{start} --> {end}\n{body}\n\n"));
+            }
+        }
+    }
+    out
+}
+
+fn srt_time(sec: f64) -> String {
+    let ms = ((sec.max(0.0) * 1000.0).round() as u64).min(359_999_999);
+    let (h, m, s, ms) = split_ms(ms);
+    format!("{h:02}:{m:02}:{s:02},{ms:03}")
+}
+
+fn vtt_time(sec: f64) -> String {
+    let ms = ((sec.max(0.0) * 1000.0).round() as u64).min(359_999_999);
+    let (h, m, s, ms) = split_ms(ms);
+    format!("{h:02}:{m:02}:{s:02}.{ms:03}")
+}
+
+fn ass_time(sec: f64) -> String {
+    let cs = ((sec.max(0.0) * 100.0).round() as u64).min(35_999_999);
+    let h = cs / 360_000;
+    let m = (cs / 6_000) % 60;
+    let s = (cs / 100) % 60;
+    let cs = cs % 100;
+    format!("{h}:{m:02}:{s:02}.{cs:02}")
+}
+
+fn split_ms(ms: u64) -> (u64, u64, u64, u64) {
+    let h = ms / 3_600_000;
+    let m = (ms / 60_000) % 60;
+    let s = (ms / 1_000) % 60;
+    (h, m, s, ms % 1_000)
+}
+
+fn update_ass(original: &str, save: &LocalSave) -> Result<String, String> {
+    if save.source_lines.len() != save.rows.len() {
+        return Err("ASS 源行映射不完整，拒绝覆盖".to_string());
+    }
+    let mut lines: Vec<String> = original.split('\n').map(str::to_string).collect();
+    for (row, source_line) in save.rows.iter().zip(&save.source_lines) {
+        let Some(index) = *source_line else {
+            return Err("字幕缺少 ASS 源行号，拒绝覆盖".to_string());
+        };
+        let Some(line) = lines.get_mut(index) else {
+            return Err(format!("ASS 第 {} 行不存在，拒绝覆盖", index + 1));
+        };
+        let had_cr = line.ends_with('\r');
+        if had_cr {
+            line.pop();
+        }
+        let Some(rest) = line.trim_start().strip_prefix("Dialogue:") else {
+            return Err(format!("ASS 第 {} 行不是对话行，拒绝覆盖", index + 1));
+        };
+        let leading = rest.len() - rest.trim_start().len();
+        let rest = &rest[leading..];
+        let mut fields: Vec<String> = rest.splitn(10, ',').map(|f| f.trim().to_string()).collect();
+        if fields.len() < 10 {
+            return Err(format!("ASS 第 {} 行字段不完整", index + 1));
+        }
+        let raw_text = fields[9..].join(",");
+        let (old_main_raw, old_sub_raw) = crate::subs::split_bilingual_for_save(&raw_text);
+        let old_main = crate::subs::plain_ass_text(old_main_raw);
+        let old_sub = old_sub_raw.map(crate::subs::plain_ass_text);
+        let text = render_ass_text(row, &old_main, old_sub.as_deref(), old_main_raw, old_sub_raw);
+        fields[1] = ass_time(row.start);
+        fields[2] = ass_time(row.end);
+        fields[9] = text;
+        // splitn 的剩余文本如果本身含逗号，已重新拼回第 10 段。
+        fields.truncate(10);
+        let indent = &line[..line.len() - line.trim_start().len()];
+        *line = format!("{indent}Dialogue: {}", fields.join(","));
+        if had_cr {
+            line.push('\r');
+        }
+    }
+    Ok(lines.join("\n"))
+}
+
+fn render_ass_text(
+    row: &SegRow,
+    old_main: &str,
+    old_sub: Option<&str>,
+    old_main_raw: &str,
+    old_sub_raw: Option<&str>,
+) -> String {
+    let source_changed = old_sub
+        .map(|old| old != row.text)
+        .unwrap_or_else(|| old_main != row.text);
+    let translation_changed = old_sub.is_some() && old_main != row.translation;
+
+    if old_sub.is_some() || !row.translation.trim().is_empty() {
+        let main = if !translation_changed && old_sub.is_some() {
+            old_main_raw.to_string()
+        } else {
+            ass_escape(&row.translation)
+        };
+        let sub = if !source_changed && old_sub.is_some() {
+            old_sub_raw.unwrap_or("").to_string()
+        } else {
+            ass_escape(&row.text)
+        };
+        format!("{main}\\N{{\\rSub}}{sub}")
+    } else if source_changed {
+        ass_escape(&row.text)
+    } else {
+        old_main_raw.to_string()
+    }
+}
+
+fn ass_escape(text: &str) -> String {
+    text.trim()
+        .replace('{', "(")
+        .replace('}', ")")
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\n', "\\N")
+}
+
 /// 把后端的错误响应变成一句人话。
 ///
 /// FastAPI 的报错体是 `{"detail":"..."}`，直接用原文比 "HTTP 409" 有用得多。
@@ -793,7 +1247,14 @@ mod tests {
     fn table(rows: Vec<SegRow>) -> SegTable {
         SegTable {
             job_id: "j".into(),
+            local: false,
+            local_path: None,
+            local_modified: None,
+            local_source_lines: Vec::new(),
+            local_original: String::new(),
+            width: 480.0,
             total: rows.len(),
+            translated: rows.iter().filter(|r| !r.translation.trim().is_empty()).count(),
             rows,
             status: "transcribed".into(),
             sub_offset: 0.0,
@@ -962,6 +1423,10 @@ mod tests {
         }
         assert!(!valid_fmt("docx"), "没这个格式");
         assert!(!valid_kind("both"), "别把双语写成 both");
+        assert_eq!(fmt_from_extension(".SRT"), Some("srt"));
+        assert_eq!(fmt_from_extension("markdown"), Some("md"));
+        assert_eq!(fmt_from_extension("ssa"), Some("ass"));
+        assert_eq!(fmt_from_extension("txt"), None);
     }
 
     #[test]
@@ -1033,6 +1498,7 @@ mod tests {
         tx.send(SaveResult {
             revision: first_rev,
             result: Ok(()),
+            saved_local: None,
         })
         .unwrap();
         let events = t.poll_saves();
@@ -1045,11 +1511,46 @@ mod tests {
         tx.send(SaveResult {
             revision: second_rev,
             result: Ok(()),
+            saved_local: None,
         })
         .unwrap();
         t.poll_saves();
         assert!(!t.dirty);
         assert_eq!(t.io.save_revision, None);
+    }
+
+    /// 翻译阶段：句数不变、状态不变，只有已翻条数在涨。
+    /// `differs` 必须认得出这种变化，否则表里的译文永远停在开始翻译那一刻。
+    #[test]
+    fn differs_detects_translation_growth_without_new_rows() {
+        let mut t = table(vec![row(0.0, 1.0, "a"), row(1.0, 2.0, "b")]);
+        t.status = "translating".into();
+        assert_eq!(t.translated, 0);
+        assert!(!t.differs(2, "translating", 0), "什么都没变就不该重拉");
+
+        // 后端译好了一条：句数还是 2，状态还是 translating
+        assert!(t.differs(2, "translating", 1), "已翻条数变了要重拉");
+
+        // 重拉回来：译文进表，计数跟上，之后不再反复请求
+        let json = r#"{"status":"translating","segments":[
+            {"start":0,"end":1,"text":"a","translation":"甲"},
+            {"start":1,"end":2,"text":"b","translation":""}
+        ]}"#;
+        t.apply(&Value::parse(json).unwrap());
+        assert_eq!(t.rows[0].translation, "甲");
+        assert_eq!(t.translated, 1);
+        assert!(!t.differs(2, "translating", 1), "拉过之后就不该再拉");
+    }
+
+    /// 转录阶段仍然只看句数：新句子一来就得重拉（不能因为翻译计数被卷进来）
+    #[test]
+    fn differs_detects_new_rows_while_transcribing() {
+        let mut t = table(vec![row(0.0, 1.0, "a")]);
+        t.status = "running".into();
+        assert!(t.differs(2, "running", 0), "多了半句也要重拉");
+        assert!(!t.differs(1, "running", 0));
+        // 状态迁移（running → transcribed）本身也要触发
+        assert!(t.differs(1, "transcribed", 0));
     }
 
     #[test]
@@ -1082,16 +1583,20 @@ mod tests {
         tx.send(SaveResult {
             revision: rev,
             result: Err("后端忙".into()),
+            saved_local: None,
         })
         .unwrap();
 
         let events = t.poll_saves();
         assert_eq!(events.len(), 1);
         match &events[0] {
-            TableEvent::SaveFailed { message, notify } => {
+            TableEvent::SaveFailed { job_id, message, notify } => {
+                assert_eq!(job_id, "j");
                 assert_eq!(message, "后端忙");
                 assert!(*notify);
             }
+            TableEvent::Saved { .. } => panic!("失败不应产生保存成功事件"),
+            TableEvent::SavedLocal { .. } => panic!("任务保存不应产生本地保存事件"),
         }
         assert!(t.dirty);
         assert_eq!(t.error.as_deref(), Some("后端忙"));
@@ -1178,6 +1683,35 @@ mod tests {
     }
 
     #[test]
+    fn strip_punctuation_marks_dirty_and_keeps_decimal_point() {
+        let mut t = table(vec![row(0.0, 1.0, "3.14，你好。")]);
+        t.rows[0].translation = "译文！".into();
+        let n = t.strip_punctuation(
+            crate::find::Scope::Both,
+            crate::find::Punctuation::Common,
+        );
+        assert_eq!(n, 3);
+        assert_eq!(t.rows[0].text, "3.14你好");
+        assert_eq!(t.rows[0].translation, "译文");
+        assert!(t.dirty, "去除标点也必须触发落盘");
+    }
+
+    #[test]
+    fn strip_punctuation_is_refused_while_running() {
+        let mut t = table(vec![row(0.0, 1.0, "你好。")]);
+        t.status = "running".into();
+        assert_eq!(
+            t.strip_punctuation(
+                crate::find::Scope::Source,
+                crate::find::Punctuation::Period,
+            ),
+            0
+        );
+        assert_eq!(t.rows[0].text, "你好。");
+        assert!(!t.dirty);
+    }
+
+    #[test]
     fn replace_is_refused_while_running() {
         let mut t = table(vec![row(0.0, 1.0, "a")]);
         t.status = "running".into();
@@ -1200,6 +1734,84 @@ mod tests {
         // 只替换当前这一处（第 0 行第一处），后面两处不动
         assert_eq!(t.rows[0].text, "b a");
         assert_eq!(t.rows[1].text, "a");
+    }
+
+    fn temp_subtitle_path(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "subtrans-local-subtest-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test").replace(':', "_")
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(name)
+    }
+
+    #[test]
+    fn local_ass_save_keeps_header_styles_and_bilingual_order() {
+        let path = temp_subtitle_path("bilingual.ass");
+        let original = "[Script Info]\nTitle: 测试\n\n[V4+ Styles]\nStyle: Default,Arial,40\nStyle: Sub,Arial,30\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.50,Default,,0,0,0,,{\\an8}译文第一行\\N{\\rSub}原文第一行\n";
+        std::fs::write(&path, original).unwrap();
+        let subs = crate::subs::Subtitles::load(&path);
+        assert_eq!(subs.cues.len(), 1);
+        assert_eq!(subs.cues[0].text, "原文第一行");
+        assert_eq!(subs.cues[0].translation, "译文第一行");
+
+        let mut t = SegTable::from_local_cues(
+            path.clone(),
+            original.to_string(),
+            None,
+            &subs.cues,
+        );
+        assert!(t.local && t.editable());
+        t.rows[0].start = 1.25;
+        t.rows[0].end = 4.0;
+        t.rows[0].text = "原文改过".to_string();
+        t.rows[0].translation = "译文改过".to_string();
+        let ep = Endpoint::default();
+        t.save(&ep).unwrap();
+
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.starts_with("[Script Info]\nTitle: 测试"));
+        assert!(saved.contains("Style: Default,Arial,40"));
+        assert!(saved.contains("0:00:01.25,0:00:04.00"));
+        assert!(saved.contains("译文改过\\N{\\rSub}原文改过"));
+        assert!(!saved.contains("0:00:01.00,0:00:03.50"));
+        assert!(path.with_file_name("bilingual.ass.bak").exists());
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn local_srt_save_roundtrip_and_external_change_guard() {
+        let path = temp_subtitle_path("plain.srt");
+        let original = "1\n00:00:01,000 --> 00:00:02,000\n你好\n\n";
+        std::fs::write(&path, original).unwrap();
+        let subs = crate::subs::Subtitles::load(&path);
+        let mut t = SegTable::from_local_cues(
+            path.clone(),
+            original.to_string(),
+            None,
+            &subs.cues,
+        );
+        t.rows[0].text = "你好，世界".to_string();
+        t.save(&Endpoint::default()).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("00:00:01,000 --> 00:00:02,000"));
+        assert!(saved.contains("你好，世界"));
+
+        // 模拟另一个编辑器在本轮编辑期间改了文件：不能拿旧快照覆盖。
+        let stale = t.local_original.clone();
+        std::fs::write(&path, "外部修改").unwrap();
+        let result = write_local_subtitle(&LocalSave {
+            path: path.clone(),
+            original: stale,
+            rows: t.rows.clone(),
+            source_lines: t.local_source_lines.clone(),
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "外部修改");
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// 真连后端跑一遍「载入 → 落盘 → 再载入」。

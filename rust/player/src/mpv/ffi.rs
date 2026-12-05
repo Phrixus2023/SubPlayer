@@ -18,6 +18,7 @@ pub type MpvHandle = *mut c_void;
 pub const MPV_FORMAT_NONE: c_int = 0;
 pub const MPV_FORMAT_STRING: c_int = 1;
 pub const MPV_FORMAT_FLAG: c_int = 3;
+pub const MPV_FORMAT_INT64: c_int = 4;
 pub const MPV_FORMAT_DOUBLE: c_int = 5;
 
 // mpv_event_id（client.h 里的真实取值，别凭记忆写）
@@ -38,6 +39,13 @@ pub const MPV_EVENT_SEEK: c_int = 20;
 pub const MPV_EVENT_PLAYBACK_RESTART: c_int = 21;
 pub const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
 
+// mpv_end_file_reason：END_FILE 事件里带的原因码
+pub const MPV_END_FILE_REASON_EOF: c_int = 0;
+pub const MPV_END_FILE_REASON_STOP: c_int = 2;
+pub const MPV_END_FILE_REASON_QUIT: c_int = 3;
+pub const MPV_END_FILE_REASON_ERROR: c_int = 4;
+pub const MPV_END_FILE_REASON_REDIRECT: c_int = 5;
+
 /// `mpv_event`：字段顺序与 client.h 一致（i32, i32, u64, 指针）。
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -46,6 +54,21 @@ pub struct MpvEvent {
     pub error: c_int,
     pub reply_userdata: u64,
     pub data: *mut c_void,
+}
+
+/// `mpv_event_end_file`：END_FILE 事件的附加数据，同样只在处理期间有效。
+///
+/// `reason` 是区分「片子放完了」和「我们自己换了片」的唯一依据：
+/// `loadfile ... replace` 会让**旧文件**发一条 reason=REDIRECT/STOP 的
+/// END_FILE。不看 reason 就当成播放结束，会把刚打开的新流一起停掉。
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct MpvEventEndFile {
+    pub reason: c_int,
+    pub error: c_int,
+    pub playlist_entry_id: i64,
+    pub playlist_insert_id: i64,
+    pub playlist_insert_num_entries: c_int,
 }
 
 /// `mpv_event_property`：只在处理事件期间有效。

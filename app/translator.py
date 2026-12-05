@@ -20,10 +20,11 @@ log = logging.getLogger("subtrans.mt")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LLAMA_BIN = os.path.join(ROOT, "vendor", "llama", "llama-server.exe")
-MODEL_PATH = os.environ.get(
-    "SUBT_MT_MODEL",
-    os.path.join(ROOT, "models", "hy-mt3-7b", "Hy-MT3-7B-Q4_K_M.gguf"),
-)
+# 权重走设置（「模型」面板里可切），不再写死；`SUBT_MT_MODEL` 仍可临时覆盖。
+def model_path() -> str:
+    from . import models
+
+    return models.mt_path()
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("SUBT_MT_PORT", "8090"))
 BASE = f"http://{HOST}:{PORT}"
@@ -226,9 +227,14 @@ class LlamaServer:
                 return True
             if not os.path.exists(LLAMA_BIN):
                 raise RuntimeError(f"找不到推理引擎: {LLAMA_BIN}")
-            if not os.path.exists(MODEL_PATH):
-                raise RuntimeError(f"找不到翻译模型: {MODEL_PATH}")
-            log.info("starting llama-server ...")
+            path = model_path()
+            if not path or not os.path.exists(path):
+                raise RuntimeError(f"找不到翻译模型: {path or '（未设置）'}")
+            from . import hardware
+
+            # 显卡装不下就整份退回 CPU（-ngl 0）；线程数也按档位给
+            setup = hardware.setup("mt")
+            log.info("starting llama-server (%s, ngl=%s) ...", setup["device"], setup["ngl"])
             flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
             log_dir = os.path.join(ROOT, "logs")
             os.makedirs(log_dir, exist_ok=True)
@@ -236,12 +242,12 @@ class LlamaServer:
             self._proc = subprocess.Popen(
                 [
                     LLAMA_BIN,
-                    "-m", MODEL_PATH,
+                    "-m", path,
                     "--jinja",             # Hy-MT3 必须启用自带聊天模板
                     # 与打包器的窗口预算同源；长行大批次需要余量
                     "-c", str(_ctx_tokens()),
-                    "-ngl", "99",
-                    "-t", "4",             # 少开线程，减少每线程的 compute buffer
+                    "-ngl", str(setup["ngl"]),
+                    "-t", str(setup["threads"]),   # 少开线程，减少每线程的 compute buffer
                     "--parallel", "1",     # 单槽：避免多份 KV 常驻
                     "-fa", "auto",         # 有 flash-attn 就用，省显存
                     "--host", HOST,

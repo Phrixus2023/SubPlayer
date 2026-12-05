@@ -16,6 +16,10 @@ pub struct Cue {
     pub end: f64,
     /// 文本（ASS 的 \N 已转成换行，样式标签已剥掉）
     pub text: String,
+    /// 双语副文本（目前仅工作台导出的 `{\rSub}` 行使用）
+    pub translation: String,
+    /// 原文件中的对话行序号（ASS），保存时只替换对应行。
+    pub source_line: Option<usize>,
 }
 
 /// 整份字幕
@@ -71,7 +75,7 @@ impl Subtitles {
 /// 解析 ASS：只取 Dialogue 行的时间和文本
 pub fn parse_ass(text: &str) -> Subtitles {
     let mut cues = Vec::new();
-    for line in text.lines() {
+    for (line_index, line) in text.lines().enumerate() {
         let line = line.trim_start_matches('\u{feff}').trim();
         let Some(rest) = line.strip_prefix("Dialogue:") else {
             continue;
@@ -98,14 +102,24 @@ pub fn parse_ass(text: &str) -> Subtitles {
         };
         // 文本里可能有逗号，把剩余部分重新拼回来
         let raw_text = fields[9..].join(",");
-        let clean = strip_ass_tags(&raw_text);
-        if clean.trim().is_empty() {
+        // 工作台双语行：原文\N{\rSub}译文。拆成两列，避免把样式命令当正文。
+        let (main_raw, sub_raw) = split_bilingual_ass(&raw_text);
+        let main_clean = strip_ass_tags(main_raw);
+        let sub_clean = sub_raw.map(strip_ass_tags);
+        let (clean, translation) = match sub_clean {
+            // 导出的双语 ASS：main=译文，Sub 样式=原文；表格则是原文/译文两列。
+            Some(source) => (source, main_clean),
+            None => (main_clean, String::new()),
+        };
+        if clean.trim().is_empty() && translation.trim().is_empty() {
             continue;
         }
         cues.push(Cue {
             start,
             end,
             text: clean,
+            translation,
+            source_line: Some(line_index),
         });
     }
     Subtitles { cues }
@@ -153,6 +167,8 @@ pub fn parse_srt(text: &str) -> Subtitles {
             start,
             end,
             text: body,
+            translation: String::new(),
+            source_line: None,
         });
     }
     Subtitles { cues }
@@ -183,6 +199,8 @@ pub fn parse_vtt(text: &str) -> Subtitles {
                         start,
                         end,
                         text: strip_vtt_tags(&text),
+                        translation: String::new(),
+                        source_line: None,
                     });
                 }
             }
@@ -220,6 +238,8 @@ pub fn parse_vtt(text: &str) -> Subtitles {
                         start: s,
                         end: e,
                         text: strip_vtt_tags(&text),
+                        translation: String::new(),
+                        source_line: None,
                     });
                 }
             }
@@ -239,11 +259,56 @@ pub fn parse_vtt(text: &str) -> Subtitles {
                 start,
                 end,
                 text: strip_vtt_tags(&text),
+                translation: String::new(),
+                source_line: None,
             });
         }
     }
 
     Subtitles { cues }
+}
+
+/// 供原位保存 ASS 的模块使用：返回主文本原文和 Sub 样式文本原文。
+pub fn split_bilingual_for_save(raw: &str) -> (&str, Option<&str>) {
+    split_bilingual_ass(raw)
+}
+
+/// 保存前比较文本时使用：去掉 ASS 标签并还原换行。
+pub fn plain_ass_text(raw: &str) -> String {
+    strip_ass_tags(raw)
+}
+
+/// 找到 ASS 双语副文本的分隔点。
+///
+/// 只识别 `{\rSub}` / `{\r Sub}` 这类回到 Sub 样式的标记，不能把普通
+/// `{\an8}` 或同行内的其它花括号误当成双语分隔。
+fn split_bilingual_ass(raw: &str) -> (&str, Option<&str>) {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] != b'{' {
+            i += 1;
+            continue;
+        }
+        if let Some(rel_end) = raw[i..].find('}') {
+            let end = i + rel_end;
+            let tag = raw[i + 1..end].trim();
+            if tag.starts_with("\\r") && tag[2..].trim().eq_ignore_ascii_case("sub") {
+                let before = &raw[..i];
+                let after = &raw[end + 1..];
+                // 分隔前通常有一个 \N；它属于换行，不属于译文。
+                let before = before
+                    .strip_suffix("\\N")
+                    .or_else(|| before.strip_suffix("\\n"))
+                    .unwrap_or(before);
+                return (before, Some(after));
+            }
+            i = end + 1;
+        } else {
+            break;
+        }
+    }
+    (raw, None)
 }
 
 /// VTT 时间 `HH:MM:SS.mmm` 或 `MM:SS.mmm`（点或逗号分隔都行）

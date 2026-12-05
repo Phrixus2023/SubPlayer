@@ -38,6 +38,8 @@ pub const ACCENT: Color32 = Color32::from_rgb(76, 154, 255);
 pub const ACCENT_DEEP: Color32 = Color32::from_rgb(40, 92, 160);
 /// 提示色（未保存、执行中）
 pub const WARN: Color32 = Color32::from_rgb(232, 178, 92);
+/// 严重提醒（配置跑不动模型之类）：比提示色更显眼，但不用纯红
+pub const DANGER: Color32 = Color32::from_rgb(228, 116, 112);
 /// 成功色（已保存）
 pub const OK: Color32 = Color32::from_rgb(95, 208, 138);
 
@@ -53,6 +55,8 @@ pub const ROW_ZEBRA: Color32 = Color32::from_rgb(26, 30, 36);
 pub const RAIL: Color32 = Color32::from_rgb(38, 43, 52);
 /// 进度条上的字幕刻度
 pub const TICK: Color32 = Color32::from_rgb(64, 71, 84);
+/// 未播到的字幕区间块：比轨道亮一档，铺在轨道上才看得见
+pub const RAIL_LIGHT: Color32 = Color32::from_rgb(58, 65, 78);
 
 // ---------------------------------------------------------------- 安装
 

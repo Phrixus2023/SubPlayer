@@ -19,11 +19,13 @@ _engine: Qwen3Asr | None = None
 
 def engine_choices() -> list[dict]:
     """前端下拉用：现在只有一个引擎，字段保留以兼容旧接口。"""
-    from . import asr_ext
+    from . import asr_ext, hardware
 
     av = asr_ext.available()
     return [
-        {"key": "qwen3", "label": model_label(), "device": "cuda",
+        {"key": "qwen3", "label": model_label(),
+         # 显卡装不下就报 cpu：界面上「用显卡/用 CPU」不能写死
+         "device": hardware.setup("asr")["device"],
          "available": bool(av.get("qwen3"))},
     ]
 

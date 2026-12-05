@@ -4,11 +4,10 @@
 //! 手写 user32 FFI 是同一条路子（这个项目刻意不引依赖：JSON 解析、HTTP
 //! 客户端都是自己写的）。
 //!
-//! 为什么不用后端的 `/api/pick`：那是让 Python 另起一个 tkinter 进程弹框，
-//! 从播放器里调用会多一个进程、而且对话框和播放器窗口没有父子关系，
-//! 容易被盖在窗口后面。原生调用能把 owner 传进去，框就是模态的。
+//! 文件选择全部由播放器原生完成，不依赖已经移除的网页/Electron 工作台。
+//! 原生调用能把 owner 传进去，对话框是模态的，也不会另起 Python/tkinter 进程。
 
-pub use imp::{pick_media, pick_media_files};
+pub use imp::{pick_media_files, pick_subtitle, save_subtitle_as};
 
 #[cfg(windows)]
 mod imp {
@@ -49,6 +48,7 @@ mod imp {
 
     // 文件必须存在；路径必须存在；用资源管理器样式（长文件名、缩略图那些）；
     // 不改变当前工作目录（不改的话选完文件进程的 cwd 会被改掉，相对路径全乱）
+    const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
     const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
     const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
     const OFN_EXPLORER: u32 = 0x0008_0000;
@@ -62,16 +62,12 @@ mod imp {
     #[link(name = "comdlg32")]
     extern "system" {
         fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+        fn GetSaveFileNameW(ofn: *mut OpenFileNameW) -> i32;
     }
 
     /// 把一段字符串变成 Win32 要的 `\0` 结尾 UTF-16
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    /// 单选一个媒体文件；取消或失败返回 `None`。
-    pub fn pick_media(owner: isize, title: &str) -> Option<PathBuf> {
-        pick_media_files(owner, title).into_iter().next()
     }
 
     /// 可一次选择多个媒体文件；取消或失败返回空列表。
@@ -136,6 +132,105 @@ mod imp {
             .into_iter()
             .filter(|p| p.is_file())
             .collect()
+    }
+
+    /// 单选一个字幕文件。
+    pub fn pick_subtitle(owner: isize, title: &str) -> Option<PathBuf> {
+        let mut filter: Vec<u16> = Vec::new();
+        filter.extend(wide("字幕文件"));
+        filter.extend(wide("*.ass;*.ssa;*.srt;*.vtt"));
+        filter.extend(wide("所有文件"));
+        filter.extend(wide("*.*"));
+        filter.push(0);
+        let title_w = wide(title);
+        let mut buf = vec![0u16; 32768];
+        let mut ofn = OpenFileNameW {
+            l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+            hwnd_owner: owner,
+            h_instance: 0,
+            lpstr_filter: filter.as_ptr(),
+            lpstr_custom_filter: std::ptr::null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: buf.as_mut_ptr(),
+            n_max_file: buf.len() as u32,
+            lpstr_file_title: std::ptr::null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: std::ptr::null(),
+            lpstr_title: title_w.as_ptr(),
+            flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: std::ptr::null(),
+            l_cust_data: 0,
+            lpfn_hook: std::ptr::null_mut(),
+            lp_template_name: std::ptr::null(),
+            pv_reserved: std::ptr::null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+        // SAFETY: 与 pick_media_files 相同，所有指针在本次系统调用期间有效。
+        let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+        if ok == 0 {
+            return None;
+        }
+        parse_selected_paths(&buf, |p| p.is_dir())
+            .into_iter()
+            .next()
+            .filter(|p| p.is_file())
+    }
+
+    /// 选择导出目标；`default_name` 不含目录，`fmt` 是后端格式代码。
+    pub fn save_subtitle_as(owner: isize, title: &str, default_name: &str, fmt: &str) -> Option<PathBuf> {
+        let ext = match fmt {
+            "srt" => "srt",
+            "vtt" => "vtt",
+            "ttml" => "ttml",
+            "json" => "json",
+            "md" => "md",
+            _ => "ass",
+        };
+        let filter_text = format!("{} 字幕 (*.{})\0*.{}\0所有文件\0*.*\0\0", ext.to_uppercase(), ext, ext);
+        let filter: Vec<u16> = filter_text.encode_utf16().chain(std::iter::once(0)).collect();
+        let title_w = wide(title);
+        let def_ext = wide(ext);
+        let mut file: Vec<u16> = default_name.encode_utf16().chain(std::iter::repeat(0)).take(32768).collect();
+        if file.is_empty() {
+            file = vec![0; 32768];
+        }
+        let mut ofn = OpenFileNameW {
+            l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+            hwnd_owner: owner,
+            h_instance: 0,
+            lpstr_filter: filter.as_ptr(),
+            lpstr_custom_filter: std::ptr::null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: file.as_mut_ptr(),
+            n_max_file: file.len() as u32,
+            lpstr_file_title: std::ptr::null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: std::ptr::null(),
+            lpstr_title: title_w.as_ptr(),
+            flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: def_ext.as_ptr(),
+            l_cust_data: 0,
+            lpfn_hook: std::ptr::null_mut(),
+            lp_template_name: std::ptr::null(),
+            pv_reserved: std::ptr::null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+        // SAFETY: 所有宽字符缓冲区在 GetSaveFileNameW 返回前保持有效，
+        // 结构体大小和字段布局由上面的布局测试覆盖。
+        let ok = unsafe { GetSaveFileNameW(&mut ofn) };
+        if ok == 0 {
+            return None;
+        }
+        let path = parse_selected_paths(&file, |_| false).into_iter().next()?;
+        Some(if path.extension().is_none() { path.with_extension(ext) } else { path })
     }
 
     /// 解析 OPENFILENAME 的返回缓冲区。
@@ -237,11 +332,15 @@ mod imp {
     use std::path::PathBuf;
 
     /// 非 Windows 平台没有这个对话框（播放器本身也只在 Windows 上跑）
-    pub fn pick_media(_owner: isize, _title: &str) -> Option<PathBuf> {
+    pub fn pick_media_files(_owner: isize, _title: &str) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    pub fn pick_subtitle(_owner: isize, _title: &str) -> Option<PathBuf> {
         None
     }
 
-    pub fn pick_media_files(_owner: isize, _title: &str) -> Vec<PathBuf> {
-        Vec::new()
+    pub fn save_subtitle_as(_owner: isize, _title: &str, _name: &str, _fmt: &str) -> Option<PathBuf> {
+        None
     }
 }
