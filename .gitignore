@@ -60,3 +60,7 @@ desktop.ini
 
 # 本地预览产物（由 scripts/md_preview.py 生成）
 README.html
+
+# ---- 本机发布用的 GitHub 令牌（绝不入库）----
+.github-token
+
