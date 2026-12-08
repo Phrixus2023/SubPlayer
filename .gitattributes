@@ -18,7 +18,7 @@
 *.mp3 binary
 *.exe binary
 *.zip binary
-# libmpv 的 DLL 走 git-lfs：98MB 超过 GitHub 单文件 100MB 硬限，LFS 是标准解法。
-# 必须放在上面的 binary 规则之后——.gitattributes 里后面的匹配项覆盖前面的。
-vendor/mpv/*.dll filter=lfs diff=lfs merge=lfs -text
-vendor/mpv/*.dll !text !filter !merge !diff
+# libmpv 的 DLL：98.3MB，卡在 GitHub 单文件 100MiB 硬限下面，按普通二进制入库。
+# 试过 git-lfs：上传能走通，但上传后的 verify 要回连 lfs.github.com，
+# 国内网络直接连不上；免费账号 LFS 配额也只有 1GB。体积可控就按 blob 存。
+vendor/mpv/*.dll binary !text !filter !merge !diff
