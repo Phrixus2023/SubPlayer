@@ -49,65 +49,6 @@ impl Scope {
     pub const ALL: [Scope; 3] = [Scope::Source, Scope::Target, Scope::Both];
 }
 
-/// 批量去除标点的档位。刻意不包含英文句点 `.`，避免误伤小数和缩写。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Punctuation {
-    /// 仅中文句号 `。`（含全角点 `．`）
-    Period,
-    /// 句末标点：。．！？!?
-    SentenceEnd,
-    /// 常用标点：，,。．！？!?；;：:
-    Common,
-}
-
-impl Punctuation {
-    pub fn label(self) -> &'static str {
-        match self {
-            Punctuation::Period => "仅句号",
-            Punctuation::SentenceEnd => "句末标点",
-            Punctuation::Common => "常用标点",
-        }
-    }
-
-    fn matches(self, c: char) -> bool {
-        match self {
-            Punctuation::Period => matches!(c, '。' | '．'),
-            Punctuation::SentenceEnd => matches!(c, '。' | '．' | '！' | '？' | '!' | '?'),
-            Punctuation::Common => matches!(
-                c,
-                '，' | ',' | '。' | '．' | '！' | '？' | '!' | '?' | '；' | ';' | '：' | ':'
-            ),
-        }
-    }
-}
-
-/// 按范围批量去除标点，返回删掉的字符数。英文句点始终保留。
-pub fn strip_punctuation(rows: &mut [SegRow], scope: Scope, mode: Punctuation) -> usize {
-    fn strip(text: &mut String, mode: Punctuation) -> usize {
-        let mut removed = 0;
-        text.retain(|c| {
-            if mode.matches(c) {
-                removed += 1;
-                false
-            } else {
-                true
-            }
-        });
-        removed
-    }
-
-    let mut removed = 0;
-    for r in rows {
-        if scope.includes(Field::Source) {
-            removed += strip(&mut r.text, mode);
-        }
-        if scope.includes(Field::Target) {
-            removed += strip(&mut r.translation, mode);
-        }
-    }
-    removed
-}
-
 /// 一处命中（字节区间，行号从 0 起）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hit {
@@ -536,18 +477,6 @@ mod tests {
         st.ensure(&rows);
         assert_eq!(st.idx, 0);
         assert!(st.hits.is_empty());
-    }
-
-    #[test]
-    fn punctuation_modes_preserve_decimal_points_and_respect_scope() {
-        let mut rows = vec![row("3.14，你好。！", "3.14, Hi!?")];
-        assert_eq!(strip_punctuation(&mut rows, Scope::Source, Punctuation::Period), 1);
-        assert_eq!(rows[0].text, "3.14，你好！");
-        assert_eq!(rows[0].translation, "3.14, Hi!?");
-
-        assert_eq!(strip_punctuation(&mut rows, Scope::Both, Punctuation::Common), 5);
-        assert_eq!(rows[0].text, "3.14你好");
-        assert_eq!(rows[0].translation, "3.14 Hi");
     }
 
     #[test]

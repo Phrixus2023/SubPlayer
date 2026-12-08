@@ -65,6 +65,8 @@ pub trait Engine {
     fn speed(&self) -> f64;
     /// 加载外挂字幕（ASS/SRT）
     fn load_subtitle(&mut self, path: &Path) -> Result<()>;
+    /// 画面字幕显示 / 隐藏（mpv 的 `sub-visibility`）
+    fn set_sub_visible(&mut self, on: bool) -> Result<()>;
     /// 热重载外挂字幕：字幕内容变了就地替换，不打断播放
     fn reload_subtitle(&mut self, path: &Path) -> Result<()>;
     /// 把当前帧画进 FBO（render API 模式用）。
@@ -393,20 +395,30 @@ impl Engine for MpvEngine {
     }
 
     fn load_subtitle(&mut self, path: &Path) -> Result<()> {
-        let p = path.to_string_lossy().to_string();
+        // GBK/UTF-16 字幕直接交给 mpv 会整屏乱码：统一换一份 UTF-8 副本
+        let view = crate::subs::utf8_view_path(path);
+        let target = view.as_deref().unwrap_or(path);
+        let p = target.to_string_lossy().to_string();
         // sub-add：外挂字幕；track 为 no 表示不自动选中
         self.mpv.command(&["sub-add", &p, "select"])?;
         Ok(())
     }
 
+    fn set_sub_visible(&mut self, on: bool) -> Result<()> {
+        self.mpv.set_flag("sub-visibility", on)
+    }
+
     fn reload_subtitle(&mut self, path: &Path) -> Result<()> {
-        let p = path.to_string_lossy().to_string();
+        // 副本路径固定，先按最新磁盘内容重写一遍，再让 mpv 重读
+        let view = crate::subs::utf8_view_path(path);
+        let target = view.as_deref().unwrap_or(path);
+        let p = target.to_string_lossy().to_string();
         // mpv 的 sub-reload 带路径时，要求路径和当初 sub-add 的那个**完全一致**，
         // 对不上就回 invalid parameter（Windows 上 mpv 存的是规范化过的路径，
         // 原始的 C:\... 往往对不上）。所以依次试三种写法：
         //   ① 原路径  ② file:// URL  ③ 不带参数
         // 不带参数时 mpv 的语义是「重载第一条外挂字幕轨」——工作台模式下就那一条。
-        let url = path_to_file_url(path);
+        let url = path_to_file_url(target);
         let mut last: Option<anyhow::Error> = None;
         for args in [
             vec!["sub-reload", p.as_str()],

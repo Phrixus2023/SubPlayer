@@ -102,12 +102,22 @@ impl Positions {
         self.entries.remove(key);
     }
 
+    /// 最近一次播放的本地视频（跳过 `job:` 任务键、过期项、非视频、
+    /// 以及已经不在磁盘上的文件）。启动时「接着看上次那个片子」用它。
+    pub fn latest_file(&self) -> Option<PathBuf> {
+        let now = now();
+        self.entries
+            .iter()
+            .filter(|(k, e)| !k.starts_with("job:") && now - e.at <= MAX_AGE)
+            .filter(|(k, _)| is_video(Path::new(k.as_str())))
+            .max_by(|a, b| a.1.at.total_cmp(&b.1.at))
+            .map(|(k, _)| PathBuf::from(k))
+            .filter(|p| p.is_file())
+    }
+
     /// 落盘
     pub fn save(&self) {
-        let Some(dir) = self.path.parent() else {
-            return;
-        };
-        if std::fs::create_dir_all(dir).is_err() {
+        if self.path.as_os_str().is_empty() {
             return;
         }
         let mut out = String::from("{\n");
@@ -130,11 +140,7 @@ impl Positions {
             ));
         }
         out.push_str("\n}\n");
-        // 写临时文件再改名：中途断电也不会留下半个坏 JSON
-        let tmp = self.path.with_extension("tmp");
-        if std::fs::write(&tmp, out.as_bytes()).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.path);
-        }
+        let _ = crate::io_util::write_atomic(&self.path, out.as_bytes());
     }
 
     /// 是否为空（给测试用）
@@ -149,18 +155,29 @@ pub fn media_key(path: &Path) -> String {
     path.to_string_lossy().to_string()
 }
 
+/// 启动恢复时只认视频：转写中断留下的 wav 也是断点记录，却不是"上次看的片子"。
+fn is_video(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "mp4" | "mkv" | "avi" | "mov" | "flv" | "ts" | "webm" | "wmv" | "m4v" | "mpg" | "mpeg" | "rmvb" | "3gp"
+    )
+}
+
 /// 工作台模式的键：任务 id
 pub fn job_key(job_id: &str) -> String {
     format!("job:{job_id}")
 }
 
-/// 存储文件的位置：`%APPDATA%\subtrans\positions.json`
+/// 存储文件的位置：`<程序根>\work\ui\positions.json`
+///
+/// 跟着安装目录走（卸载即清），不再放 `%APPDATA%`：装完应该是全新状态。
 pub fn default_path() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("subtrans").join("positions.json")
+    crate::appenv::session_dir().join("positions.json")
 }
 
 /// 当前 Unix 时间（秒）

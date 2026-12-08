@@ -217,7 +217,7 @@ fn initialize_result(params: &Value) -> Value {
     caps_obj.set("tools", tools);
     r.set("capabilities", caps_obj);
     let mut info = Value::object();
-    info.set("name", Value::from("subtrans-player"));
+    info.set("name", Value::from("subplayer"));
     info.set("version", Value::from(env!("CARGO_PKG_VERSION")));
     r.set("serverInfo", info);
     r

@@ -121,6 +121,11 @@ pub fn put_json(
     send_json(ep, "PUT", path, body, timeout)
 }
 
+/// 发一个 DELETE 请求（删任务用；没有 body，Content-Length 为 0）
+pub fn delete(ep: &Endpoint, path: &str, timeout: Duration) -> Result<Response, String> {
+    send_json(ep, "DELETE", path, "", timeout)
+}
+
 fn send_json(
     ep: &Endpoint,
     method: &str,

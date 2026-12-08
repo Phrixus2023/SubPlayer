@@ -10,7 +10,7 @@
 //! │                                          │
 //! ├──────────────────────────────────────────┤
 //! │ ━━━━━━●━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  │  ← 进度条（带字幕刻度）
-//! │ 播放  00:06:18 / 02:17:48      音量 静音 全屏│ ← 控制栏 74px
+//! │ ▶  00:06:18 / 02:17:48   喇叭 音量 1× 全屏│ ← 控制栏 74px
 //! └──────────────────────────────────────────┘
 //! ```
 //!
@@ -24,7 +24,7 @@
 
 use egui::{Align, Color32, CornerRadius, FontId, Layout, RichText, Stroke};
 
-use crate::find::{Punctuation, Scope};
+use crate::find::Scope;
 use crate::table::{self, Edge, SegTable};
 use crate::theme::{
     self, ACCENT, ACCENT_DEEP, BG, BORDER, DANGER, OK, PANEL, ROW_CUR, ROW_HIT, ROW_HIT_CUR,
@@ -38,8 +38,20 @@ use crate::ui_types::{SubtitleEditMode, UiAction, UiState};
 /// 进度条挪到了按钮上面（常见播放器的排列），所以比上一版略高一点点；
 /// 改这里的数字时，`draw()` 里的行高要跟着对，不然会挤或留空。
 pub const CONTROLS_H: f32 = 74.0;
-/// 方案 2 的进度条要加高到 14px 轨道，控制栏跟着长这一截。
-pub const TIMELINE_EXTRA_H: f32 = 10.0;
+/// 方案 2 的进度条要加高到一整条时间轴（上面刻度、中间字幕块、下面音频波形），
+/// 控制栏跟着长这一截。
+///
+/// 时间轴总高 `TIMELINE_ROW_H` = 56：16 刻度带 + 36 块轨 + 4 底边。
+/// 块高 32，够鼠标抠左右边缘去改起止；再高就白占画面了。
+pub const TIMELINE_EXTRA_H: f32 = 38.0;
+/// 方案 2 时间轴的总高（含刻度带、波形带）
+pub const TIMELINE_ROW_H: f32 = 56.0;
+/// 时间轴顶部刻度带的高度
+pub const TIMELINE_TICKS_H: f32 = 16.0;
+/// 时间轴块轨的厚度（拖块靠它，别跟总高混为一谈）
+pub const TIMELINE_BLOCK_H: f32 = 36.0;
+/// 时间轴底部音频波形带的高度
+
 
 /// 当前模式下的控制栏高度。
 ///
@@ -58,17 +70,8 @@ pub fn controls_h(mode: SubtitleEditMode) -> f32 {
 /// 30 那版只放得下一行小字，看着像工具栏。
 pub const TOPBAR_H: f32 = 40.0;
 
-/// 模型面板高度：识别 / 翻译两行 + 一行配置建议 + 内边距
-///
-/// 第三行是「这台机器能不能同时跑两个模型」，由后端按内存/显存算好；
-/// 每行约 26 点、建议行 16 点，加上下内边距 8 正好 84，改行数时一起动。
-pub const MODEL_BAR_H: f32 = 84.0;
-
-/// 直播地址条高度（展开时才占）
-pub const LIVE_BAR_H: f32 = 38.0;
-
-/// 任务中心宽度：列表、错误摘要和新建参数需要足够空间。
-const JOBS_W: f32 = 392.0;
+/// 任务中心的固定宽度。用户定稿：400（比 333 略宽，标题和阶段行能完整显示）。
+const JOBS_W: f32 = 400.0;
 
 /// 字幕表初始宽度（测试默认值；实际宽度保存在 SegTable 中）。
 #[cfg(test)]
@@ -94,6 +97,29 @@ pub const SPEED_STEPS: [f64; 10] = [0.5, 0.6, 0.75, 0.8, 0.9, 1.0, 1.25, 1.5, 1.
 pub const SPEED_MIN: f64 = 0.5;
 pub const SPEED_MAX: f64 = 2.0;
 pub const SPEED_DEFAULT: f64 = 1.0;
+
+/// 时间轴缩放的两个极限（秒）。
+///
+/// - **最多放大到 1 秒窗口**：一句字幕通常 2–4 秒，1 秒窗口已经让一整句铺满
+///   整条 1084px 的轨，再往里放只会看到几个巨宽的字，拖端点也没意义。
+/// - **最多缩小到全片**：比全片还宽就会在两端留出空白的「未来时间」，
+///   色块全挤在中间一条，纯属浪费像素。
+///
+/// 到极限后滚轮不再有任何反馈（连 `TimelineView` 都不发），免得手一直滚、
+/// 视图在原地抖。
+pub const TIMELINE_MIN_SPAN: f64 = 1.0;
+
+/// 把「想看的窗口」夹进合法范围。`dur` 未知（0）时返回最小窗口。
+pub fn clamp_timeline_span(span: f64, dur: f64) -> f64 {
+    // 短视频（不到 1 秒的全片）没有放大的余地，上下限都是全片
+    let hi = if dur > 0.0 { dur } else { TIMELINE_MIN_SPAN };
+    let lo = TIMELINE_MIN_SPAN.min(hi);
+    if span.is_finite() {
+        span.clamp(lo, hi)
+    } else {
+        hi
+    }
+}
 
 /// 统一的速度边界。非有限值回落到原速，避免 NaN 传进 mpv。
 pub fn clamp_speed(speed: f64) -> f64 {
@@ -169,9 +195,20 @@ fn draw_with_layout(
     let mut actions = Vec::new();
     let mut subtitle_rect = egui::Rect::NOTHING;
 
+    // 全屏（F）：整条界面让位给画面——顶栏、底栏、字幕表、侧栏、浮层都不画，
+    // 屏幕上只剩视频本身，没有任何「上下边框」。
+    // 退出靠 F / Esc：画面是独立的子窗口，host.rs 把键盘消息转给了主窗口，
+    // 所以哪怕焦点在画面上，这两个键在全屏里也照常有效。
+    if st.fullscreen {
+        let video_rect = central_stage(ui, st);
+        return (actions, video_rect, subtitle_rect);
+    }
+
     // ---- 顶栏 ----
-    // 左边：强调色竖条 + 文件名 + 引擎/句数胶囊
-    // 右边：切换项（字幕表/列表/样式）+ 主按钮（新建转录）+ 进度
+    // 最简：左边只说明「在放什么」（文件名 + 引擎/句数胶囊），
+    // 右边是自绘的窗口按钮组（置顶/最小化/最大化/全屏/关闭），
+    // 顶栏本身就是标题栏，所以关掉系统装饰后这里要能拖动窗口。
+    // 字幕、样式、模型、任务、列表、新建转录全部收进右下角的设置齿轮。
     let top = egui::Panel::top("topbar")
         .exact_size(TOPBAR_H)
         .resizable(false)
@@ -179,20 +216,43 @@ fn draw_with_layout(
         .frame(
             egui::Frame::new()
                 .fill(PANEL)
-                .inner_margin(egui::Margin::symmetric(12, 6)),
+                .inner_margin(egui::Margin {
+                    left: 12,
+                    right: 0,
+                    top: 0,
+                    bottom: 0,
+                }),
         )
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 // 左侧强调色小竖条：给标题一个锚点，比纯文字有质感
                 let (mark, _) =
                     ui.allocate_exact_size(egui::vec2(3.0, 15.0), egui::Sense::hover());
-                ui.painter().rect_filled(mark, CornerRadius::same(2), ACCENT);
+                ui.painter().rect_filled(mark, CornerRadius::same(theme::R_TINY), ACCENT);
                 ui.add_space(4.0);
 
-                // 文件名不能无限挤占编辑入口；超长时省略，完整标题仍在窗口标题栏。
-                let name_budget = (ui.available_width() * 0.28).clamp(120.0, 360.0);
+                // 先报播放器名，后面才是「在放什么」。
+                brand_name(ui, "SubPlayer", 15.0, TEXT_DIM);
+                ui.add_space(6.0);
+                let (sep, _) =
+                    ui.allocate_exact_size(egui::vec2(1.0, 14.0), egui::Sense::hover());
+                ui.painter().rect_filled(sep, CornerRadius::ZERO, BORDER);
+                ui.add_space(6.0);
+
+                // 文件名按文字实际宽度占位（最多 360）：以前按可用宽度的 28% 硬分配，
+                // 短名字也会占一大片，左上角那块就变成「拖不动的死区」。
+                let name_w = ui
+                    .painter()
+                    .layout_no_wrap(
+                        st.media_name.clone(),
+                        egui::FontId::proportional(15.0),
+                        TEXT,
+                    )
+                    .size()
+                    .x
+                    .clamp(64.0, 360.0);
                 ui.add_sized(
-                    [name_budget, TOPBAR_H - 14.0],
+                    [name_w, TOPBAR_H - 14.0],
                     egui::Label::new(
                         RichText::new(&st.media_name)
                             .size(15.0)
@@ -201,100 +261,85 @@ fn draw_with_layout(
                     )
                     .truncate(),
                 );
-                if !st.engine_desc.is_empty() {
-                    theme::chip(ui, st.engine_desc.clone(), TEXT_DIM, SURFACE);
-                }
-                if st.subtitle_cues > 0 {
-                    theme::chip(
-                        ui,
-                        format!("{} 句", st.subtitle_cues),
-                        ACCENT,
-                        ACCENT.gamma_multiply(0.16),
+                // 顶栏只留「在放什么」：引擎描述、句数、编辑模式都收掉了。
+                // 句数右侧字幕表表头里就有，模式看界面本身就能分辨，不必常驻。
+                if st.has_table && st.edit_mode == SubtitleEditMode::Timeline && st.caption_editing {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("回车完成 · Esc 放弃").size(11.0).color(ACCENT),
                     );
                 }
-
-                // 字幕编辑：方案 1（右侧表）/ 方案 2（时间线）/ 关。
-                //
-                // 摆在这里（左半区、紧跟文件名胶囊）而且用常驻分段按钮，
-                // 两个原因都踩过坑：
-                // 1. 下拉菜单的弹出层要落在画面区，而画面是 mpv 自己的子窗口，
-                //    永远盖在 egui 上面——弹出的选项会被整块吞掉，
-                //    表现就是「点了没反应、切不过去」；
-                // 2. 右半区是 `right_to_left` 布局，东西一多就往左挤，窄窗口下
-                //    最先被挤到面板外、看不见的正是这一组。
-                ui.add_space(4.0);
                 if st.local_table {
-                    theme::chip(ui, "本地字幕", OK, OK.gamma_multiply(0.12));
-                }
-                ui.label(RichText::new("字幕编辑").size(11.5).color(TEXT_FAINT));
-                if st.has_table {
-                    for value in [
-                        SubtitleEditMode::Table,
-                        SubtitleEditMode::Timeline,
-                        SubtitleEditMode::Off,
-                    ] {
-                        let on = st.edit_mode == value;
-                        // 未选中也带底色和描边：只靠文字颜色区分的话，这一组会
-                        // 跟顶栏里那堆灰字糊成一片，等于找不到入口。
-                        let text = RichText::new(value.short_label())
-                            .size(12.0)
-                            .color(if on { Color32::WHITE } else { TEXT_DIM });
-                        let btn = egui::Button::new(text)
-                            .fill(if on { ACCENT_DEEP } else { SURFACE })
-                            .stroke(Stroke::new(1.0, if on { ACCENT } else { BORDER }))
-                            .corner_radius(CornerRadius::same(6));
-                        if ui.add(btn).on_hover_text(value.label()).clicked() && !on {
-                            actions.push(UiAction::SetEditMode(value));
-                        }
-                    }
-                } else if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("载入字幕…").size(12.0).color(TEXT_DIM),
-                        )
-                        .fill(SURFACE)
-                        .stroke(Stroke::new(1.0, BORDER))
-                        .corner_radius(CornerRadius::same(6)),
-                    )
-                    .on_hover_text("选择 ASS / SRT / VTT 字幕，然后即可校对文字和时间")
-                    .clicked()
-                {
-                    actions.push(UiAction::LoadLocalSubtitle);
-                }
-                if st.has_table {
-                    if st.edit_mode == SubtitleEditMode::Timeline {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(if st.caption_editing {
-                                "回车完成 · Esc 放弃"
-                            } else {
-                                "暂停后双击画面里的字幕即可改字"
-                            })
-                            .size(11.0)
-                            .color(if st.caption_editing { ACCENT } else { TEXT_FAINT }),
-                        );
-                    }
+                    // 本地字幕没有后端任务，标记来源（小一号，不抢文件名）
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("本地字幕").size(10.5).color(OK));
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    // 新建转录：打开任务中心里的参数表单，不再直接使用隐藏默认值。
-                    if ui
-                        .add(theme::primary_button("新建转录…"))
-                        .on_hover_text("选择媒体、语言和保存参数后创建转录任务")
-                        .clicked()
-                    {
-                        actions.push(UiAction::NewJob);
+                    // 无边框窗口：这一组就是 Windows 标题栏那排按钮，
+                    // 从右到左依次是 关闭 / 全屏 / 最大化 / 最小化 / 设置。
+                    // 置顶挪进了设置菜单里（不再单独占一格）。
+                    // 窗口按钮之间不留缝（紧凑一列），后面的内容再显式补间距。
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    if window_button(ui, WinIcon::Close, false, "关闭").clicked() {
+                        actions.push(UiAction::RequestExit);
                     }
-                    let jobs_on = jobs.as_ref().map(|j| j.open).unwrap_or(false);
-                    if theme::toggle_label(ui, jobs_on, "任务")
-                        .on_hover_text("历史任务、进度、取消/继续和新建转录")
-                        .clicked()
+                    if window_button(
+                        ui,
+                        if st.fullscreen {
+                            WinIcon::ExitFull
+                        } else {
+                            WinIcon::Full
+                        },
+                        false,
+                        "全屏 (F)",
+                    )
+                    .clicked()
                     {
-                        actions.push(UiAction::ToggleJobs);
+                        actions.push(UiAction::ToggleFullscreen);
                     }
-                    ui.add_space(2.0);
+                    let maxed = ui
+                        .ctx()
+                        .input(|i| i.viewport().maximized)
+                        .unwrap_or(false);
+                    if window_button(
+                        ui,
+                        if maxed { WinIcon::Restore } else { WinIcon::Max },
+                        false,
+                        if maxed { "还原" } else { "最大化" },
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::ToggleMaximize);
+                    }
+                    if window_button(ui, WinIcon::Min, false, "最小化").clicked() {
+                        actions.push(UiAction::Minimize);
+                    }
+                    // 设置：就放在原来「置顶」那格（最小化左边）。
+                    // 置顶本身挪进了菜单里，上面不再单独占一个按钮。
+                    // 菜单开没开由浮窗自己表现，按钮不做常亮（少一处闪烁）。
+                    let gear = window_button(
+                        ui,
+                        WinIcon::Menu,
+                        false,
+                        "设置：字幕、模型、任务中心、列表、直播地址、窗口置顶",
+                    );
+                    // 菜单要贴着这枚按钮挂，先把它的右边缘报上去
+                    actions.push(UiAction::SettingsAnchor(gear.rect.right()));
+                    if gear.clicked() {
+                        actions.push(UiAction::ToggleSettings);
+                    }
+                    ui.add_space(8.0);
                     // 转录/翻译中显示百分比 + 阶段；空闲时显示任务状态
-                    if let Some(p) = st.workbench_progress {
+                    if let Some((done, total)) = st.translate_progress {
+                        // 本地字幕翻译：按批回来，进度是「已翻/总句」
+                        ui.label(
+                            RichText::new(format!("翻译 {done}/{total}"))
+                                .size(12.0)
+                                .monospace()
+                                .color(ACCENT),
+                        );
+                    } else if let Some(p) = st.workbench_progress {
                         let pct = (p * 100.0).round() as i32;
                         ui.label(
                             RichText::new(format!("{pct}%"))
@@ -308,41 +353,68 @@ fn draw_with_layout(
                             );
                         }
                     } else if let Some(wb) = &st.workbench_status {
-                        ui.label(RichText::new(wb).size(11.0).color(ACCENT));
+                        // 走到这里说明没有进度（已完成/待翻译/已取消这类常态），
+                        // 用暗色就够了；真正在跑的阶段由上面那条带百分比的 ACCENT 显示。
+                        ui.label(RichText::new(wb).size(11.0).color(TEXT_DIM));
                     }
-                    ui.add_space(6.0);
 
-                    // 样式：调字号 / 描边 / 贴底。参数存在后端，网页和导出共用一份
-                    if theme::toggle_label(ui, st.style_open, "样式")
-                        .on_hover_text("字幕字号 / 描边 / 贴底（存在后端，导出同步）")
-                        .clicked()
-                    {
-                        actions.push(UiAction::ToggleStyle);
-                    }
-                    if theme::toggle_label(ui, st.models_open, "模型")
-                        .on_hover_text("识别 / 翻译各用哪份权重（改了下次转录、翻译生效）")
-                        .clicked()
-                    {
-                        actions.push(UiAction::ToggleModels);
-                    }
-                    if theme::toggle_label(ui, st.show_playlist, "列表")
-                        .on_hover_text("播放列表 (L)")
-                        .clicked()
-                    {
-                        actions.push(UiAction::TogglePlaylist);
+                    // 状态提示条统一收在顶栏：以前是右下角一块浮动卡片，
+                    // 会压住控制栏和画面，还和这排状态字分成两处。
+                    if let Some(msg) = &st.toast {
+                        ui.add_space(12.0);
+                        ui.add(
+                            egui::Label::new(RichText::new(msg).size(11.5).color(TEXT))
+                                .truncate(),
+                        );
+                        ui.add_space(6.0);
+                        let (mark, _) = ui.allocate_exact_size(
+                            egui::vec2(2.0, 12.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect_filled(
+                            mark,
+                            CornerRadius::same(theme::R_TINY),
+                            ACCENT,
+                        );
                     }
                 });
             });
+
+            // 顶栏空白 = 标题栏。热区必须放在内容**之后**压一层：
+            // egui 后加的 widget 命中优先，否则文件名 Label 和几个胶囊
+            // 会先把按下吃掉，左上角那块就变成「拖不动的死区」。
+            // 让开最右 250 点，窗口按钮的点击不能被吞成拖动。
+            let full = ui.max_rect();
+            let drag_rect =
+                egui::Rect::from_min_max(full.min, egui::pos2(full.max.x - 250.0, full.max.y));
+            let drag = ui.interact(
+                drag_rect,
+                egui::Id::unique("topbar_drag"),
+                egui::Sense::click_and_drag(),
+            );
+            if drag.drag_started() {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            if drag.double_clicked() {
+                actions.push(UiAction::ToggleMaximize);
+            }
         });
 
-    // 顶栏底边 1px：有转录进度时那条 2px 进度线自己就是分隔，省得叠两层
-    if st.workbench_progress.is_none() {
+    // 顶栏底边 1px：有转录/翻译进度时那条 2px 进度线自己就是分隔，省得叠两层
+    if st.workbench_progress.is_none() && st.translate_progress.is_none() {
         theme::bottom_line(ui, top.response.rect, BORDER);
     }
 
-    // 转录进度线：顶栏放不下进度条控件，就在底边画 2px。
+    // 进度线：顶栏放不下进度条控件，就在底边画 2px。
     // 用面板返回的矩形而不是自己算，省得跟内边距、DPI 缩放较劲。
-    if let Some(p) = st.workbench_progress {
+    // 本地字幕翻译折成百分比喂给同一段画法。
+    let progress = st
+        .workbench_progress
+        .or_else(|| st.translate_progress.map(|(d, t)| {
+            if t == 0 { 0.0 } else { (d as f32 / t as f32).clamp(0.0, 1.0) }
+        }));
+    if let Some(p) = progress {
         let r = top.response.rect;
         let y = r.bottom() - 2.0;
         let painter = ui.painter();
@@ -359,58 +431,6 @@ fn draw_with_layout(
         );
     }
 
-    // ---- 字幕样式面板 ----
-    // 展开时才占高度；参数保存在后端（work/subtitle_style.json），
-    // 改完 ASS 流的 ETag 会变，libass 下一轮热重载就是新字号。
-    if st.style_open {
-        let bar = egui::Panel::top("stylebar")
-            .exact_size(36.0)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(PANEL)
-                    .inner_margin(egui::Margin::symmetric(12, 4)),
-            )
-            .show(ui, |ui| style_bar(ui, st, &mut actions));
-        theme::bottom_line(ui, bar.response.rect, BORDER);
-    }
-
-    // ---- 模型设置面板 ----
-    // 展开时才占高度：识别、翻译各一行，点一下就把选择推给后端。
-    // 清单是后端扫 models/ 目录得来的——往目录里丢一份 gguf、重开面板就能选到。
-    if st.models_open {
-        let bar = egui::Panel::top("modelbar")
-            .exact_size(MODEL_BAR_H)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(PANEL)
-                    .inner_margin(egui::Margin::symmetric(12, 4)),
-            )
-            .show(ui, |ui| model_bar(ui, st, &mut actions));
-        theme::bottom_line(ui, bar.response.rect, BORDER);
-    }
-
-    // ---- 直播地址条 ----
-    // 展开时才占高度，位置在画面之上——绝不能做成浮层：egui 的弹层只要压到
-    // 画面区就会被 mpv 的子窗口整块吞掉（倍速下拉就是这么废的）。
-    // 做成一条常驻的输入栏，展开时把画面往下挤，谁也不盖谁。
-    if st.live_open {
-        let bar = egui::Panel::top("livebar")
-            .exact_size(LIVE_BAR_H)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(PANEL)
-                    .inner_margin(egui::Margin::symmetric(12, 6)),
-            )
-            .show(ui, |ui| live_bar(ui, st, &mut actions));
-        theme::bottom_line(ui, bar.response.rect, BORDER);
-    }
-
     // ---- 底部控制栏 ----
     // 顺序很重要：先画面板（顶栏/底栏/侧栏），中央面板最后画，
     // 这样中央面板才知道自己该让出多少空间。
@@ -424,6 +444,17 @@ fn draw_with_layout(
                 .inner_margin(egui::Margin::symmetric(12, 8)),
         )
         .show(ui, |ui| {
+            // 控制栏空白 = 第二条拖动条：整块先挂一个拖动热区，后面的播放键、
+            // 进度条、音量条注册得更晚、命中优先，所以只有落在空白处的按下
+            // 才变成拖动窗口。顶栏反过来是压层的（控件先画），两边顺序不能抄。
+            let drag = ui.interact(
+                ui.max_rect(),
+                egui::Id::unique("controls_drag"),
+                egui::Sense::click_and_drag(),
+            );
+            if drag.drag_started() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
             // 顶边 1px 分隔，把控制栏和上面的视频/字幕表分开
             theme::top_line(ui, ui.max_rect(), BORDER);
             // 进度条在上、按钮在下：和常见播放器一致，手指扫过时先碰到进度
@@ -431,10 +462,9 @@ fn draw_with_layout(
             ui.add_space(6.0);
             // 播放按钮 + 时间码 + 音量 + 全屏
             ui.horizontal_centered(|ui| {
-                // 播放/暂停（用文字，中文系统字体里没有 ▶/⏸ 这些字形）
-                let btn_label = if st.paused { "播放" } else { "暂停" };
-                if ui
-                    .add_sized([64.0, 30.0], theme::primary_button(btn_label))
+                // 播放/暂停：只画图形（中文系统字体里没有 ▶/⏸ 这些字形，
+                // 塞字符会变成豆腐块，所以三角和双竖线直接画出来）
+                if play_button(ui, st.paused)
                     .on_hover_text("播放/暂停 (空格)")
                     .clicked()
                 {
@@ -444,14 +474,14 @@ fn draw_with_layout(
                 // 时间码：当前时间亮、总时长暗，眼睛先抓“播到哪了”。
                 // 直播没有总时长，写 0:00:00 只会让人以为卡住了。
                 if st.live_title.is_some() {
-                    ui.label(RichText::new("直播中").size(13.0).color(ACCENT));
+                    ui.label(RichText::new(crate::i18n::tr("直播中")).size(13.0).color(ACCENT));
                     if let Some(title) = &st.live_title {
                         if !title.is_empty() {
                             ui.label(RichText::new(title).size(11.0).color(TEXT_FAINT));
                         }
                     }
                     // 直播没有进度可拖，这里放个「停止直播」比让人去右键找更直接
-                    if ui.add(theme::ghost_button("停止直播")).clicked() {
+                    if ui.add(theme::ghost_button(crate::i18n::tr("停止直播"))).clicked() {
                         actions.push(UiAction::LiveStop);
                     }
                 } else {
@@ -471,28 +501,10 @@ fn draw_with_layout(
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    // 全屏（用汉字，emoji 字形在中文系统字体里没有）
-                    if ui
-                        .add_sized(
-                            [48.0, 28.0],
-                            theme::ghost_button(if st.fullscreen { "还原" } else { "全屏" }),
-                        )
-                        .on_hover_text("全屏 (F)")
-                        .clicked()
-                    {
-                        actions.push(UiAction::ToggleFullscreen);
-                    }
-                    // 静音
-                    if ui
-                        .add_sized(
-                            [48.0, 28.0],
-                            theme::ghost_button(if st.muted { "静音" } else { "有声" }),
-                        )
-                        .on_hover_text("静音 (M)")
-                        .clicked()
-                    {
-                        actions.push(UiAction::ToggleMute);
-                    }
+                    // 设置齿轮已经搬到画面左上角的悬浮按钮（settings_float），
+                    // 控制栏不再放它，右下角保持「静音 / 倍速 / 音量 / 全屏」的原样。
+                    ui.add_space(4.0);
+                    // 静音开关挪到音量条左边，由 speaker_button 自绘图标
                     // 播放速度：复读/校对常用，放在音量旁边。
                     // 非原速用强调色，避免长期开着 0.8× 却没察觉。
                     let speed_color = if (st.speed - SPEED_DEFAULT).abs() < 0.001 {
@@ -508,20 +520,23 @@ fn draw_with_layout(
                         // 只会越积越多缓冲，看着像卡死
                         ui.label(speed_text);
                     } else {
-                        let mut selected_speed = st.speed;
-                        let speed = egui::ComboBox::from_id_salt("playback_speed")
-                            .selected_text(speed_text)
-                            .width(62.0)
-                            .show_ui(ui, |ui| {
-                                for value in SPEED_STEPS {
-                                    let label = format!("{}×", format_speed(value));
-                                    ui.selectable_value(&mut selected_speed, value, label);
-                                }
+                        // 只留一个按钮，菜单由 main 弹原生浮窗（speed_menu.rs）。
+                        // 这里不用 ComboBox：它的下拉层是 egui 画的，从底栏往上
+                        // 弹会压进画面区，被 mpv 的子窗口整块吞掉，点了看不见。
+                        // 固定 46×22：窄于它 "1.00×" 会被挤换行。
+                        let btn = ui.add(
+                            egui::Button::new(speed_text)
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::new(1.0, BORDER))
+                                .corner_radius(CornerRadius::same(theme::R_CTRL))
+                                .min_size(egui::vec2(46.0, 22.0)),
+                        );
+                        if btn.clicked() {
+                            actions.push(UiAction::ToggleSpeedMenu {
+                                at: btn.rect.right_top(),
                             });
-                        if selected_speed.to_bits() != st.speed.to_bits() {
-                            actions.push(UiAction::SetSpeed(selected_speed));
                         }
-                        speed.response.on_hover_text(
+                        btn.on_hover_text(
                             "播放速度：[ / ] 逐级调整，0 恢复 1×（仅在未输入文字时）",
                         );
                     }
@@ -536,6 +551,13 @@ fn draw_with_layout(
                     {
                         actions.push(UiAction::SetVolume(vol));
                     }
+                    ui.add_space(2.0);
+                    if speaker_button(ui, st.muted)
+                        .on_hover_text("静音 (M)")
+                        .clicked()
+                    {
+                        actions.push(UiAction::ToggleMute);
+                    }
                 });
             });
         });
@@ -544,9 +566,11 @@ fn draw_with_layout(
     //
     // 和底部抽屉相比，校对时原文/译文与视频能并排看；固定宽度，
     // 避免最大化/还原时边栏被重新排版。顺序在中央面板之前，视频区才会让出右侧。
+    // main 在每帧开始时按窗口宽度归一化任务中心/字幕表的互斥状态；
+    // 这里不再静默隐藏一个仍处于激活状态的面板。
     if st.edit_mode == SubtitleEditMode::Table {
         if let Some(tbl) = tbl {
-            subtitle_rect = subtitle_sidebar(ui, tbl, st.can_reveal_export, &mut actions);
+            subtitle_rect = subtitle_sidebar(ui, tbl, &st.languages, st.edit_mode, &mut actions);
         }
     }
 
@@ -557,7 +581,14 @@ fn draw_with_layout(
         }
     }
 
-    // ---- 播放列表（左侧抽屉）----
+    // ---- 左侧抽屉把手：列表的入口 ----
+    // 设置菜单里不再有「列表」这一项，改成贴着窗口左边缘的一条拉手，点一下开/合。
+    drawer_handle(ui, st.show_playlist, &mut actions);
+
+    // ---- 列表侧栏（左侧抽屉）----
+    // 三个标签页共用一条侧栏：视频队列 / 直播记录 / 音频队列。
+    // 数据其实是同一份 playlist，音频只是按扩展名分出来的视图；
+    // 直播记录是另一份小表（最近 10 条地址）。
     if st.show_playlist {
         egui::Panel::left("playlist")
             .exact_size(280.0)
@@ -568,108 +599,64 @@ fn draw_with_layout(
                     .inner_margin(egui::Margin::symmetric(8, 8)),
             )
             .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.label(RichText::new("播放列表").size(14.0).strong().color(TEXT));
-                    theme::chip(ui, format!("{} 个", st.playlist.len()), TEXT_DIM, SURFACE);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add_sized([58.0, 26.0], theme::primary_button("添加"))
-                            .on_hover_text("选择一个或多个视频/音频加入队列，不打断当前播放")
-                            .clicked()
-                        {
-                            actions.push(UiAction::AddPlaylist);
+                let tab = st.playlist_tab.min(2);
+                let audio_n = st
+                    .playlist
+                    .iter()
+                    .filter(|(n, _)| is_audio_name(n))
+                    .count();
+                let video_n = st.playlist.len() - audio_n;
+                // 用 horizontal 而不是 horizontal_centered：后者会垂直居中，
+                // 在整条侧栏里把标签行摆到面板中下部，看着像掉到底了
+                ui.horizontal(|ui| {
+                    for (i, label, count) in [
+                        (0usize, "播放", video_n),
+                        (1, "直播", st.live_entries.len()),
+                        (2, "音频", audio_n),
+                    ] {
+                        let on = tab == i;
+                        let text = RichText::new(format!("{label} {count}"))
+                            .size(11.5)
+                            .color(if on { Color32::WHITE } else { TEXT_DIM });
+                        let btn = egui::Button::new(text)
+                            .fill(if on { ACCENT_DEEP } else { SURFACE })
+                            .stroke(Stroke::new(1.0, if on { ACCENT } else { BORDER }))
+                            .corner_radius(CornerRadius::same(theme::R_CTRL));
+                        if ui.add(btn).clicked() && !on {
+                            actions.push(UiAction::SetPlaylistTab(i));
                         }
-                    });
-                });
-                ui.separator();
-                if st.playlist.is_empty() {
-                    ui.add_space(12.0);
-                    ui.label(
-                        RichText::new("列表还是空的\n点「添加」，或把音视频拖进窗口")
-                            .size(11.0)
-                            .color(TEXT_FAINT),
-                    );
-                }
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    for (i, (name, is_cur)) in st.playlist.iter().enumerate() {
-                        ui.horizontal_top(|ui| {
-                            ui.vertical(|ui| {
-                                let text = if *is_cur {
-                                    RichText::new(name).size(12.0).color(ACCENT).strong()
-                                } else {
-                                    RichText::new(name).size(12.0).color(TEXT)
-                                };
-                                if ui
-                                    .add_sized([154.0, 22.0], egui::Button::new(text))
-                                    .clicked()
-                                {
-                                    actions.push(UiAction::PlayIndex(i));
-                                }
-                                // 副标题：字幕文件
-                                if let Some(sub) =
-                                    st.playlist_subs.get(i).and_then(|s| s.as_ref())
-                                {
-                                    let subname = std::path::Path::new(sub)
-                                        .file_name()
-                                        .unwrap_or_default()
-                                        .to_string_lossy();
-                                    ui.label(
-                                        RichText::new(format!("  {subname}"))
-                                            .color(TEXT_FAINT)
-                                            .size(10.0),
-                                    );
-                                }
-                            });
-                            ui.add_space(2.0);
-                            ui.vertical(|ui| {
-                                ui.horizontal(|ui| {
-                                    let up = ui.add_enabled(
-                                        i > 0,
-                                        theme::ghost_button("↑"),
-                                    );
-                                    if up.on_hover_text("上移").clicked() {
-                                        actions.push(UiAction::MovePlaylist {
-                                            index: i,
-                                            direction: -1,
-                                        });
-                                    }
-                                    let down = ui.add_enabled(
-                                        i + 1 < st.playlist.len(),
-                                        theme::ghost_button("↓"),
-                                    );
-                                    if down.on_hover_text("下移").clicked() {
-                                        actions.push(UiAction::MovePlaylist {
-                                            index: i,
-                                            direction: 1,
-                                        });
-                                    }
-                                    let tr = ui.add(theme::ghost_button("转录"));
-                                    if tr
-                                        .on_hover_text("直接用这个本机文件新建转录任务（不复制、不上传）")
-                                        .clicked()
-                                    {
-                                        if let Some(path) = st.playlist_paths.get(i) {
-                                            actions.push(UiAction::TranscribePath(path.clone()));
-                                        }
-                                    }
-                                    let del = ui.add(theme::ghost_button("删"));
-                                    if del
-                                        .on_hover_text("从列表移除（不删除磁盘文件，也不停止播放）")
-                                        .clicked()
-                                    {
-                                        actions.push(UiAction::RemovePlaylist(i));
-                                    }
-                                });
-                            });
+                    }
+                    // 直播页的添加入口放在列表顶部（一个 ＋），所以这里只给
+                    // 视频/音频留「添加」
+                    if tab != 1 {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add_sized([46.0, 24.0], theme::primary_button(crate::i18n::tr("添加")))
+                                .on_hover_text(
+                                    "选择一个或多个音视频加入队列，不打断当前播放",
+                                )
+                                .clicked()
+                            {
+                                actions.push(UiAction::AddPlaylist);
+                            }
                         });
-                        ui.add_space(2.0);
                     }
                 });
                 ui.separator();
+                match tab {
+                  1 => live_list(ui, st, &mut actions),
+                  2 => media_list(ui, st, &mut actions, true),
+                  _ => media_list(ui, st, &mut actions, false),
+                }
+                ui.separator();
                 ui.label(
-                    RichText::new("移除只清理列表，不会删除磁盘文件。")
-                        .size(10.0)
-                        .color(TEXT_FAINT),
+                    RichText::new(if tab == 1 {
+                        "点一下打开这场直播；右键「录制…」可开自动录制、选格式与保存位置，也能删除。"
+                    } else {
+                        "移除只清理列表，不会删除磁盘文件。"
+                    })
+                    .size(10.0)
+                    .color(TEXT_FAINT),
                 );
             });
     }
@@ -677,6 +664,33 @@ fn draw_with_layout(
     // ---- 中央：视频区 ----
     // render API 模式：画面是一张纹理，直接铺在中央面板里；
     // 老路子：画面是 mpv 自己的子窗口，这里只画块底色。
+    let video_rect_points = central_stage(ui, st);
+
+    // ---- 设置菜单已经搬到画面左上角的悬浮浮窗（settings_float.rs）----
+    // 原生 owner 窗口对主窗口是独立顶层窗口，天然压在 mpv 画面子窗口之上，
+    // 所以这里不再需要「让位」把画面收窄。
+
+    // ---- 提示条已经搬进顶栏（见上），右下角不再浮卡片 ----
+
+    // ---- 无边框窗口的拖边 ----
+    // 窗口去掉了系统装饰，改大小只能自己挂 4 边 + 4 角；放最后，
+    // 保证它压在视频、字幕表、弹层之上。
+    if !st.fullscreen {
+        window_resize_edges(ui.ctx());
+    }
+
+    // 视频区的矩形（点坐标）交给 main 去换算成像素、挪 mpv 的子窗口
+    //
+    // 顺序保证中央面板拿到的矩形已经扣掉了顶栏/底栏/侧栏，
+    // 所以这里不用再手动减控制栏高度。
+    (actions, video_rect_points, subtitle_rect)
+}
+
+/// 中央画面区：算等比矩形、留黑边、画画面 / 空舞台 / 音频舞台。
+/// 返回视频区矩形（点坐标，main 用它换算像素、摆 mpv 子窗口）。
+///
+/// 提取成函数是因为全屏也要用它：全屏时不画任何面板，只调这一个。
+fn central_stage(ui: &mut egui::Ui, st: &UiState) -> egui::Rect {
     let mut video_rect_points = egui::Rect::NOTHING;
     egui::CentralPanel::default()
         .frame(
@@ -703,7 +717,19 @@ fn draw_with_layout(
                 ui.painter().rect_filled(available, 0.0, egui::Color32::BLACK);
             }
 
-            if st.audio_only {
+            // 空窗口（启动后什么都没打开）：logo 居中在画面正中央，提示卡跟在下面。
+            // 注意不能只看 audio_only——没有媒体时它也是 true（没画面就当音频），
+            // 那样会错画音频舞台、logo 永远不出现。
+            if !st.has_media && !is_live {
+                empty_stage(
+                    ui.painter(),
+                    available,
+                    st.logo,
+                    crate::i18n::tr("把视频拖进来开始播放"),
+                    crate::i18n::tr("或点右上角「设置 → 新建转录…」交给本机管线"),
+                    Some(crate::i18n::tr("Ctrl+O 打开文件 · 拖进来也行")),
+                );
+            } else if st.audio_only {
                 // 纯音频：没有帧可铺，视频区改当字幕舞台（见 audio_stage）
                 audio_stage(ui, available, st);
             } else if let Some(v) = &st.video {
@@ -712,57 +738,602 @@ fn draw_with_layout(
                 ui.painter()
                     .image(v.texture_id, rect, uv, egui::Color32::WHITE);
             }
-
-            // 没在播的时候给个提示：一块居中的卡片，比一行干巴巴的文字好认
-            if !st.audio_only && st.video.is_none() && st.duration <= 0.0 && !is_live {
-                hint_card(
-                    ui.painter(),
-                    available,
-                    "拖入视频开始播放",
-                    "或点右上角「新建转录…」交给本机管线",
-                );
-            }
         });
-
-    // ---- 右下角提示 ----
-    if let Some(msg) = &st.toast {
-        // 用 Area 固定贴在右下角（Popup 在 0.38 里构造太啰嗦，这里没必要）
-        let screen = ui.ctx().content_rect();
-        let size = egui::vec2(280.0, 42.0);
-        let rect = egui::Rect::from_min_size(
-            egui::pos2(screen.max.x - size.x - 16.0, screen.max.y - size.y - 16.0),
-            size,
-        );
-        egui::Area::new(egui::Id::unique("toast"))
-            .fixed_pos(rect.min)
-            .order(egui::Order::Tooltip)
-            .show(ui.ctx(), |ui| {
-                theme::card()
-                    .shadow(egui::epaint::Shadow {
-                        offset: [0, 6],
-                        blur: 18,
-                        spread: 0,
-                        color: Color32::from_black_alpha(140),
-                    })
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (mark, _) = ui
-                                .allocate_exact_size(egui::vec2(3.0, 16.0), egui::Sense::hover());
-                            ui.painter().rect_filled(mark, CornerRadius::same(2), ACCENT);
-                            ui.label(RichText::new(msg).size(12.0).color(TEXT));
-                        });
-                    });
-            });
-    }
-
-    // 视频区的矩形（点坐标）交给 main 去换算成像素、挪 mpv 的子窗口
-    //
-    // 顺序保证中央面板拿到的矩形已经扣掉了顶栏/底栏/侧栏，
-    // 所以这里不用再手动减控制栏高度。
-    (actions, video_rect_points, subtitle_rect)
+    video_rect_points
 }
 
-/// 在可用区域内按宽高比居中 fit，不裁剪、不拉伸。
+/// 喇叭按钮：自绘图标。
+///
+/// 为什么不用字符：中文系统字体（simhei）里没有 `🔊/🔇` 的字形，emoji 会渲染成方块，
+/// 项目里其他图标（▶/⏸）也都是同样的原因改用汉字。这里干脆用 painter 画，
+/// 保证任何机器上形状一致，也不受字号影响。
+fn speaker_button(ui: &mut egui::Ui, muted: bool) -> egui::Response {
+    let size = egui::vec2(26.0, 28.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let c = rect.center();
+    let p = ui.painter();
+
+    if resp.hovered() {
+        p.rect_filled(rect, CornerRadius::same(theme::R_CTRL), theme::SURFACE);
+    }
+    let fg = if muted {
+        theme::TEXT_FAINT
+    } else if resp.hovered() {
+        theme::TEXT
+    } else {
+        theme::TEXT_DIM
+    };
+
+    // 喇叭 = 一个小矩形（体）+ 一个梯形（锥），同色填充看起来是一体的
+    p.rect_filled(
+        egui::Rect::from_min_max(
+            egui::pos2(c.x - 8.5, c.y - 3.0),
+            egui::pos2(c.x - 4.0, c.y + 3.0),
+        ),
+        CornerRadius::same(1),
+        fg,
+    );
+    p.add(egui::Shape::convex_polygon(
+        vec![
+            egui::pos2(c.x - 4.0, c.y - 3.0),
+            egui::pos2(c.x - 4.0, c.y + 3.0),
+            egui::pos2(c.x + 1.5, c.y + 7.5),
+            egui::pos2(c.x + 1.5, c.y - 7.5),
+        ],
+        fg,
+        Stroke::NONE,
+    ));
+
+    if muted {
+        // 一道斜杠表示关掉；比画小叉更不容易被误读成别的按钮
+        p.line_segment(
+            [
+                egui::pos2(c.x - 10.0, c.y + 8.0),
+                egui::pos2(c.x + 9.5, c.y - 8.0),
+            ],
+            Stroke::new(1.6, theme::DANGER),
+        );
+        return resp;
+    }
+
+    // 两道声波：以锥口为圆心按角度采样连成弧，采样密一点弧线才不会显成点点
+    for radius in [4.6_f32, 7.6] {
+        let mut pts = Vec::new();
+        for step in 0..=12 {
+            let angle = (-50.0 + 100.0 * step as f32 / 12.0).to_radians();
+            pts.push(egui::pos2(
+                c.x + 1.5 + radius * angle.cos(),
+                c.y + radius * angle.sin(),
+            ));
+        }
+        p.add(egui::Shape::line(pts, Stroke::new(1.4, fg)));
+    }
+    resp
+}
+
+/// 控制栏的播放 / 暂停：强调色圆角块 + 白色图形，不带文字。
+///
+/// 为什么画而不是写字符：中文系统字体的回退链里没有 `▶`/`⏸`，
+/// 直接放字符会变成豆腐块或者被别的字体替换成大小不一致的图标。
+fn play_button(ui: &mut egui::Ui, paused: bool) -> egui::Response {
+    let size = egui::vec2(44.0, 28.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let c = rect.center();
+    let p = ui.painter();
+    let down = resp.is_pointer_button_down_on();
+    p.rect_filled(
+        rect,
+        CornerRadius::same(theme::R_CTRL),
+        if down { theme::ACCENT_DEEP } else { theme::ACCENT },
+    );
+    if resp.hovered() && !down {
+        // 只提亮一点点：整块变白会看不出这是主按钮
+        p.rect_filled(
+            rect,
+            CornerRadius::same(theme::R_CTRL),
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+        );
+    }
+    let fg = theme::TEXT;
+    if paused {
+        // ▶：底边 11、高 13，重心往右挪 1px 才看着居中
+        p.add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(c.x - 4.5, c.y - 6.5),
+                egui::pos2(c.x - 4.5, c.y + 6.5),
+                egui::pos2(c.x + 6.5, c.y),
+            ],
+            fg,
+            Stroke::NONE,
+        ));
+    } else {
+        // ⏸：两条 3px 竖线，间距 6px
+        for dx in [-3.0_f32, 3.0] {
+            p.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(c.x + dx - 1.5, c.y - 6.5),
+                    egui::pos2(c.x + dx + 1.5, c.y + 6.5),
+                ),
+                CornerRadius::same(1),
+                fg,
+            );
+        }
+    }
+    resp
+}
+
+/// 自绘标题栏按钮的图标种类。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WinIcon {
+    /// 设置（三条横线：最通用的「菜单」符号，比齿轮好认也好画）
+    Menu,
+    Min,
+    Max,
+    /// 已最大化时的「还原」
+    Restore,
+    /// 进入全屏（四角朝外）
+    Full,
+    /// 退出全屏（四角朝内）
+    ExitFull,
+    /// 关闭
+    Close,
+}
+
+/// 顶栏品牌名：逐个字母摆放，但**按墨迹边缘算间隙**。
+///
+/// 比例字体里 b / P / l 的字形宽窄不同、两侧留白也各算各的，整串交给 egui
+/// 排版时肉眼看到的就是「字距忽紧忽松」。这里拿字体真实的 ink 范围（x_min /
+/// x_max），让相邻字母的墨迹之间永远隔同样的 `gap`，间隙才是均匀的。
+///
+/// 拿不到字体度量时退回「等距网格」：每个字母占同样宽的格子并居中。
+fn brand_name(ui: &mut egui::Ui, text: &str, size: f32, color: egui::Color32) {    let font = egui::FontId::new(size, crate::fonts::brand_family());
+    let galleys: Vec<_> = text
+        .chars()
+        .map(|c| {
+            ui.painter()
+                .layout_no_wrap(c.to_string(), font.clone(), color)
+        })
+        .collect();
+    let gap = (size * 0.11).max(1.0);
+    let line_h = size + 2.0;
+
+    // 每个字符的墨迹左右边界（已换算成点）；拿不到字体就 None
+    let ink: Option<Vec<(f32, f32)>> = crate::fonts::brand_face_bytes()
+        .or_else(crate::fonts::default_proportional_face)
+        .and_then(|bytes| {
+            let face = ttf_parser::Face::parse(bytes, 0).ok()?;
+            let s = size / face.units_per_em() as f32;
+            let mut v = Vec::with_capacity(text.chars().count());
+            for c in text.chars() {
+                let bb = face.glyph_bounding_box(face.glyph_index(c)?)?;
+                v.push((bb.x_min as f32 * s, bb.x_max as f32 * s));
+            }
+            Some(v)
+        });
+
+    if let Some(ink) = ink {
+        let total = ink.iter().map(|(l, r)| r - l).sum::<f32>()
+            + gap * galleys.len().saturating_sub(1) as f32;
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(total.ceil() + 1.0, line_h), egui::Sense::hover());
+        let mut x = rect.left();
+        for (i, g) in galleys.iter().enumerate() {
+            // 让这个字母的墨迹左缘正好落在 x 上：笔位往左退掉自身的 x_min
+            let pen = x - ink[i].0;
+            let by = rect.center().y - g.size().y * 0.5;
+            ui.painter().galley(egui::pos2(pen, by), g.clone(), color);
+            x += (ink[i].1 - ink[i].0) + gap;
+        }
+    } else {
+        // 没有度量：所有字母放进等宽格子居中，至少看上去是一列排开的
+        let step = galleys.iter().map(|g| g.size().x).fold(0.0f32, f32::max) + gap;
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(step * galleys.len() as f32, line_h),
+            egui::Sense::hover(),
+        );
+        for (i, g) in galleys.iter().enumerate() {
+            let w = g.size().x;
+            let cx = rect.left() + step * i as f32 + (step - gap - w) * 0.5;
+            let by = rect.center().y - g.size().y * 0.5;
+            ui.painter().galley(egui::pos2(cx, by), g.clone(), color);
+        }
+    }
+}
+
+/// 一个窗口按钮：40 × TOPBAR_H，关闭 46 —— 和 Windows 11 标题栏按钮同尺寸，
+/// 用户不用重新学位置；悬停只换底色，没有动效。
+fn window_button(ui: &mut egui::Ui, icon: WinIcon, on: bool, hint: &str) -> egui::Response {
+    let w = if icon == WinIcon::Close { 46.0 } else { 40.0 };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, TOPBAR_H), egui::Sense::click());
+    let hot = resp.hovered();
+    let bg = if icon == WinIcon::Close && hot {
+        Color32::from_rgb(196, 43, 28)
+    } else if on {
+        ACCENT_DEEP
+    } else if hot {
+        SURFACE
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
+    }
+    let color = if on || (icon == WinIcon::Close && hot) {
+        Color32::WHITE
+    } else if hot {
+        TEXT
+    } else {
+        TEXT_DIM
+    };
+    paint_win_icon(ui.painter(), rect.center(), icon, color);
+    resp.on_hover_text(hint)
+}
+
+/// 图标只用 1 点线画，和系统标题栏一样轻；每枚都控制在 12 × 12 点以内。
+fn paint_win_icon(p: &egui::Painter, c: egui::Pos2, icon: WinIcon, color: Color32) {
+    let s = Stroke::new(1.0, color);
+    let at = |dx: f32, dy: f32| egui::pos2(c.x + dx, c.y + dy);
+    let seg = |a: egui::Pos2, b: egui::Pos2| p.line_segment([a, b], s);
+    match icon {
+        WinIcon::Min => {
+            seg(at(-5.0, 0.0), at(5.0, 0.0));
+        }
+        WinIcon::Max | WinIcon::Restore => {
+            p.rect_stroke(
+                egui::Rect::from_center_size(c, egui::vec2(10.0, 10.0)),
+                CornerRadius::ZERO,
+                s,
+                egui::StrokeKind::Inside,
+            );
+        }
+        WinIcon::Close => {
+            seg(at(-5.0, -5.0), at(5.0, 5.0));
+            seg(at(-5.0, 5.0), at(5.0, -5.0));
+        }
+        WinIcon::Menu => {
+            // 三条等宽短线：设置菜单的通用符号，任何字号下都清楚
+            for dy in [-4.5_f32, 0.0, 4.5] {
+                seg(at(-7.0, dy), at(7.0, dy));
+            }
+        }
+        WinIcon::Full => {
+            seg(at(-6.0, -6.0), at(-6.0, -2.0));
+            seg(at(-6.0, -6.0), at(-2.0, -6.0));
+            seg(at(6.0, -6.0), at(6.0, -2.0));
+            seg(at(6.0, -6.0), at(2.0, -6.0));
+            seg(at(-6.0, 6.0), at(-6.0, 2.0));
+            seg(at(-6.0, 6.0), at(-2.0, 6.0));
+            seg(at(6.0, 6.0), at(6.0, 2.0));
+            seg(at(6.0, 6.0), at(2.0, 6.0));
+        }
+        WinIcon::ExitFull => {
+            // 拐点在内侧：视觉上「往里收」
+            seg(at(-6.0, -2.0), at(-2.0, -2.0));
+            seg(at(-2.0, -2.0), at(-2.0, -6.0));
+            seg(at(6.0, -2.0), at(2.0, -2.0));
+            seg(at(2.0, -2.0), at(2.0, -6.0));
+            seg(at(-6.0, 2.0), at(-2.0, 2.0));
+            seg(at(-2.0, 2.0), at(-2.0, 6.0));
+            seg(at(6.0, 2.0), at(2.0, 2.0));
+            seg(at(2.0, 2.0), at(2.0, 6.0));
+        }
+    }
+}
+
+/// 无边框窗口的 8 个拖边抓取区（4 边 + 4 角），4 点厚。
+///
+/// 只是不可见的交互条：放在 Foreground 层，压在视频、字幕表、设置弹层之上；
+/// 最大化时不挂，否则整窗都在拖边。
+fn window_resize_edges(ctx: &egui::Context) {
+    let maxed = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
+    if maxed {
+        return;
+    }
+    let screen = ctx.content_rect();
+    let t = 4.0;
+    let br = screen.right_bottom();
+    let (l, r, tp, bt) = (screen.left(), br.x, screen.top(), br.y);
+    use egui::ResizeDirection as D;
+    let spots: [(D, egui::Rect, egui::CursorIcon); 8] = [
+        (
+            D::North,
+            egui::Rect::from_min_max(egui::pos2(l + t, tp), egui::pos2(r - t, tp + t)),
+            egui::CursorIcon::ResizeNorth,
+        ),
+        (
+            D::South,
+            egui::Rect::from_min_max(egui::pos2(l + t, bt - t), egui::pos2(r - t, bt)),
+            egui::CursorIcon::ResizeSouth,
+        ),
+        (
+            D::West,
+            egui::Rect::from_min_max(egui::pos2(l, tp + t), egui::pos2(l + t, bt - t)),
+            egui::CursorIcon::ResizeWest,
+        ),
+        (
+            D::East,
+            egui::Rect::from_min_max(egui::pos2(r - t, tp + t), egui::pos2(r, bt - t)),
+            egui::CursorIcon::ResizeEast,
+        ),
+        (
+            D::NorthWest,
+            egui::Rect::from_min_max(egui::pos2(l, tp), egui::pos2(l + t, tp + t)),
+            egui::CursorIcon::ResizeNorthWest,
+        ),
+        (
+            D::NorthEast,
+            egui::Rect::from_min_max(egui::pos2(r - t, tp), egui::pos2(r, tp + t)),
+            egui::CursorIcon::ResizeNorthEast,
+        ),
+        (
+            D::SouthWest,
+            egui::Rect::from_min_max(egui::pos2(l, bt - t), egui::pos2(l + t, bt)),
+            egui::CursorIcon::ResizeSouthWest,
+        ),
+        (
+            D::SouthEast,
+            egui::Rect::from_min_max(egui::pos2(r - t, bt - t), egui::pos2(r, bt)),
+            egui::CursorIcon::ResizeSouthEast,
+        ),
+    ];
+    egui::Area::new(egui::Id::unique("resize_edges"))
+        .fixed_pos(screen.min)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            for (i, (dir, rect, icon)) in spots.iter().enumerate() {
+                let resp = ui.interact(
+                    *rect,
+                    egui::Id::unique("resize_edge").with(i),
+                    egui::Sense::drag(),
+                );
+                if resp.hovered() {
+                    ctx.set_cursor_icon(*icon);
+                }
+                if resp.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(*dir));
+                }
+            }
+        });
+}
+
+/// 队列用扩展名分「视频 / 音频」两页：同一份列表，只是视图过滤。
+///
+/// 不按 mpv 的探测结果分：探测要等文件打开，列表刚加进来时还没结果，
+/// 会出现「先出现在视频页、播一下跳到音频页」的闪动。
+fn is_audio_name(name: &str) -> bool {
+    let ext = std::path::Path::new(name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "mp3" | "wav" | "m4a" | "aac" | "flac" | "ogg" | "opus" | "wma" | "aif" | "aiff"
+            | "ape" | "amr"
+    )
+}
+
+/// 视频或音频队列的一页。`audio` 只决定过滤哪一半，操作都作用在原下标上。
+fn media_list(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>, audio: bool) {
+    let shown: usize;
+    let indices: Vec<usize> = st
+        .playlist
+        .iter()
+        .enumerate()
+        .filter(|(_, (name, _))| is_audio_name(name) == audio)
+        .map(|(i, _)| i)
+        .collect();
+    shown = indices.len();
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        for (group_pos, &i) in indices.iter().enumerate() {
+            let (name, is_cur) = &st.playlist[i];
+            egui::Frame::new()
+                .fill(if *is_cur { ROW_CUR } else { SURFACE })
+                .stroke(Stroke::new(1.0, if *is_cur { ACCENT } else { BORDER }))
+                .corner_radius(CornerRadius::same(theme::R_CTRL))
+                .inner_margin(egui::Margin::symmetric(7, 5))
+                .show(ui, |ui| {
+                    let text = if *is_cur {
+                        RichText::new(name).size(12.0).color(ACCENT).strong()
+                    } else {
+                        RichText::new(name).size(12.0).color(TEXT)
+                    };
+                    if ui
+                        .add_sized([ui.available_width(), 22.0], egui::Button::new(text))
+                        .on_hover_text(name)
+                        .clicked()
+                    {
+                        actions.push(UiAction::PlayIndex(i));
+                    }
+                    if let Some(sub) = st.playlist_subs.get(i).and_then(|s| s.as_ref()) {
+                        let subname = std::path::Path::new(sub)
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy();
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("字幕：{subname}"))
+                                    .color(TEXT_DIM)
+                                    .size(10.0),
+                            )
+                            .truncate(),
+                        );
+                    }
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        let up = ui.add_enabled(group_pos > 0, theme::ghost_button("↑"));
+                        if up.on_hover_text(crate::i18n::tr("上移")).clicked() {
+                            actions.push(UiAction::MovePlaylist {
+                                from: i,
+                                to: indices[group_pos - 1],
+                            });
+                        }
+                        let down =
+                            ui.add_enabled(group_pos + 1 < indices.len(), theme::ghost_button("↓"));
+                        if down.on_hover_text(crate::i18n::tr("下移")).clicked() {
+                            actions.push(UiAction::MovePlaylist {
+                                from: i,
+                                to: indices[group_pos + 1],
+                            });
+                        }
+                        if ui
+                            .add(theme::ghost_button(crate::i18n::tr("转录")))
+                            .on_hover_text("直接用这个本机文件新建转录任务（不复制、不上传）")
+                            .clicked()
+                        {
+                            if let Some(path) = st.playlist_paths.get(i) {
+                                actions.push(UiAction::TranscribePath(path.clone()));
+                            }
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(theme::ghost_button(crate::i18n::tr("移除")))
+                                .on_hover_text("从列表移除（不删除磁盘文件，也不停止播放）")
+                                .clicked()
+                            {
+                                actions.push(UiAction::RemovePlaylist(i));
+                            }
+                        });
+                    });
+                });
+            ui.add_space(5.0);
+        }
+    });
+    if shown == 0 {
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(if audio {
+                "队列里还没有音频文件\n点「添加」选 mp3 / wav / m4a 等"
+            } else {
+                "队列里还没有视频文件\n点「添加」选视频"
+            })
+            .size(11.0)
+            .color(TEXT_FAINT),
+        );
+    }
+}
+
+/// 直播列表：一行一场直播，左边状态点、中间名字、右边「自动/录制中」。
+///
+/// 左键点行 = 打开这场直播；右键 = 「开始/停止录制、删除」菜单（浮窗由 main 画，
+/// 因为菜单只要伸出侧栏就会压到画面，而画面是 mpv 的子窗口，egui 画的会被吞掉）。
+fn live_list(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>) {
+    // 列表顶部一个「＋」：点开的是**独立的「添加直播」弹窗**（原生窗口，
+    // 浮在画面之上），不再像以前那样在播放器里展开一条地址栏。
+    ui.horizontal(|ui| {
+        let btn = egui::Button::new(RichText::new("＋").size(15.0).color(TEXT))
+            .fill(SURFACE)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(CornerRadius::same(theme::R_CTRL));
+        if ui
+            .add_sized([26.0, 26.0], btn)
+            .on_hover_text("添加直播地址")
+            .clicked()
+        {
+            actions.push(UiAction::LiveOpen);
+        }
+        ui.label(RichText::new("添加直播").size(11.0).color(TEXT_FAINT));
+    });
+    ui.add_space(6.0);
+    if st.live_entries.is_empty() {
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new("还没有直播\n点上面的 ＋ 加一个直播间地址")
+                .size(11.0)
+                .color(TEXT_FAINT),
+        );
+        return;
+    }
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        let width = ui.available_width();
+        for (i, e) in st.live_entries.iter().enumerate() {
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::vec2(width, 32.0), egui::Sense::click());
+            if !ui.is_rect_visible(rect) {
+                continue;
+            }
+            let hovered = resp.hovered();
+            let p = ui.painter();
+            p.rect_filled(
+                rect,
+                CornerRadius::same(theme::R_CTRL),
+                if hovered { ROW_HIT } else { SURFACE },
+            );
+
+            // 状态点：绿=在播、灰=明确没在播/还没探过、黄=探不通（网络/解析失败）。
+            // 注意「没在播」后端也会带一句原因，那是正常状态，不能画成黄。
+            let dot = match (e.live, e.note.is_empty()) {
+                (Some(true), _) => OK,
+                (Some(false), _) => TEXT_FAINT,
+                (_, false) => WARN,
+                _ => TEXT_FAINT,
+            };
+            p.circle_filled(
+                egui::pos2(rect.left() + 9.0, rect.center().y),
+                3.0,
+                dot,
+            );
+
+            // 名字优先；没解析到名字就显示地址（去掉协议头，省地方）
+            let shown = if e.name.is_empty() {
+                e.url
+                    .trim_start_matches("https://")
+                    .trim_start_matches("http://")
+                    .to_string()
+            } else {
+                e.name.clone()
+            };
+            // 名字可能很长（房间标题），裁到右侧标签之前，别糊到「自动」上面
+            let text_clip = egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 20.0, rect.top()),
+                egui::pos2(rect.right() - 40.0, rect.bottom()),
+            );
+            p.with_clip_rect(text_clip).text(
+                egui::pos2(rect.left() + 20.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                &shown,
+                FontId::proportional(11.5),
+                TEXT,
+            );
+
+            // 右侧小字：录制中优先（红），否则只是「自动」开着（灰）
+            let (tag, color) = if e.recording {
+                ("录制中", DANGER)
+            } else if e.auto_record {
+                ("自动", TEXT_DIM)
+            } else {
+                ("", TEXT_FAINT)
+            };
+            if !tag.is_empty() {
+                p.text(
+                    egui::pos2(rect.right() - 8.0, rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    tag,
+                    FontId::proportional(10.5),
+                    color,
+                );
+            }
+
+            let resp = if e.note.is_empty() {
+                resp.on_hover_text(e.url.as_str())
+            } else {
+                resp.on_hover_text(format!("{}\n{}", e.url, e.note))
+            };
+            if resp.clicked() {
+                actions.push(UiAction::PlayLive(e.url.clone()));
+            }
+            if resp.secondary_clicked() {
+                actions.push(UiAction::LiveMenu {
+                    index: i,
+                    at: resp
+                        .interact_pointer_pos()
+                        .unwrap_or_else(|| rect.center()),
+                });
+            }
+            ui.add_space(2.0);
+        }
+    });
+}
+
 fn fit_aspect(area: egui::Rect, aspect: f32) -> egui::Rect {
     let area_size = area.size();
     if area_size.x <= 0.0 || area_size.y <= 0.0 || !aspect.is_finite() || aspect <= 0.0 {
@@ -807,7 +1378,7 @@ fn audio_stage(ui: &egui::Ui, rect: egui::Rect, st: &UiState) {
     let pad = egui::vec2(9.0, 3.0);
     let tag_rect =
         egui::Rect::from_min_size(rect.min + egui::vec2(14.0, 12.0), gal.size() + pad * 2.0);
-    p.rect_filled(tag_rect, CornerRadius::same(9), theme::SURFACE);
+    p.rect_filled(tag_rect, CornerRadius::same(theme::R_CARD), theme::SURFACE);
     p.galley(tag_rect.min + pad, gal, TEXT_DIM);
 
     let main_size = (rect.height() * 0.052).clamp(18.0, 44.0);
@@ -861,12 +1432,25 @@ fn audio_stage(ui: &egui::Ui, rect: egui::Rect, st: &UiState) {
 ///
 /// 空视频区和纯音频共用同一套样式，省得两处各调一遍圆角描边。
 fn hint_card(p: &egui::Painter, rect: egui::Rect, title: &str, sub: &str) {
+    hint_card_text(p, rect, title, sub, None);
+}
+
+/// 带第三行小字（快捷键、补充说明）的空状态卡。
+/// 三行时卡片加高 14px，避免文字贴着圆角。
+fn hint_card_text(
+    p: &egui::Painter,
+    rect: egui::Rect,
+    title: &str,
+    sub: &str,
+    hint: Option<&str>,
+) {
     let w = (rect.width() - 48.0).clamp(200.0, 380.0);
-    let card = egui::Rect::from_center_size(rect.center(), egui::vec2(w, 96.0));
-    p.rect_filled(card, CornerRadius::same(10), theme::SURFACE);
+    let h = if hint.is_some() { 110.0 } else { 96.0 };
+    let card = egui::Rect::from_center_size(rect.center(), egui::vec2(w, h));
+    p.rect_filled(card, CornerRadius::same(theme::R_WIN), theme::SURFACE);
     p.rect_stroke(
         card,
-        CornerRadius::same(10),
+        CornerRadius::same(theme::R_WIN),
         Stroke::new(1.0, BORDER),
         egui::StrokeKind::Inside,
     );
@@ -874,45 +1458,95 @@ fn hint_card(p: &egui::Painter, rect: egui::Rect, title: &str, sub: &str) {
     p.rect_filled(
         egui::Rect::from_min_size(
             card.left_top() + egui::vec2(0.0, 20.0),
-            egui::vec2(3.0, 56.0),
+            egui::vec2(3.0, if hint.is_some() { 62.0 } else { 56.0 }),
         ),
-        CornerRadius::same(2),
+        CornerRadius::same(theme::R_TINY),
         ACCENT,
     );
+    // 两行版沿用原来的间距；三行版把标题抬高、sub 居中、hint 落在下面
+    let (dy_title, dy_sub, dy_hint) = if hint.is_some() {
+        (-24.0, 0.0, 24.0)
+    } else {
+        (-12.0, 14.0, 0.0)
+    };
     p.text(
-        card.center() - egui::vec2(0.0, 12.0),
+        card.center() + egui::vec2(0.0, dy_title),
         egui::Align2::CENTER_CENTER,
         title,
         FontId::proportional(16.0),
         TEXT,
     );
     p.text(
-        card.center() + egui::vec2(0.0, 14.0),
+        card.center() + egui::vec2(0.0, dy_sub),
         egui::Align2::CENTER_CENTER,
         sub,
         FontId::proportional(12.0),
         TEXT_DIM,
     );
+    if let Some(ht) = hint {
+        p.text(
+            card.center() + egui::vec2(0.0, dy_hint),
+            egui::Align2::CENTER_CENTER,
+            ht,
+            FontId::proportional(10.5),
+            TEXT_FAINT,
+        );
+    }
 }
 
-/// 进度条上点一下，该选中哪一句。
+/// 空画面（还没打开任何媒体）：logo 在中央，提示卡跟在下面，整组垂直居中。
+/// 窗口矮的时候先缩 logo，实在放不下就只留提示卡。
+fn empty_stage(
+    p: &egui::Painter,
+    rect: egui::Rect,
+    logo: Option<egui::TextureId>,
+    title: &str,
+    sub: &str,
+    hint: Option<&str>,
+) {
+    let card_h: f32 = if hint.is_some() { 110.0 } else { 96.0 };
+    const GAP: f32 = 26.0;
+    let logo_side = 128.0f32.min(rect.height() - card_h - GAP - 24.0);
+    let show_logo = logo.is_some() && logo_side >= 48.0;
+    let total = if show_logo {
+        logo_side + GAP + card_h
+    } else {
+        card_h
+    };
+    let top = rect.center().y - total / 2.0;
+    if let (Some(tex), true) = (logo, show_logo) {
+        let logo_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.center().x, top + logo_side / 2.0),
+            egui::vec2(logo_side, logo_side),
+        );
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        p.image(tex, logo_rect, uv, egui::Color32::WHITE);
+    }
+    let card_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.center().x, top + total - card_h / 2.0),
+        rect.size(),
+    );
+    hint_card_text(p, card_rect, title, sub, hint);
+}
+
+/// 拖/点时间轴时的「磁性吸附」：只吸块的首尾两条边。
 ///
-/// 点在色块里就选那一块；点在两句之间的空隙里，选最近的一句。
-/// 必须先找命中区间再退回最近边——只按「起点最近」会在长句中间点一下
-/// 却选中下一句（长句跨了很远，起点早跑前头去了）。
-fn pick_cue(spans: &[(f64, f64)], target: f64) -> Option<usize> {
-    let hit = spans.iter().position(|(s, e)| target >= *s && target <= *e);
-    hit.or_else(|| {
-        spans
-            .iter()
-            .enumerate()
-            .min_by(|a, b| {
-                let da = (a.1 .0 - target).abs().min((a.1 .1 - target).abs());
-                let db = (b.1 .0 - target).abs().min((b.1 .1 - target).abs());
-                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .map(|(i, _)| i)
-    })
+/// 只在 `tol`（按像素换算成秒，6px 左右）以内才吸，其它位置原样返回——
+/// 这样指针在块的中段、在两句之间的空隙里都能自由停住，不会被整块吞掉。
+/// 以前点时间轴会 `pick_cue` 选最近一句并跳到句首，观感就是「指针被吸到块上」。
+fn snap_to_cue_edge(t: f64, spans: &[(f64, f64)], tol: f64) -> f64 {
+    let mut best = t;
+    let mut best_d = tol;
+    for (s, e) in spans {
+        for edge in [*s, *e] {
+            let d = (edge - t).abs();
+            if d < best_d {
+                best_d = d;
+                best = edge;
+            }
+        }
+    }
+    best
 }
 
 /// 进度条（带字幕区间）。
@@ -932,7 +1566,7 @@ fn progress_bar(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>) {
     if st.live_title.is_some() {
         let (rect, _) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), if st.edit_mode == SubtitleEditMode::Timeline {
-                30.0
+                TIMELINE_ROW_H
             } else {
                 20.0
             }),
@@ -950,92 +1584,375 @@ fn progress_bar(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>) {
     }
 
     let timeline = st.edit_mode == SubtitleEditMode::Timeline;
-    let row_h = if timeline { 30.0 } else { 20.0 };
+    // 方案 2：16px 刻度带 + 一整条块轨，块能拖
+    let row_h = if timeline { TIMELINE_ROW_H } else { 20.0 };
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), row_h),
         egui::Sense::click_and_drag(),
     );
     let dur = if st.duration > 0.0 { st.duration } else { 1.0 };
-    let frac = (st.position / dur).clamp(0.0, 1.0) as f32;
+
+    // 可见窗口：没放大时 span 就是全片（老行为），放大后只显示一段。
+    // 缩放/平移的夹紧放在 main，这里只负责「怎么摆」。
+    let view_span = if timeline {
+        let want = st.timeline_view.1;
+        if want <= 0.0 || want > dur {
+            dur
+        } else {
+            want
+        }
+    } else {
+        dur
+    };
+    let view_start = if view_span >= dur {
+        0.0
+    } else {
+        st.timeline_view.0.clamp(0.0, dur - view_span)
+    };
     let active = response.hovered() || response.dragged();
 
     let rail_h = if timeline {
-        if active { 16.0 } else { 14.0 }
+        // 时间轴那一整块就是轨道：块轨要有厚度，才拖得动
+        TIMELINE_BLOCK_H
     } else if active {
         8.0
     } else {
         6.0
     };
-    let rail = egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), rail_h));
+    let rail = if timeline {
+        egui::Rect::from_min_size(
+            egui::pos2(rect.left(), rect.top() + TIMELINE_TICKS_H),
+            egui::vec2(rect.width(), rail_h),
+        )
+    } else {
+        egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), rail_h))
+    };
     let round = CornerRadius::same((rail_h / 2.0) as u8);
     let painter = ui.painter().clone();
 
-    painter.rect_filled(rail, round, theme::RAIL);
+    // 时间轴底色用近乎纯黑的 BG：波形要在它上面才看得清，
+    // 普通进度条仍用亮一点的 RAIL（细条上不需要层次）。
+    painter.rect_filled(rail, round, if timeline { theme::BG } else { theme::RAIL });
 
-    // 已播部分先铺：后面画的字幕块要压在它上面，否则整片蓝底把块吃掉了
-    if frac > 0.0 {
+    // ---- 波形：直接铺在时间轴轨上当背景 ----
+    // 数据是后端算的峰值（每 20ms 一个 min/max，见 app/waveform.py），
+    // 这里按「可见窗口 → 像素列」重新聚合，所以放大到 1 秒也能看出波包，
+    // 而不是一张贴上去、一缩放就糊的图。
+    // 字幕块是半透明的（见下面 1819 附近），波形从块底下透出来，
+    // 于是「这句在哪一段声音上」一眼能对上，也不额外占高度。
+    if timeline {
+        if let Some(w) = &st.waveform {
+            if !w.is_empty() {
+                let wave = egui::Rect::from_min_max(
+                    egui::pos2(rail.left(), rail.top() + 2.0),
+                    egui::pos2(rail.right(), rail.bottom() - 2.0),
+                );
+                let wpx = wave.width().max(1.0) as usize;
+                let half = (wave.height() * 0.5 - 1.0).max(1.0);
+                let mid = wave.center().y;
+                for i in 0..wpx {
+                    let t0 = view_start + i as f64 / wpx as f64 * view_span;
+                    let t1 = view_start + (i + 1) as f64 / wpx as f64 * view_span;
+                    let (lo, hi) = w.range(t0, t1);
+                    let x = wave.left() + i as f32;
+                    let y_a = mid - (hi * half).clamp(-half, half);
+                    let y_b = mid - (lo * half).clamp(-half, half);
+                    let y0 = y_a.min(y_b);
+                    let y1 = y_a.max(y_b).max(y0 + 1.0);
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(egui::pos2(x, y0), egui::pos2(x + 1.0, y1)),
+                        CornerRadius::ZERO,
+                        theme::WAVE,
+                    );
+                }
+            }
+        }
+    }
+
+    // 时间 → 轨上 x。缩放/平移只改这一个映射，其它绘制照旧。
+    let x_of = |t: f64| rail.left() + ((t - view_start) / view_span) as f32 * rail.width();
+    // 播放头落在窗口外时钉在端点上：至少还看得出「它跑到视野外面了」
+    let played_to = st.position.clamp(view_start, view_start + view_span);
+
+    // 已播部分先铺：后面画的字幕块要压在它上面，否则整片蓝底把块吃掉了。
+    //
+    // 时间轴模式（方案 2）**不铺这块**：蓝底一铺，播放过的区域所有块都糊成
+    // 一片蓝，根本看不出那里有几句、边界在哪。时间轴上播放位置只由播放头
+    // （2px 竖线）表达。
+    if played_to > view_start && !timeline {
         let played = egui::Rect::from_min_max(
             rail.left_top(),
-            egui::pos2(rail.left() + rail.width() * frac, rail.bottom()),
+            egui::pos2(x_of(played_to), rail.bottom()),
         );
         painter.rect_filled(played, round, ACCENT_DEEP);
     }
 
+    // 放大之后才画刻度：全片时所有标签会糊成一条黑
+    if timeline && view_span < dur * 0.999 {
+        paint_time_ticks(&painter, rect, rail, view_start, view_span, x_of);
+    }
+
+    // 拖时间轴时指针要跟手：preview seek 有 120ms 节流，mpv 还会落到最近的
+    // 关键帧上，光用 `st.position` 画指针会长时间钉在旧位置，看着就像被吸在
+    // 某一块上。拖动期间直接拿鼠标位置画（并按块的首尾轻微吸附）。
+    // 拖的是字幕块时不跟手——那会儿播放位置压根不该动。
+    let snap_tol = 6.0 / rail.width().max(1.0) as f64 * view_span;
+
     // 每句字幕一个区间色块：起点到终点。
     //
     // 用区间而不是「起点一根刻度」：校对时真正要看的是「这句多长、两句之间
-    // 空了多久、哪里扎堆」，一根刻度只能告诉你「这里有句」，答不了这些。
-    // 一部长片几百句，块会细到 1–2px：那就保证至少 1px，靠色差而不是留缝
-    // 区分相邻块——留缝会把 1px 的块直接切没。
+    // 空了多久、哪里扎堆」。块会细到 1–2px 时保证至少 1px，靠色差区分相邻块。
     //
-    // 配色只分两档：已播/未播。没做「改过/没改过」是因为块太窄，
-    // 再多一档颜色就真分不出来了。
-    for (start, end) in &st.cue_spans {
-        let x0 = rail.left() + rail.width() * (*start as f32 / dur as f32);
-        let x1 = rail.left() + rail.width() * (*end as f32 / dur as f32);
+    // 方案 2 里这些块可以直接拖：拖块中间 = 整体平移，拖左右 7px 边缘 = 改
+    // 起点/终点。拖动只发绝对值（`SetCueSpan`），夹紧全交给 table——
+    // 这样每帧重算目标，不会像「累积 delta」那样越拖越快。
+    let drag_id = cue_drag_id(ui);
+    // 当前的指针位置（每帧都要重读）。`interact_pointer_pos()` 是「按下那一刻」
+    // 的位置，拿它算拖动位移会恒等于 0——块按住了不动就是这么来的。
+    let press_pos = ui
+        .ctx()
+        .input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()));
+    // 指向的位置（块 hover / 光标形状都靠它判断，块自己没有 widget 了）
+    let hover_pos = ui.ctx().input(|i| i.pointer.hover_pos());
+    // 主键是否真的按着。egui 的 `dragged()` 在丢了 mouse-up 的环境里会一直
+    // 为真，所以「能不能继续跟手」「结束要不要清记录」都以这个为准。
+    let pointer_down = ui.ctx().input(|i| i.pointer.primary_down());
+    // 按下原点 + 是否已经离开原点 3px 以上。块拖动只认这两个事实，
+    // 不依赖 egui 的 drag 判定（它会把「按下与移动同帧」判成 click）。
+    let press_origin = ui.ctx().input(|i| i.pointer.press_origin());
+    let moved = match (press_origin, press_pos) {
+        (Some(a), Some(b)) => (b - a).length() > 3.0,
+        _ => false,
+    };
+    let cue_drag = ui.ctx().data(|d| d.get_temp::<(usize, u8, f64, f64, f64)>(drag_id));
+    let dragging_cue = matches!(cue_drag, Some((d, _, _, _, _)) if d != usize::MAX);
+    let drag_t: Option<f64> = if response.dragged() && !dragging_cue {
+        press_pos.map(|p| {
+            let f = ((p.x - rail.left()) / rail.width()).clamp(0.0, 1.0) as f64;
+            let raw = view_start + f * view_span;
+            if timeline {
+                snap_to_cue_edge(raw, &st.cue_spans, snap_tol)
+            } else {
+                raw
+            }
+        })
+    } else {
+        None
+    };
+    // 正在拖时间轴指针：这期间**冻结所有块的 hover 效果**。
+    // 指针划过时相邻块的命中区会互相抢 hover，而 hot 会把块补宽到 3px、
+    // 变亮、画白条——于是拖一下指针，前后几块就轮着变宽变亮，看着在闪。
+    let seek_dragging = response.dragged() || response.drag_stopped();
+    // 拖动期间冻结「当前句」高亮：preview seek 落在最近关键帧上，位置会在
+    // 句边界附近来回跳，`timeline_cue` 跟着变，就是好几块轮流亮起来在闪。
+    let sel_id = ui.make_persistent_id("timeline_seek_sel");
+    if response.drag_started() {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(sel_id, st.timeline_cue));
+    }
+    let sel_cue = if seek_dragging {
+        ui.ctx()
+            .data(|d| d.get_temp::<Option<(f64, f64)>>(sel_id))
+            .flatten()
+    } else {
+        st.timeline_cue
+    };
+    for (i, (start, end)) in st.cue_spans.iter().enumerate() {
+        let x0 = x_of(*start);
+        let x1 = x_of(*end);
         if x1 < rail.left() || x0 > rail.right() {
             continue;
         }
         let x0 = x0.max(rail.left());
         let x1 = x1.min(rail.right()).max(x0 + 1.0);
-        let past = x0 < rail.left() + rail.width() * frac;
-        painter.rect_filled(
-            egui::Rect::from_min_max(
-                egui::pos2(x0, rail.top() + 1.0),
-                egui::pos2(x1, rail.bottom() - 1.0),
-            ),
-            CornerRadius::same(1),
-            if past { theme::TICK } else { theme::RAIL_LIGHT },
+        let past = x0 < x_of(played_to);
+        let pad = if timeline { 2.0 } else { 1.0 };
+        // 右侧收 1px 当分隔缝：放大后相邻两句的块颜色本来就接近，没有缝就
+        // 连成一整条，看不出「这是一句、那是一句」。全片视图（块只有 1~2px）
+        // 不留缝，否则整条会碎成斑马线。命中区仍按完整区间算。
+        let bx1 = if timeline && x1 - x0 >= 4.0 {
+            x1 - 1.0
+        } else {
+            x1
+        };
+        let block = egui::Rect::from_min_max(
+            egui::pos2(x0, rail.top() + pad),
+            egui::pos2(bx1, rail.bottom() - pad),
         );
-    }
-
-    // 方案 2：当前这句再描一圈，和「所有句」区分开。
-    // 起点/终点采用媒体时间轴，和进度条、mpv 保持一致。
-    if let Some((start, end)) = st.timeline_cue {
-        let x0 = rail.left() + rail.width() * (start as f32 / dur as f32);
-        let x1 = rail.left() + rail.width() * (end as f32 / dur as f32);
-        if x1 > x0 {
-            let cue = egui::Rect::from_min_max(
-                egui::pos2(x0, rail.top() - 3.0),
-                egui::pos2(x1.max(x0 + 3.0), rail.bottom() + 3.0),
+        if !timeline {
+            painter.rect_filled(
+                block,
+                CornerRadius::same(1),
+                if past { theme::TICK } else { theme::RAIL_LIGHT },
             );
-            painter.rect_filled(cue, CornerRadius::same(3), ACCENT.gamma_multiply(0.35));
+            continue;
+        }
+
+        let selected = matches!(sel_cue, Some((s, e)) if (s - start).abs() < 1e-6 && (e - end).abs() < 1e-6);
+        // 命中区两侧各外扩 3px、上下各多 2px。1242 句铺满 1280px 时每块只有 1px，
+        // 不外扩就等于「鼠标根本抠不到」，看着像没这个功能。
+        // 相邻块的命中区会重叠，落到索引大（后加入）的那一块上——放大之后才点得准。
+        let hit = egui::Rect::from_min_max(
+            egui::pos2((x0 - 3.0).max(rail.left()), block.min.y - 2.0),
+            egui::pos2((x1 + 3.0).min(rail.right()).max(x0 + 6.0), block.max.y + 2.0),
+        );
+        // 块不建自己的 widget。只要在轨上再放一个可交互 widget，它就会把按下
+        // 事件从整条轨手里抢走（哪怕只声明 click）：整条 response 拿不到 press，
+        // `drag_started()` 永远不触发，块就「怎么按都拖不动」。所以命中判断全用
+        // 几何来做，手势只由整条轨这一个 widget 负责。
+        let under_pointer = hover_pos.map(|p| hit.contains(p)).unwrap_or(false);
+        // 拖指针期间只认「自己这块在被拖」，不再看 hover——否则相邻块会跟着
+        // 指针的每一像素轮流点亮、补宽，看起来就是一片闪烁。
+        let mine_in_hand = matches!(cue_drag, Some((d, _, _, _, _)) if d == i);
+        let hot = mine_in_hand || (!seek_dragging && under_pointer);
+        // 块本身可能只有 1px：抓到时补到至少 3px，才看得出抓到的是哪一句
+        let shown = egui::Rect::from_min_max(
+            block.min,
+            egui::pos2(if hot { bx1.max(x0 + 3.0) } else { bx1 }, block.max.y),
+        );
+        painter.rect_filled(
+            shown,
+            CornerRadius::same(theme::R_TINY),
+            // 时间轴上所有块同色：已播/未播不再是两种灰，否则播放过一次，
+            // 播放过的区域就变成另一种颜色，和相邻块的分界线又糊掉。
+            if hot {
+                theme::BLOCK_HOT
+            } else if selected {
+                theme::BLOCK_SEL
+            } else {
+                theme::BLOCK
+            },
+        );
+        if selected || hot {
             painter.rect_stroke(
-                cue,
-                CornerRadius::same(3),
+                shown,
+                CornerRadius::same(theme::R_TINY),
                 Stroke::new(1.0, ACCENT),
                 egui::StrokeKind::Inside,
             );
         }
+        // 宽到 20px 以上才有「两端」可言：更窄的时候只做整块平移，
+        // 否则 1px 的块永远只会被当成拖端点，整句挪不动。
+        let grabbable = x1 - x0 >= 20.0;
+        if hot {
+            let at = ui.ctx().input(|i| i.pointer.hover_pos());
+            let icon = match at {
+                Some(_) if mine_in_hand => egui::CursorIcon::Grabbing,
+                Some(p) if grabbable && (p.x - x0).abs() <= 7.0 => {
+                    egui::CursorIcon::ResizeHorizontal
+                }
+                Some(p) if grabbable && (x1 - p.x).abs() <= 7.0 => {
+                    egui::CursorIcon::ResizeHorizontal
+                }
+                Some(_) => egui::CursorIcon::Grab,
+                None => egui::CursorIcon::Grab,
+            };
+            ui.ctx().set_cursor_icon(icon);
+            // 两个端点各画一根白条：告诉用户「这里能拖」。
+            // 白条必须整体落在块内部——中心放在 x0 / x1 上会各溢出 1.5px，
+            // 正好盖到前一句尾巴和后一句开头，看起来像邻居多长出一个圆头。
+            if grabbable {
+                for gx in [block.left() + 1.5, block.right() - 1.5] {
+                    let grip = egui::Rect::from_center_size(
+                        egui::pos2(gx, block.center().y),
+                        egui::vec2(3.0, block.height() - 10.0),
+                    );
+                    painter.rect_filled(grip, CornerRadius::same(1), Color32::WHITE.gamma_multiply(0.6));
+                }
+            }
+        }
+
+        if response.clicked() && under_pointer {
+            actions.push(UiAction::EditCue(i));
+        }
+        // —— 拖动（由整条 response 统一路由，见上）——
+        // 这里**不用 egui 的 `drag_started()/dragged()`**：它们依赖 egui 自己的
+        // 「决定开始拖」时机，按下的那一帧如果和移动落在同一个事件批次里
+        // （自动化、快速甩动都是这样），那一帧就被判成 click，块永远抓不起来。
+        // 改用最原始的事实：主键按着 + 指针离按下原点超过 3px。
+        if moved && pointer_down && !dragging_cue {
+            if let Some(p) = press_origin {
+                if hit.contains(p) {
+                    let grab = view_start + ((p.x - rail.left()) / rail.width()) as f64 * view_span;
+                    // 贴边 7px 内算「拖这一端」，否则整体挪；太窄的块只整体挪。
+                    // ⚠️ 类型必须和读取时的 `(usize, u8, f64, f64, f64)` 完全一致：
+                    // 这里若让字面量自己推断成 i32，写进去的是 `(usize, i32, …)`，
+                    // `get_temp` 按 u8 取会类型对不上、永远返回 None——表现就是
+                    // 记录写进去了但每帧都读不到，块一动不动。
+                    let mode: u8 = if !grabbable {
+                        0
+                    } else if p.x - x0 <= 7.0 {
+                        1
+                    } else if x1 - p.x <= 7.0 {
+                        2
+                    } else {
+                        0
+                    };
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(drag_id, (i, mode, *start, *end, grab)));
+                }
+            }
+        }
+        if pointer_down && moved {
+            let cur = ui
+                .ctx()
+                .data(|d| d.get_temp::<(usize, u8, f64, f64, f64)>(drag_id));
+            if let Some((di, mode, gs, ge, grab)) = cur {
+                if di == i {
+                    if let Some(p) = press_pos {
+                        let t = view_start + ((p.x - rail.left()) / rail.width()) as f64 * view_span;
+                        let (s, e) = match mode {
+                            // 整体挪：抓点跟着鼠标走
+                            0 => {
+                                let dlt = t - grab;
+                                (gs + dlt, ge + dlt)
+                            }
+                            // 拖左缘：终点钉住
+                            1 => (t.min(ge - 0.05), ge),
+                            // 拖右缘：起点钉住
+                            _ => (gs, t.max(gs + 0.05)),
+                        };
+                        actions.push(UiAction::SetCueSpan {
+                            index: i,
+                            start: s.max(0.0),
+                            end: e.max(0.0),
+                        });
+                    }
+                }
+            }
+        }
     }
 
-    // 把手：静止时是小圆点，指上去变大并带一圈光晕
-    let knob = egui::pos2(rail.left() + rail.width() * frac, rail.center().y);
-    let knob_r = if active { 7.0 } else { 5.0 };
-    if active {
-        painter.circle_filled(knob, knob_r + 5.0, ACCENT.gamma_multiply(0.22));
+    // 当前句的高亮已经画在块自己身上（`selected` 那一档 + 描边），
+    // 这里不再额外套一圈「外壳」：外壳上下各比块大 3px、还是填充色，
+    // 一放大就会盖住相邻块，让人分不清相邻块到底在哪。
+
+    // 播放头：时间轴用「2px 竖线 + 顶上一个小标记」——圆点半径 5~7px 会
+    // 压住正在改的那一块，也容易被误认成名一个块。普通进度条还是圆点。
+    // 拖动中画在鼠标处（`drag_t`），否则播放头永远慢半拍。
+    let x_play = x_of(drag_t.unwrap_or(played_to));
+    if timeline {
+        painter.line_segment(
+            [egui::pos2(x_play, rect.top()), egui::pos2(x_play, rail.bottom())],
+            Stroke::new(2.0, ACCENT),
+        );
+        painter.rect_filled(
+            egui::Rect::from_center_size(
+                egui::pos2(x_play, rect.top() + 6.0),
+                egui::vec2(7.0, 8.0),
+            ),
+            CornerRadius::same(theme::R_TINY),
+            ACCENT,
+        );
+    } else {
+        // 把手：静止时是小圆点，指上去变大并带一圈光晕
+        let knob = egui::pos2(x_play, rail.center().y);
+        let knob_r = if active { 7.0 } else { 5.0 };
+        if active {
+            painter.circle_filled(knob, knob_r + 5.0, ACCENT.gamma_multiply(0.22));
+        }
+        painter.circle_filled(knob, knob_r, Color32::WHITE);
     }
-    painter.circle_filled(knob, knob_r, Color32::WHITE);
 
     let pointer = if response.dragged() || response.drag_stopped() {
         response.hover_pos().or_else(|| response.interact_pointer_pos())
@@ -1044,25 +1961,199 @@ fn progress_bar(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>) {
     };
     if let Some(pos) = pointer {
         let f = ((pos.x - rail.left()) / rail.width()).clamp(0.0, 1.0);
-        let target = f as f64 * dur;
-        if response.dragged() {
+        let raw = view_start + f as f64 * view_span;
+        // 时间轴上只做「块首尾 6px 内吸附」，其余位置原样。
+        // 点击/拖动一律是「把播放位置挪到这里」，不再顺带选中某一句——
+        // 选中句子要靠点那块本身（块的 click 会发 EditCue），
+        // 否则点哪都被吸到句首，指针就没法自由挪了。
+        let target = if timeline {
+            snap_to_cue_edge(raw, &st.cue_spans, snap_tol)
+        } else {
+            raw
+        };
+        // 正在拖某一块字幕时，整条轨就不要再去 seek 了：
+        // 两个手势叠在一起会让画面跟着跳、块也跟着抖。
+        let cue_in_hand = matches!(
+            ui.ctx()
+                .data(|d| d.get_temp::<(usize, u8, f64, f64, f64)>(drag_id)),
+            Some((d, _, _, _, _)) if d != usize::MAX
+        );
+        if pointer_down && moved && !cue_in_hand {
             actions.push(UiAction::SeekPreview(target));
-        } else if response.drag_stopped() {
+        } else if response.drag_stopped() && !cue_in_hand {
             // 松手帧的 hover_pos 通常就是最终位置；必须补最后一次，
             // 否则节流可能让画面停在倒数第二个预览点。
             actions.push(UiAction::SeekFinal(target));
         } else if response.clicked() {
-            if st.edit_mode == SubtitleEditMode::Timeline && !st.cue_spans.is_empty() {
-                if let Some(i) = pick_cue(&st.cue_spans, target) {
-                    actions.push(UiAction::EditCue(i));
-                }
-            } else {
-                actions.push(UiAction::Seek(target));
-            }
+            actions.push(UiAction::Seek(target));
         }
     } else if response.drag_stopped() {
         // 极端情况下松手时没有指针坐标：至少按当前位置结束拖动状态。
         actions.push(UiAction::SeekFinal(st.position.clamp(0.0, dur)));
+    }
+
+    // 右键：在时间轴上弹「新建字幕块 / 拆分这一句」小菜单。
+    // 位置和内容都按右键那一刻算好（行号是按下位置覆盖的那一句，没有就 None，
+    // 菜单里「拆分」那一项跟着变灰）。
+    if timeline && response.secondary_clicked() {
+        if let Some(p) = ui
+            .ctx()
+            .input(|i| i.pointer.interact_pos())
+            .or(hover_pos)
+        {
+            if rail.contains(p) || rect.contains(p) {
+                let f = ((p.x - rail.left()) / rail.width()).clamp(0.0, 1.0);
+                let t = view_start + f as f64 * view_span;
+                let row = st
+                    .cue_spans
+                    .iter()
+                    .position(|(s, e)| t >= *s && t <= *e);
+                actions.push(UiAction::OpenTimelineMenu {
+                    at: p,
+                    time: t,
+                    row,
+                });
+            }
+        }
+    }
+
+    // 缩放在轨上操作，像剪辑软件一样：Ctrl+滚轮以鼠标位置为锚点放大/缩小，
+    // 裸滚轮慢翻（一屏 1/8），Shift+滚轮快翻（半屏）。
+    //
+    // 判定用「指针在不在时间轴矩形里」而不是 `response.hovered()`：块上
+    // 各有一个 `interact`，指针落在块上时整条的 hover 是 false——
+    // 1242 句几乎铺满整条轨，就会变成「有时缩放有效、有时完全没反应」。
+    let over_timeline = ui.rect_contains_pointer(rect);
+    if timeline && over_timeline && !response.dragged() {
+        let (zoom, scroll_y, shift, ctrl) = ui.input(|i| {
+            (
+                i.zoom_delta(),
+                i.smooth_scroll_delta.y,
+                i.modifiers.shift,
+                i.modifiers.ctrl || i.modifiers.command,
+            )
+        });
+        let anchor_x = ui
+            .input(|i| i.pointer.hover_pos())
+            .map(|p| p.x)
+            .unwrap_or(rail.center().x);
+        let af = ((anchor_x - rail.left()) / rail.width()).clamp(0.0, 1.0) as f64;
+        // 两条路径都认：egui 给的 zoom_delta（触摸板捏合/系统缩放），
+        // 以及 Ctrl+滚轮——有些环境里后者不一定合成成 zoom_delta。
+        let factor = if (zoom - 1.0).abs() > 1e-3 {
+            zoom as f64
+        } else if ctrl && scroll_y.abs() > 0.0 {
+            1.0 + (scroll_y as f64 / 120.0) * 0.15
+        } else {
+            1.0
+        };
+        if factor > 1.0 + 1e-3 || factor < 1.0 - 1e-3 {
+            // 锚点下的时间在缩放前后落在同一像素上，手才有「抓得住」的感觉
+            let new_span = clamp_timeline_span(view_span / factor, dur);
+            let t_anchor = view_start + af * view_span;
+            let new_start = (t_anchor - af * new_span).clamp(0.0, (dur - new_span).max(0.0));
+            // 到极限了：span 没变化、起点也没变化，就别再发动作了——
+            // 每次滚轮都发一遍会让面板重算、看着像在原地抖。
+            let moved = (new_span - view_span).abs() > 1e-9
+                || (new_start - view_start).abs() > 1e-9;
+            if moved {
+                actions.push(UiAction::TimelineView {
+                    start: new_start,
+                    span: new_span,
+                });
+            }
+        } else if !ctrl && scroll_y.abs() > 0.0 {
+            let k = if shift { 0.5 } else { 0.12 };
+            let delta = -(scroll_y as f64 / 120.0) * view_span * k;
+            let new_start = (view_start + delta).clamp(0.0, (dur - view_span).max(0.0));
+            actions.push(UiAction::TimelineView {
+                start: new_start,
+                span: view_span,
+            });
+        }
+        if active {
+            // 贴右下角：右上角要和刻度标签抢位置
+            painter.text(
+                egui::pos2(rect.right() - 4.0, rect.bottom() - 1.0),
+                egui::Align2::RIGHT_BOTTOM,
+                "Ctrl+滚轮 缩放 · 滚轮 平移",
+                egui::FontId::proportional(9.5),
+                TEXT_FAINT,
+            );
+        }
+    }
+
+    // 松手后把手势记录清成空闲。放在最后：`pointer` 那一段还要靠它判断
+    // 「这次拖动是拉块、不是拖指针」，先清了就会多补一次 SeekFinal。
+    // 判据用「指针真的还按着吗」而不是 `drag_stopped()`：后者依赖 mouse-up
+    // 事件，丢了就一直不触发，块会一直粘着鼠标。
+    if timeline && !pointer_down && dragging_cue {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(drag_id, (usize::MAX, 0u8, 0.0, 0.0, 0.0)));
+    }
+}
+
+/// 时间轴上正在拖的那个块：(行号, 模式 0=整体/1=左缘/2=右缘, 原起点, 原终点, 抓点时间)
+///
+/// 存在 egui 的临时数据里（不是 UiState）：拖动是本帧内的连续动作，
+/// 主线程不需要知道，也不需要落盘。行号 `usize::MAX` 表示空闲。
+///
+/// ⚠️ 这个 Id 必须**跨帧稳定**。早前用的是 `egui::Id::unique(..)`，它每次
+/// 调用都返回新的全局 Id，等于每帧换一把钥匙：上一帧写进去的状态下一帧
+/// 读不到，块拖动的位移永远是 0，表现就是「按住不动」。
+fn cue_drag_id(ui: &egui::Ui) -> egui::Id {
+    ui.make_persistent_id("timeline_cue_drag")
+}
+
+/// 时间轴刻度：按可见宽度挑步长（1s→1h），保证两个标签之间至少 ~78px。
+fn paint_time_ticks(
+    painter: &egui::Painter,
+    band: egui::Rect,
+    rail: egui::Rect,
+    view_start: f64,
+    view_span: f64,
+    x_of: impl Fn(f64) -> f32,
+) {
+    const STEPS: [f64; 12] = [
+        1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0,
+    ];
+    let width = rail.width() as f64;
+    let mut step = STEPS[STEPS.len() - 1];
+    for s in STEPS {
+        if s / view_span * width >= 78.0 {
+            step = s;
+            break;
+        }
+    }
+    let mut t = (view_start / step).ceil() * step;
+    while t <= view_start + view_span {
+        if t >= 0.0 {
+            let x = x_of(t);
+            // 只画在顶部刻度带里：整条竖线会穿过字幕块，拖动时看着很乱
+            painter.line_segment(
+                [egui::pos2(x, band.top()), egui::pos2(x, rail.top())],
+                Stroke::new(1.0, theme::BORDER),
+            );
+            painter.text(
+                egui::pos2(x + 3.0, band.top() + 1.0),
+                egui::Align2::LEFT_TOP,
+                clock(t),
+                egui::FontId::proportional(10.0),
+                TEXT_FAINT,
+            );
+        }
+        t += step;
+    }
+}
+
+/// 秒 → 轨道标签：不足一小时只写 mm:ss
+fn clock(t: f64) -> String {
+    let secs = t.max(0.0) as u64;
+    let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
     }
 }
 
@@ -1070,164 +2161,12 @@ fn progress_bar(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>) {
 ///
 /// 只负责「拖」：拖动时把整份样式交给 main，落盘由 main 防抖处理
 /// （每拖一格发一次请求会把后端刷爆）。
-/// 直播地址条：一行输入框 + 两个按钮。
-///
-/// 刻意做成「占一行、把画面往下挤」而不是弹窗：egui 的弹层只要压到画面区，
-/// 就会被 mpv 的原生子窗口吞掉，输入框会变成点不到的鬼影。
-fn live_bar(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>) {
-    ui.horizontal_centered(|ui| {
-        ui.label(RichText::new("直播地址").size(11.5).color(TEXT_DIM));
-        let mut text = st.live_input.clone();
-        let edit = ui.add(
-            egui::TextEdit::singleline(&mut text)
-                .desired_width(360.0)
-                .hint_text("https://live.douyin.com/房间号")
-                .font(egui::FontId::monospace(12.0)),
-        );
-        if st.live_focus {
-            edit.request_focus();
-            actions.push(UiAction::LiveFocused);
-        }
-        if edit.changed() {
-            actions.push(UiAction::LiveInput(text.clone()));
-        }
-        if edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            actions.push(UiAction::LiveSubmit(text.clone()));
-        }
-
-        if st.live_busy {
-            let _ = ui.add_enabled(false, theme::ghost_button("解析中…"));
-        } else if ui.add(theme::primary_button("开始观看")).clicked() {
-            actions.push(UiAction::LiveSubmit(text.clone()));
-        }
-        if ui.add(theme::ghost_button("取消")).clicked() {
-            actions.push(UiAction::LiveCancel);
-        }
-
-        if st.live_msg.is_empty() {
-            ui.label(
-                RichText::new("粘地址或房间号，回车开始")
-                    .size(10.5)
-                    .color(TEXT_FAINT),
-            );
-        } else {
-            ui.label(RichText::new(&st.live_msg).size(11.0).color(WARN));
-        }
-    });
-}
-
-/// 模型面板：识别 / 翻译各一行，每行是该栏可选的权重。
-///
-/// 选中项用强调色实心；缺 `mmproj` 的识别权重看得见但点不了（禁用 + 悬停说明），
-/// 免得选了以后才在转录时报错。右侧的「已加载」是侧车当前状态——切换会把它停掉，
-/// 所以这个标记会从「已加载」退回「未加载」，下次转录/翻译才用新权重。
-fn model_bar(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>) {
-    let Some(cat) = st.models.as_ref() else {
-        ui.label(RichText::new("正在读取模型清单…").size(11.0).color(TEXT_DIM));
-        return;
-    };
-    for kind in [crate::models::Kind::Asr, crate::models::Kind::Mt] {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(kind.title()).size(11.0).color(TEXT_DIM));
-            let cur = cat.current(kind);
-            for c in cat.list(kind) {
-                let on = c.key == cur;
-                let text = RichText::new(c.short()).size(11.5).color(if on {
-                    Color32::WHITE
-                } else if c.usable {
-                    TEXT_DIM
-                } else {
-                    TEXT_FAINT
-                });
-                let btn = egui::Button::new(text)
-                    .fill(if on { ACCENT_DEEP } else { SURFACE })
-                    .stroke(Stroke::new(1.0, if on { ACCENT } else { BORDER }))
-                    .corner_radius(CornerRadius::same(6));
-                let hint = if c.usable {
-                    format!("{}\n{}", c.name, c.key)
-                } else {
-                    format!("{}\n不可用：{}", c.name, c.note)
-                };
-                let resp = ui.add_enabled(c.usable && !on, btn).on_hover_text(hint);
-                if resp.clicked() {
-                    actions.push(UiAction::PickModel {
-                        kind,
-                        key: c.key.clone(),
-                    });
-                }
-            }
-            let (text, color) = if cat.running(kind) {
-                ("已加载", OK)
-            } else {
-                ("未加载", TEXT_FAINT)
-            };
-            ui.label(RichText::new(text).size(10.5).color(color));
-        });
-        ui.add_space(2.0);
-    }
-
-    // 机器能力建议：显存装得下两份才谈得上「同时跑」，这行由后端算、播放器只上色。
-    // 文字里已经带具体 GB 数，鼠标停上去能看到完整理由（含卡在哪一步）。
-    if let Some(p) = cat.plan.as_ref() {
-        ui.add_space(2.0);
-        let color = if p.tier.is_bad() {
-            DANGER
-        } else if p.tier.is_warning() {
-            WARN
-        } else if matches!(p.tier, crate::models::Tier::Parallel) {
-            OK
-        } else {
-            TEXT_DIM
-        };
-        let resp = ui.label(RichText::new(p.label.as_str()).size(10.5).color(color));
-        if !p.reason.is_empty() {
-            resp.on_hover_text(p.reason.as_str());
-        }
-    }
-}
-
-fn style_bar(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>) {
-    let mut s = st.sub_style.clone();
-    let mut changed = false;
-    ui.spacing_mut().slider_width = 88.0;
-    ui.horizontal_centered(|ui| {
-        ui.label(RichText::new("字幕样式").size(11.0).color(TEXT_DIM));
-        changed |= ui
-            .add(egui::Slider::new(&mut s.fs_main, 20.0..=72.0).text("主行").step_by(1.0))
-            .changed();
-        changed |= ui
-            .add(egui::Slider::new(&mut s.fs_sub, 16.0..=72.0).text("副行").step_by(1.0))
-            .changed();
-        changed |= ui
-            .add(egui::Slider::new(&mut s.outline_main, 0.0..=4.0).text("描边").step_by(0.1))
-            .changed();
-        changed |= ui
-            .add(egui::Slider::new(&mut s.margin_v, 0.0..=120.0).text("贴底").step_by(2.0))
-            .changed();
-        if ui
-            .add(theme::ghost_button("恢复默认"))
-            .on_hover_text("回到 36 / 30 / 1.8 / 30")
-            .clicked()
-        {
-            s = crate::style::SubStyle::default();
-            changed = true;
-        }
-        ui.label(
-            RichText::new("1080p 基准 · 停手自动保存，导出同步")
-                .color(TEXT_FAINT)
-                .size(10.0),
-        );
-    });
-    if changed {
-        actions.push(UiAction::SetSubStyle(Box::new(s)));
-    }
-}
-
 /// 右侧字幕边栏。返回面板矩形，便于无窗口测试验证最大化/还原时的宽度稳定性。
 fn subtitle_sidebar(
     ui: &mut egui::Ui,
     tbl: &mut SegTable,
-    can_reveal_export: bool,
+    languages: &[(String, String)],
+    mode: SubtitleEditMode,
     actions: &mut Vec<UiAction>,
 ) -> egui::Rect {
     let panel = egui::Panel::right("segtbl")
@@ -1238,7 +2177,7 @@ fn subtitle_sidebar(
                 .fill(PANEL)
                 .inner_margin(egui::Margin::symmetric(10, 6)),
         )
-        .show(ui, |ui| table_ui(ui, tbl, can_reveal_export, actions));
+        .show(ui, |ui| table_ui(ui, tbl, languages, mode, actions));
     let rect = panel.response.rect;
 
     // 自己画左侧 6px 拖拽条：宽度存在 SegTable 里，只响应明确的鼠标拖拽，
@@ -1269,6 +2208,31 @@ fn subtitle_sidebar(
     rect
 }
 
+/// 左侧抽屉把手：贴窗口左边缘的一条竖拉手，点一下开/合列表侧栏。
+///
+/// 它落在时间轴/控制栏之上的空白区，不压画面，egui 正常自绘即可。
+fn drawer_handle(ui: &mut egui::Ui, open: bool, actions: &mut Vec<UiAction>) {
+    let w = if open { 14.0 } else { 12.0 };
+    egui::Panel::left("drawer_handle")
+        .exact_size(w)
+        .resizable(false)
+        .frame(egui::Frame::new().fill(PANEL))
+        .show(ui, |ui| {
+            let resp = ui.allocate_response(ui.available_size(), egui::Sense::click());
+            let hot = resp.hovered();
+            let bar = egui::Rect::from_center_size(resp.rect.center(), egui::vec2(4.0, 56.0));
+            ui.painter().rect_filled(
+                bar,
+                egui::CornerRadius::same(theme::R_TINY),
+                if hot { ACCENT } else { crate::theme::SURFACE_HI },
+            );
+            if resp.clicked() {
+                actions.push(UiAction::TogglePlaylist);
+            }
+            resp.on_hover_text("列表（L）");
+        });
+}
+
 /// 原生任务中心：历史任务 + 新建转录 + 生命周期操作。
 fn jobs_panel(
     ui: &mut egui::Ui,
@@ -1276,6 +2240,8 @@ fn jobs_panel(
     jobs: &mut crate::jobs::Center,
     actions: &mut Vec<UiAction>,
 ) {
+    // 固定宽度，不再让 egui 记住/夹紧——内容的最小宽度会把可拖面板顶开，
+    // 结果就是「设了 256 实际还是 756」。要改宽度就改 JOBS_W 这一个数。
     egui::Panel::right("jobcenter")
         .exact_size(JOBS_W)
         .resizable(false)
@@ -1290,19 +2256,42 @@ fn jobs_panel(
             ui.spacing_mut().interact_size.y = 24.0;
             ui.spacing_mut().item_spacing.y = 5.0;
             ui.horizontal(|ui| {
-                ui.label(RichText::new("任务中心").size(16.0).strong().color(TEXT));
+                ui.label(RichText::new(crate::i18n::tr("任务中心")).size(16.0).strong().color(TEXT));
                 let running = jobs.jobs.iter().filter(|j| j.is_running()).count();
                 if running > 0 {
-                    theme::chip(ui, format!("{running} 个进行中"), ACCENT, ACCENT.gamma_multiply(0.14));
+                    theme::chip(
+                        ui,
+                        format!("{running} · {}", crate::i18n::tr("进行中")),
+                        ACCENT,
+                        ACCENT.gamma_multiply(0.14),
+                    );
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(theme::ghost_button("收起")).clicked() {
+                    if ui.add(theme::ghost_button(crate::i18n::tr("收起"))).clicked() {
                         actions.push(UiAction::ToggleJobs);
                     }
-                    if ui.add_enabled(!jobs.loading, theme::ghost_button("刷新")).clicked() {
+                });
+            });
+            // 窄栏放不下「标题 + 三个按钮」一排：动作另起一行，标题行只留标签。
+            ui.horizontal(|ui| {
+                if ui
+                    .add(theme::primary_button(if jobs.show_new {
+                        crate::i18n::tr("返回")
+                    } else {
+                        crate::i18n::tr("＋ 新建")
+                    }))
+                    .clicked()
+                {
+                    jobs.show_new = !jobs.show_new;
+                    if jobs.show_new {
                         actions.push(UiAction::RefreshJobs);
                     }
-                });
+                }
+                // 刷新按钮不跟 loading 走：列表每 3 秒自动刷新一次，
+                // 跟着变灰会让按钮一直闪；重复点也有 in-flight 拦着，不会多发请求。
+                if ui.add(theme::ghost_button(crate::i18n::tr("刷新"))).clicked() {
+                    actions.push(UiAction::RefreshJobs);
+                }
             });
 
             if let Some(err) = jobs.error.clone() {
@@ -1313,27 +2302,14 @@ fn jobs_panel(
                 ui.add(egui::Label::new(RichText::new(notice).size(11.5).color(OK)).wrap());
             }
 
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let search_resp = ui.add(
-                    egui::TextEdit::singleline(&mut jobs.search)
-                        .hint_text("搜索文件名 / 任务 id / 错误")
-                        .desired_width(220.0),
-                );
-                let _ = search_resp;
-                if ui.add(theme::primary_button(if jobs.show_new { "返回列表" } else { "＋ 新建" })).clicked() {
-                    jobs.show_new = !jobs.show_new;
-                    if jobs.show_new {
-                        actions.push(UiAction::RefreshJobs);
-                    }
-                }
-            });
+            // 搜索框已去掉：任务列表通常就几条，窄栏里一排输入框只会挤掉标题。
+            // `jobs.search` 保持空，过滤仍按状态胶囊走。
             ui.add_space(5.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 for filter in crate::jobs::Filter::ALL {
                     let on = jobs.filter == filter;
                     let btn = egui::Button::new(
-                        RichText::new(filter.label()).size(11.5).color(if on { Color32::WHITE } else { TEXT_DIM }),
+                        RichText::new(crate::i18n::tr(filter.label())).size(11.5).color(if on { Color32::WHITE } else { TEXT_DIM }),
                     )
                     .fill(if on { ACCENT_DEEP } else { SURFACE })
                     .stroke(Stroke::new(1.0, if on { ACCENT } else { BORDER }))
@@ -1343,24 +2319,7 @@ fn jobs_panel(
                     }
                 }
             });
-            if !jobs.show_new {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("翻译为").size(11.5).color(TEXT_DIM));
-                    egui::ComboBox::from_id_salt("job_center_target_lang")
-                        .selected_text(lang_label(&jobs.target_lang))
-                        .width(180.0)
-                        .show_ui(ui, |ui| {
-                            for (code, label) in &jobs.status.languages {
-                                ui.selectable_value(&mut jobs.target_lang, code.clone(), label);
-                            }
-                            if jobs.status.languages.is_empty() {
-                                for (code, label) in [("zh", "简体中文"), ("zh-tw", "繁体中文"), ("en", "英语"), ("ja", "日语")] {
-                                    ui.selectable_value(&mut jobs.target_lang, code.to_string(), label);
-                                }
-                            }
-                        });
-                });
-            }
+            // 翻译目标语言只在字幕表里选；任务中心不再提供翻译入口。
             ui.separator();
 
             if jobs.show_new {
@@ -1376,112 +2335,198 @@ fn draw_job_list(ui: &mut egui::Ui, st: &UiState, jobs: &mut crate::jobs::Center
             let current_id = st.workbench_job.as_deref();
             let mut open_id = None;
             let mut job_action = None;
+            let mut job_menu: Option<(egui::Pos2, String)> = None;
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    let ids: Vec<String> = jobs.visible_jobs().map(|j| j.id.clone()).collect();
                     if !jobs.loaded_once && jobs.loading {
                         ui.add_space(18.0);
-                        ui.label(RichText::new("正在读取历史任务…").size(12.0).color(TEXT_FAINT));
-                    } else if jobs.visible_jobs().count() == 0 {
+                        ui.label(RichText::new(crate::i18n::tr("正在读取历史任务…")).size(12.0).color(TEXT_DIM));
+                    } else if ids.is_empty() {
                         ui.add_space(14.0);
                         let msg = if jobs.jobs.is_empty() {
-                            "还没有转录任务。\n点右上角「新建」，选择本机音视频开始。"
+                            crate::i18n::tr("还没有转录任务。\n点右上角「新建」，选择本机音视频开始。")
                         } else {
-                            "没有符合搜索和筛选条件的任务。"
+                            crate::i18n::tr("没有符合搜索和筛选条件的任务。")
                         };
-                        ui.label(RichText::new(msg).size(12.0).color(TEXT_FAINT));
+                        ui.label(RichText::new(msg).size(12.0).color(TEXT_DIM));
                     }
-                    // 先收集 id，避免 visible_jobs 的借用与 UI 可变状态冲突。
-                    let ids: Vec<String> = jobs.visible_jobs().map(|j| j.id.clone()).collect();
                     for id in ids {
                         let Some(job) = jobs.jobs.iter().find(|j| j.id == id) else { continue };
                         let current = current_id == Some(job.id.as_str());
+                        // 整张卡片的矩形（内容画完后才知道），右键判定用它。
+                        // 不能给卡片加 Sense::click 占位——那会比按钮后注册、
+                        // 把「打开 / 取消任务」这些左键全抢走。
+                        let mut card_rect = egui::Rect::NOTHING;
                         egui::Frame::new()
                             .fill(if current { ROW_CUR } else { SURFACE })
                             .stroke(Stroke::new(1.0, if current { ACCENT } else { BORDER }))
                             .corner_radius(CornerRadius::same(7))
                             .inner_margin(egui::Margin::symmetric(9, 7))
                             .show(ui, |ui| {
+                                // 卡片必须铺满面板：里面全是自适应文字，
+                                // Frame 会缩到内容宽，不撑宽就成了右边空一截的窄条。
+                                ui.set_min_width(ui.available_width());
+                                let card_top = ui.min_rect().top();
+                                // 保持原来的卡片结构：标题和状态胶囊同一行。
+                                // 窄栏下只给标题限定宽度（预留胶囊位置），超长自动截断。
                                 ui.horizontal(|ui| {
                                     let name = if current {
                                         RichText::new(&job.source_name).size(13.0).strong().color(ACCENT)
                                     } else {
                                         RichText::new(&job.source_name).size(13.0).color(TEXT)
                                     };
-                                    if ui.add(egui::Label::new(name).truncate()).clicked() {
+                                    let avail = ui.available_width();
+                                    // 给右侧状态胶囊留位：英文 "Transcribing / Translating"
+                                    // 比中文「转录中」宽一倍，按 92 预留才不至于把标题截没
+                                    let w = (avail - 92.0).max(60.0);
+                                    // 注意：不能用 add_sized——它把内容居中摆，
+                                    // 任务标题会跑到卡片中间。这里显式左对齐再限宽。
+                                    let title = ui.allocate_ui_with_layout(
+                                        egui::vec2(w, 18.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.set_max_width(w);
+                                            ui.add(egui::Label::new(name).truncate())
+                                        },
+                                    );
+                                    if title.inner.clicked() {
                                         open_id = Some(job.id.clone());
                                     }
-                                    ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                                        if current {
-                                            theme::chip(ui, "当前", ACCENT, ACCENT.gamma_multiply(0.16));
-                                        }
-                                        theme::chip(
-                                            ui,
-                                            job.status_label(),
-                                            if job.status == "error" || job.status == "failed" { DANGER } else { TEXT_DIM },
-                                            BG,
-                                        );
-                                    });
+                                    theme::chip(
+                                        ui,
+                                        crate::i18n::tr_dynamic(job.status_label())
+                                            .unwrap_or(job.status_label())
+                                            .to_string(),
+                                        if job.status == "error" || job.status == "failed" { DANGER } else if current { ACCENT } else { TEXT_DIM },
+                                        BG,
+                                    );
                                 });
                                 ui.add_space(3.0);
+                                // 进度以状态为准：任务跑完了后端 progress 仍停在 0.93，
+                                // 直接拿它画条，已完成的任务会永远卡在 93% 上。
+                                let active = matches!(
+                                    job.status.as_str(),
+                                    "pending" | "running" | "transcribing" | "translating"
+                                );
                                 let pct = job.progress_percent();
-                                let stage = if job.stage.is_empty() { job.status_label().to_string() } else { job.stage.clone() };
-                                ui.add(egui::Label::new(RichText::new(format!("{pct}% · {stage}")).size(11.0).color(TEXT_DIM)).wrap());
-                                if job.is_running() || job.progress > 0.0 {
+                                let stage = if job.stage.is_empty() {
+                                    crate::i18n::tr_dynamic(job.status_label())
+                                        .unwrap_or(job.status_label())
+                                        .to_string()
+                                } else {
+                                    job.stage.clone()
+                                };
+                                // 同上：左对齐 + 限宽，别用 add_sized（那会居中）
+                                let line = if active {
+                                    format!("{pct}% · {stage}")
+                                } else {
+                                    stage
+                                };
+                                // 占满可用宽度自适应：英文 "93% · Transcribing" 更长时
+                                // 由截断处理，不再按像素定死宽高
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(line).size(11.0).color(TEXT_DIM),
+                                    )
+                                    .truncate(),
+                                );
+                                if active {
                                     let rail = ui.available_width();
                                     let (rect, _) = ui.allocate_exact_size(egui::vec2(rail, 5.0), egui::Sense::hover());
                                     let painter = ui.painter();
-                                    painter.rect_filled(rect, CornerRadius::same(2), BG);
+                                    painter.rect_filled(rect, CornerRadius::same(theme::R_TINY), BG);
                                     let mut fill = rect;
                                     fill.set_width(rect.width() * job.progress.clamp(0.0, 1.0) as f32);
-                                    painter.rect_filled(fill, CornerRadius::same(2), ACCENT);
+                                    painter.rect_filled(fill, CornerRadius::same(theme::R_TINY), ACCENT);
                                 }
                                 if !job.error.is_empty() {
                                     ui.add_space(3.0);
                                     ui.add(egui::Label::new(RichText::new(&job.error).size(11.0).color(DANGER)).wrap());
                                 }
                                 if !job.saved_path.is_empty() {
-                                    ui.add(egui::Label::new(RichText::new(format!("已保存：{}", job.saved_path)).size(10.5).color(OK)).wrap());
+                                    // 只显示文件名：整条绝对路径会把窄面板硬撑宽
+                                    // （侧栏宽度会被内容的最小宽度顶开），全路径放进悬停提示。
+                                    let shown = std::path::Path::new(&job.saved_path)
+                                        .file_name()
+                                        .map(|s| s.to_string_lossy().to_string())
+                                        .unwrap_or_else(|| job.saved_path.clone());
+                                    // 直接占满可用宽度：英文 "Saved: …" 更长时自动让位截断，
+                                    // 不再按像素定死宽高（定宽换语言就会挤）
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "{}：{shown}",
+                                                crate::i18n::tr("已保存")
+                                            ))
+                                            .size(10.5)
+                                            .color(OK),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&job.saved_path);
                                 }
                                 ui.add_space(5.0);
+                                // ID、句数和时间是辅助信息，独占一行并允许省略；
+                                // 操作行只放按钮，避免窄面板把 ID 挤成竖排。
+                                let created = job.created_label();
+                                let meta = format!(
+                                    "{} · {} {} · {}{}",
+                                    job.id,
+                                    job.segments,
+                                    crate::i18n::tr("句"),
+                                    crate::hms(job.duration),
+                                    if created.is_empty() { String::new() } else { format!(" · {created}") },
+                                );
+                                ui.add(
+                                    egui::Label::new(RichText::new(meta).size(10.0).color(TEXT_FAINT))
+                                        .truncate(),
+                                );
+                                ui.add_space(3.0);
                                 ui.horizontal(|ui| {
-                                    if ui.add(theme::ghost_button(if current { "已打开" } else { "打开" })).clicked() && !current {
+                                    let open_label = if current {
+                                        crate::i18n::tr("已打开")
+                                    } else {
+                                        crate::i18n::tr("打开")
+                                    };
+                                    if ui.add_enabled(!current, theme::ghost_button(open_label)).clicked() {
                                         open_id = Some(job.id.clone());
                                     }
                                     if job.is_running() {
                                         let busy = jobs.action_job.as_deref() == Some(job.id.as_str());
-                                        if ui.add_enabled(!busy, theme::ghost_button("取消任务")).clicked() {
+                                        if ui.add_enabled(!busy, theme::ghost_button(crate::i18n::tr("取消任务"))).clicked() {
                                             job_action = Some((job.id.clone(), "cancel".to_string()));
                                         }
                                     }
                                     if job.can_resume() {
                                         let busy = jobs.action_job.as_deref() == Some(job.id.as_str());
-                                        if ui.add_enabled(!busy, theme::primary_button("继续转录")).clicked() {
+                                        if ui.add_enabled(!busy, theme::primary_button(crate::i18n::tr("继续转录"))).clicked() {
                                             job_action = Some((job.id.clone(), "resume".to_string()));
                                         }
                                     }
-                                    if job.can_translate() {
-                                        let label = if job.status == "done" { "重新翻译" } else { "翻译" };
-                                        if ui.add(theme::ghost_button(label)).clicked() {
-                                            job_action = Some((job.id.clone(), "translate".to_string()));
-                                        }
-                                    }
-                                    let created = job.created_label();
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} · {} 句 · {} · {}",
-                                            job.id, job.segments, crate::hms(job.duration), created
-                                        ))
-                                        .size(10.0)
-                                        .color(TEXT_FAINT),
-                                    );
                                 });
+                                card_rect = egui::Rect::from_min_max(
+                                    egui::pos2(ui.min_rect().left(), card_top),
+                                    ui.min_rect().max,
+                                );
                             });
+                        // 右键这一行 = 弹「删除任务」（左键照常走里面的按钮）
+                        if ui.rect_contains_pointer(card_rect)
+                            && ui.input(|i| i.pointer.secondary_clicked())
+                        {
+                            if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+                                job_menu = Some((p, job.id.clone()));
+                            }
+                        }
                         ui.add_space(6.0);
                     }
                 });
             if let Some(id) = open_id {
                 actions.push(UiAction::OpenJob(id));
+            }
+            if let Some((at, job_id)) = job_menu {
+                actions.push(UiAction::OpenJobMenu { at, job_id });
             }
             if let Some((job_id, action)) = job_action {
                 actions.push(UiAction::JobAction { job_id, action });
@@ -1489,7 +2534,7 @@ fn draw_job_list(ui: &mut egui::Ui, st: &UiState, jobs: &mut crate::jobs::Center
 
     if st.workbench_job.is_some() {
         ui.separator();
-        if ui.add(theme::ghost_button("关闭当前任务，返回本地播放")).clicked() {
+        if ui.add(theme::ghost_button(crate::i18n::tr("关闭当前任务，返回本地播放"))).clicked() {
             actions.push(UiAction::CloseJob);
         }
     }
@@ -1497,51 +2542,52 @@ fn draw_job_list(ui: &mut egui::Ui, st: &UiState, jobs: &mut crate::jobs::Center
 
 fn new_job_form(ui: &mut egui::Ui, jobs: &mut crate::jobs::Center, actions: &mut Vec<UiAction>) {
     let form = &mut jobs.form;
-    ui.label(RichText::new("新建转录").size(14.0).strong().color(TEXT));
+    ui.label(RichText::new(crate::i18n::tr("新建转录")).size(14.0).strong().color(TEXT));
     ui.add(
         egui::Label::new(
-            RichText::new("选择本机音视频；不会复制或上传到外部服务器。")
+            RichText::new(crate::i18n::tr("转录的就是播放器里当前这个文件。换片子请先在播放器里打开（拖进来也行）。"))
                 .size(11.0)
                 .color(TEXT_FAINT),
         )
         .wrap(),
     );
     ui.add_space(6.0);
-    if ui.add(theme::primary_button("选择音视频文件…")).clicked() {
-        actions.push(UiAction::PickJobFiles);
-    }
-    ui.add_space(5.0);
-    let mut remove = None;
+    // 只读展示，不再让用户挑文件：路径由 main 在打开面板/提交时按当前播放媒体填。
     if form.paths.is_empty() {
-        ui.label(RichText::new("尚未选择文件").size(11.5).color(TEXT_FAINT));
+        ui.add(
+            egui::Label::new(
+                RichText::new(crate::i18n::tr("现在没有在播放的本地文件。把一个音视频拖进播放器，再回来新建。"))
+                    .size(11.5)
+                    .color(DANGER),
+            )
+            .wrap(),
+        );
     } else {
-        egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
-            for (i, path) in form.paths.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Label::new(RichText::new(path).size(10.5).color(TEXT_DIM)).truncate());
-                    if ui.add(theme::ghost_button("移除")).clicked() {
-                        remove = Some(i);
-                    }
-                });
-            }
-        });
-    }
-    if let Some(i) = remove {
-        actions.push(UiAction::RemoveJobPath(i));
+        for path in form.paths.iter() {
+            let name = std::path::Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.clone());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(name).size(12.5).color(TEXT));
+                theme::chip(ui, crate::i18n::tr("当前播放"), ACCENT, ACCENT.gamma_multiply(0.16));
+            });
+            ui.add(egui::Label::new(RichText::new(path).size(10.0).color(TEXT_FAINT)).truncate());
+        }
     }
 
     ui.add_space(8.0);
     egui::Grid::new("new_job_form_grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
-        ui.label("源语言");
+        ui.label(crate::i18n::tr("源语言"));
         let selected = form.language.clone();
         let label = jobs.status.asr_languages.iter()
             .find(|(code, _)| code == &selected)
             .map(|(_, label)| label.clone())
-            .unwrap_or_else(|| if selected == "auto" { "自动检测".into() } else { selected.clone() });
+            .unwrap_or_else(|| if selected == "auto" { crate::i18n::tr("自动检测").into() } else { selected.clone() });
         egui::ComboBox::from_id_salt("new_job_language").selected_text(label).width(210.0).show_ui(ui, |ui| {
             let mut choices = jobs.status.asr_languages.clone();
             if choices.is_empty() {
-                choices = vec![("auto".into(), "自动检测".into()), ("zh".into(), "中文".into()), ("en".into(), "英语".into()), ("ja".into(), "日语".into())];
+                choices = vec![("auto".into(), crate::i18n::tr("自动检测").into()), ("zh".into(), crate::i18n::tr("中文").into()), ("en".into(), "English".into()), ("ja".into(), "日本語".into())];
             }
             for (code, label) in choices {
                 ui.selectable_value(&mut form.language, code, label);
@@ -1549,7 +2595,7 @@ fn new_job_form(ui: &mut egui::Ui, jobs: &mut crate::jobs::Center, actions: &mut
         });
         ui.end_row();
 
-        ui.label("识别引擎");
+        ui.label(crate::i18n::tr("识别引擎"));
         let engine_label = jobs.status.engines.iter().find(|(key, _, _)| key == &form.asr_engine).map(|(_, label, _)| label.clone()).unwrap_or_else(|| "Qwen3-ASR".into());
         egui::ComboBox::from_id_salt("new_job_engine").selected_text(engine_label).width(210.0).show_ui(ui, |ui| {
             let mut engines = jobs.status.engines.clone();
@@ -1562,18 +2608,18 @@ fn new_job_form(ui: &mut egui::Ui, jobs: &mut crate::jobs::Center, actions: &mut
         });
         ui.end_row();
 
-        ui.label("保存内容");
+        ui.label(crate::i18n::tr("保存内容"));
         egui::ComboBox::from_id_salt("new_job_save_kind")
-            .selected_text(table::kind_label(&form.save_kind))
+            .selected_text(crate::i18n::tr_string(table::kind_label(&form.save_kind)))
             .width(210.0)
             .show_ui(ui, |ui| {
                 for (code, label) in table::SAVE_KINDS {
-                    ui.selectable_value(&mut form.save_kind, code.to_string(), *label);
+                    ui.selectable_value(&mut form.save_kind, code.to_string(), crate::i18n::tr(label));
                 }
             });
         ui.end_row();
 
-        ui.label("保存格式");
+        ui.label(crate::i18n::tr("保存格式"));
         egui::ComboBox::from_id_salt("new_job_save_fmt").selected_text(table::fmt_label(&form.save_fmt)).width(210.0).show_ui(ui, |ui| {
             for (code, label) in table::SAVE_FMTS {
                 ui.selectable_value(&mut form.save_fmt, code.to_string(), *label);
@@ -1581,25 +2627,25 @@ fn new_job_form(ui: &mut egui::Ui, jobs: &mut crate::jobs::Center, actions: &mut
         });
         ui.end_row();
 
-        ui.label("自动保存");
-        ui.checkbox(&mut form.auto_save, RichText::new("转录完成后保存到视频同目录").size(11.5));
+        ui.label(crate::i18n::tr("自动保存"));
+        ui.checkbox(&mut form.auto_save, RichText::new(crate::i18n::tr("转录完成后保存到视频同目录")).size(11.5));
         ui.end_row();
 
-        ui.label("拖入文件");
-        ui.checkbox(&mut form.drag_creates_job, RichText::new("拖入时创建转录任务（默认直接播放）").size(11.5));
+        ui.label(crate::i18n::tr("拖入文件"));
+        ui.checkbox(&mut form.drag_creates_job, RichText::new(crate::i18n::tr("拖入时创建转录任务（默认直接播放）")).size(11.5));
         ui.end_row();
     });
 
     ui.add_space(10.0);
     let can_submit = !form.paths.is_empty() && !jobs.creating;
-    if ui.add_enabled(can_submit, theme::primary_button(if jobs.creating { "正在创建…" } else { "开始转录" })).clicked() {
+    if ui.add_enabled(can_submit, theme::primary_button(if jobs.creating { crate::i18n::tr("正在创建…") } else { crate::i18n::tr("开始转录") })).clicked() {
         actions.push(UiAction::SubmitNewJobs);
     }
     if jobs.creating {
-        ui.label(RichText::new("正在依次创建任务，请勿重复提交。").size(11.0).color(ACCENT));
+        ui.label(RichText::new(crate::i18n::tr("正在依次创建任务，请勿重复提交。")).size(11.0).color(ACCENT));
     }
     if !jobs.status.asr_ready {
-        ui.add(egui::Label::new(RichText::new("提示：后端显示识别模型尚未就绪；任务仍可创建，实际开始时可能需要加载模型。").size(10.5).color(TEXT_FAINT)).wrap());
+        ui.add(egui::Label::new(RichText::new(crate::i18n::tr("提示：后端显示识别模型尚未就绪；任务仍可创建，实际开始时可能需要加载模型。")).size(10.5).color(TEXT_FAINT)).wrap());
     }
 }
 
@@ -1607,7 +2653,13 @@ fn new_job_form(ui: &mut egui::Ui, jobs: &mut crate::jobs::Center, actions: &mut
 ///
 /// 只画可见的那些行（`show_rows`）——一部片子几百到上千句，
 /// 全量建控件会让每一帧都在给看不见的行排版。
-fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, can_reveal_export: bool, actions: &mut Vec<UiAction>) {
+fn table_ui(
+    ui: &mut egui::Ui,
+    tbl: &mut SegTable,
+    languages: &[(String, String)],
+    mode: SubtitleEditMode,
+    actions: &mut Vec<UiAction>,
+) {
     // Ctrl+F 开查找栏并聚焦到输入框（Esc 收起）。
     // 快捷键放在 egui 里而不是主循环：主循环那套在看输入框时会被让开。
     let qid = egui::Id::unique("find-query");
@@ -1618,57 +2670,114 @@ fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, can_reveal_export: bool, acti
         tbl.find.open = true;
         ui.ctx().memory_mut(|m| m.request_focus(qid));
     }
-    // ---- 表头：句数、保存状态 ----
+    // Ctrl+Z 撤销一步。焦点在输入框时不抢——那儿的 Ctrl+Z 是撤文本。
+    if !ui.ctx().egui_wants_keyboard_input()
+        && ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z))
+        && tbl.can_undo()
+    {
+        actions.push(UiAction::Undo);
+    }
+    // ---- 表头：句数、保存状态；收起挂在最右 ----
     // 右边栏比底部抽屉窄，状态和操作分成两行，错误信息允许换行。
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("字幕表").size(14.0).strong().color(TEXT));
+        ui.label(RichText::new(crate::i18n::tr("字幕表")).size(14.0).strong().color(TEXT));
         if tbl.local {
-            theme::chip(ui, "本地文件", OK, OK.gamma_multiply(0.12));
+            theme::chip(ui, crate::i18n::tr("本地文件"), OK, OK.gamma_multiply(0.12));
         }
         theme::chip(
             ui,
-            format!("{} 句", tbl.rows.len()),
+            format!("{} {}", tbl.rows.len(), crate::i18n::tr("句")),
             TEXT_DIM,
             SURFACE,
         );
 
-        // 保存状态：能一眼看出改动有没有落盘
-        let (text, color) = if tbl.saving {
-            ("保存中…".to_string(), ACCENT)
-        } else if let Some(e) = &tbl.error {
-            (format!("未保存：{e}"), WARN)
-        } else if tbl.dirty {
-            ("未保存".to_string(), WARN)
-        } else if tbl.saved_at.is_some() {
-            ("已保存".to_string(), OK)
-        } else {
-            (String::new(), TEXT_DIM)
-        };
-        if !text.is_empty() {
-            ui.label(RichText::new(text).size(11.0).color(color));
-        }
-        if !tbl.editable() {
-            ui.label(RichText::new("转录进行中 · 暂时只读").size(11.0).color(WARN));
-        } else if tbl.dirty && !tbl.saving && ui.small_button("重试保存").clicked() {
+        // 保存状态、只读提示一律不在这里重复：状态只在顶栏右上角显示一处。
+        // 只有「重试保存」是操作按钮，需要时留在表头。
+        if tbl.dirty && !tbl.saving && tbl.editable() && ui.small_button(crate::i18n::tr("重试保存")).clicked()
+        {
             actions.push(UiAction::RetrySave);
         }
+        // 收起贴在这一行最右：它管的是整张表，不该跟工具栏里的导出动作混排
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add(theme::ghost_button(crate::i18n::tr("收起")))
+                .on_hover_text(crate::i18n::tr("收起字幕表 (T)"))
+                .clicked()
+            {
+                actions.push(UiAction::SetEditMode(SubtitleEditMode::Off));
+            }
+            // 切到时间轴编辑：入口就摆在表头上，不用翻设置菜单
+            if mode != SubtitleEditMode::Timeline
+                && ui
+                    .add(theme::ghost_button(crate::i18n::tr("时间轴")))
+                    .on_hover_text("切到时间轴编辑：拖色块改每句的起止")
+                    .clicked()
+            {
+                actions.push(UiAction::SetEditMode(SubtitleEditMode::Timeline));
+            }
+        });
     });
 
-    // ---- 工具栏：窄边栏自动换行，不能把翻译按钮挤出屏幕 ----
-    // 存盘选项的初值：下拉改过就要告诉 main 记下来（下次启动还用这个）
-    let choice_before = (tbl.save_fmt.clone(), tbl.save_kind.clone());
-    let mut strip: Option<(Scope, Punctuation)> = None;
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .add(theme::ghost_button("收起"))
-            .on_hover_text("收起字幕表 (T)")
-            .clicked()
+    // ---- 工具栏：按「翻译 / 查找 / 时间与导出 / 编辑视图」分组 ----
+    // 每组独占一行，组内允许换行；避免偏移数值框夹在翻译和查找之间。
+    ui.vertical(|ui| {
+        ui.horizontal_wrapped(|ui| {
+        // 翻译对本地表同样可用：没有任务 id 时后端走 /api/translate，
+        // 译文写进译文列、随编辑自动落盘，不需要先建任务。
+        // 摆在最左：它是这张表的主要动作，语言选择紧跟着它。
         {
-            actions.push(UiAction::SetEditMode(SubtitleEditMode::Off));
+            let can_translate = tbl.editable() && !tbl.rows.is_empty();
+            let target_label = ui_lang_label(lang_label_in(&tbl.target_lang, languages));
+            if ui
+                .add_enabled(
+                    can_translate,
+                    theme::primary_button(format!(
+                        "{} {}",
+                        crate::i18n::tr("翻译成"),
+                        target_label
+                    )),
+                )
+                .on_hover_text(if tbl.local {
+                    "翻译本地字幕：译文写进译文列，并保存回这个字幕文件"
+                } else {
+                    "提交翻译（会用上表里改过的原文）"
+                })
+                .clicked()
+            {
+                actions.push(UiAction::TranslateJob(tbl.target_lang.clone()));
+            }
+            egui::ComboBox::from_id_salt("tbl_lang")
+                .selected_text(RichText::new(target_label.clone()).size(12.0))
+                .width(96.0)
+                // 102 种语言，必须限高，否则下拉顶出屏幕。
+                .height(360.0)
+                .show_ui(ui, |ui| {
+                    // 语言清单以后端为准（Hy-MT3 支持的全量）；
+                    // 后端没连上时留三种常用的，别让下拉空着。
+                    if languages.is_empty() {
+                        for code in ["zh", "en", "ja"] {
+                            ui.selectable_value(
+                                &mut tbl.target_lang,
+                                code.to_string(),
+                                ui_lang_label(lang_label(code)),
+                            );
+                        }
+                    } else {
+                        for (code, label) in languages {
+                            ui.selectable_value(
+                                &mut tbl.target_lang,
+                                code.clone(),
+                                ui_lang_label(label),
+                            );
+                        }
+                    }
+                });
         }
         // 查找：已展开时再点就收起来
         if ui
-            .add(theme::ghost_button("查找"))
+            .add(theme::ghost_button(crate::i18n::tr("查找")))
             .on_hover_text("查找与批量替换 (Ctrl+F)")
             .clicked()
         {
@@ -1677,147 +2786,63 @@ fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, can_reveal_export: bool, acti
                 ui.ctx().memory_mut(|m| m.request_focus(qid));
             }
         }
-        // 去除标点：按原文/译文/两者分档，英文小数点始终保留。
-        ui.scope(|ui| {
-            if !tbl.editable() {
-                ui.disable();
-            }
-            egui::ComboBox::from_id_salt("strip_punct")
-                .selected_text(RichText::new("去除标点").size(12.0))
-                .width(92.0)
-                .show_ui(ui, |ui| {
-                    for scope in Scope::ALL {
-                        ui.label(RichText::new(scope.label()).strong().color(TEXT_DIM));
-                        for mode in [
-                            Punctuation::Period,
-                            Punctuation::SentenceEnd,
-                            Punctuation::Common,
-                        ] {
-                            if ui.selectable_label(false, mode.label()).clicked() {
-                                strip = Some((scope, mode));
-                            }
-                        }
-                        ui.separator();
-                    }
-                })
-                .response
-        })
-        .inner
-        .on_hover_text("批量删除标点；不会删除英文小数点，避免误伤 3.14 等内容");
-        // “存到同目录”和格式/内容下拉属于工作台导出。本地表的编辑会直接
-        // 自动保存回原字幕，不能让用户误以为这里还会按另一种格式导出。
-        if !tbl.local {
-            // 存到视频同目录：内容（双语/译文/原文）+ 格式（ASS/SRT/VTT/…）。
-            if ui
-                .add(theme::ghost_button("存到同目录"))
-                .on_hover_text(format!(
-                    "按「{}」写成 {} 到源文件旁（带 .bak 备份）",
-                    table::kind_label(&tbl.save_kind),
-                    table::fmt_label(&tbl.save_fmt)
-                ))
-                .clicked()
-            {
-                actions.push(UiAction::SaveToMedia);
-            }
-            if ui.add(theme::ghost_button("另存为…")).clicked() {
+        // 两种表同一套按钮：另存为、偏移、重置偏移都在。
+        // 差异只在下层——本地表的偏移是真改时间并写回文件，任务表是挂到 job 上。
+        {
+            if ui.add(theme::ghost_button(crate::i18n::tr("另存为"))).clicked() {
                 actions.push(UiAction::ExportAs);
-            }
-            if ui
-                .add_enabled(can_reveal_export, theme::ghost_button("打开所在位置"))
-                .on_hover_text("在资源管理器中选中最近一次成功导出的字幕")
-                .clicked()
-            {
-                actions.push(UiAction::RevealLastExport);
             }
             let offset = tbl.sub_offset;
             if ui
                 .add(egui::DragValue::new(&mut tbl.sub_offset).speed(0.05).range(-10.0..=10.0).suffix("s"))
-                .on_hover_text("整体字幕偏移（秒）；正数延后，负数提前。重置为 0 恢复原始时间")
+                .on_hover_text(if tbl.local {
+                    "整体平移所有句子的时间（秒）；正数延后、负数提前，直接写回字幕文件，可撤销"
+                } else {
+                    "整体字幕偏移（秒）；正数延后，负数提前。重置为 0 恢复原始时间"
+                })
                 .changed()
             {
                 actions.push(UiAction::SetSubtitleOffset(tbl.sub_offset));
             }
-            if ui.add_enabled(offset.abs() > 0.0001, theme::ghost_button("重置偏移")).clicked() {
+            if ui
+                .add_enabled(
+                    offset.abs() > 0.0001,
+                    theme::ghost_button(crate::i18n::tr("重置偏移")),
+                )
+                .clicked()
+            {
                 tbl.sub_offset = 0.0;
                 actions.push(UiAction::SetSubtitleOffset(0.0));
             }
-            egui::ComboBox::from_id_salt("tbl_save_fmt")
-                .selected_text(RichText::new(table::fmt_label(&tbl.save_fmt)).size(12.0))
-                .width(84.0)
-                .show_ui(ui, |ui| {
-                    for (code, label) in table::SAVE_FMTS {
-                        ui.selectable_value(&mut tbl.save_fmt, code.to_string(), *label);
-                    }
-                });
-            egui::ComboBox::from_id_salt("tbl_save_kind")
-                .selected_text(RichText::new(table::kind_label(&tbl.save_kind)).size(12.0))
-                .width(56.0)
-                .show_ui(ui, |ui| {
-                    for (code, label) in table::SAVE_KINDS {
-                        ui.selectable_value(&mut tbl.save_kind, code.to_string(), *label);
-                    }
-                });
-            // 有未落盘改动时不允许整表重拉，避免丢掉刚编辑的内容。
-            let can_reload = !tbl.dirty && !tbl.saving;
-            if ui
-                .add_enabled(can_reload, theme::ghost_button("重载"))
-                .on_hover_text(if can_reload {
-                    "从后端重新拉一遍字幕（丢掉界面上的改动）"
-                } else {
-                    "先等改动存好再重载"
-                })
-                .clicked()
-            {
-                actions.push(UiAction::ReloadTable);
-            }
-            // 翻译必须绑定工作台任务；本地文件不调用任务接口。
-            let can_translate = tbl.editable() && !tbl.rows.is_empty();
-            if ui
-                .add_enabled(
-                    can_translate,
-                    theme::primary_button(format!("翻译成{}", lang_label(&tbl.target_lang))),
-                )
-                .on_hover_text("提交翻译（会用上表里改过的原文）")
-                .clicked()
-            {
-                actions.push(UiAction::TranslateJob(tbl.target_lang.clone()));
-            }
-            egui::ComboBox::from_id_salt("tbl_lang")
-                .selected_text(RichText::new(lang_label(&tbl.target_lang)).size(12.0))
-                .width(64.0)
-                .show_ui(ui, |ui| {
-                    for (code, label) in [("zh", "中文"), ("ja", "日文"), ("en", "英文")] {
-                        ui.selectable_value(&mut tbl.target_lang, code.to_string(), label);
-                    }
-                });
+            // 字幕格式/内容不在这里选：转录任务创建时就定了（保存内容 + 保存格式），
+            // 想另存成别的格式用「另存为」——那个按最终文件名的扩展名走。
+            // 也不放「重载」：编辑本来就自动落盘，译文/句数变了主循环会自己重拉，
+            // 手动重拉只剩「把界面改动扔掉」这一种用处，不该占一个按钮。
         }
-        if tbl.local {
-            ui.label(
-                RichText::new("修改后自动保存到原字幕文件（首次保存留 .bak）")
-                    .size(11.0)
-                    .color(TEXT_FAINT),
-            );
-        }
-        ui.checkbox(&mut tbl.follow, RichText::new("跟随播放").size(12.0))
-            .on_hover_text("播放到哪一句就把表格滚到那儿（正在输入时自动让路）");
-    });
-
-    if let Some((scope, mode)) = strip {
-        let n = tbl.strip_punctuation(scope, mode);
-        actions.push(UiAction::Toast(if n > 0 {
-            format!("已去除 {n} 个标点（未保存）")
-        } else {
-            "没有找到可去除的标点".to_string()
-        }));
-    }
-
-    // 下拉改过：让 main 落到偏好文件里（不落的话下次启动又变回 ASS）
-    if (tbl.save_fmt.clone(), tbl.save_kind.clone()) != choice_before {
-        actions.push(UiAction::ExportChoice {
-            fmt: tbl.save_fmt.clone(),
-            kind: tbl.save_kind.clone(),
         });
-    }
+        ui.horizontal_wrapped(|ui| {
+        // 不再提示「保存到原字幕文件（.bak）」：表头的保存状态已经说清楚了，
+        // 这行常驻说明只是噪音。
+        ui.checkbox(
+            &mut tbl.follow,
+            RichText::new(crate::i18n::tr("跟随播放")).size(12.0),
+        )
+        .on_hover_text("播放到哪一句就把表格滚到那儿（正在输入时自动让路）");
+        // 撤销跟在「跟随播放」后面：整表动作排在行尾，不插进编辑控件中间
+        let can = tbl.can_undo();
+        if ui
+            .add_enabled(can, theme::ghost_button(crate::i18n::tr("撤销")))
+            .on_hover_text(if can {
+                "撤销上一步改动 (Ctrl+Z)"
+            } else {
+                "还没有可撤销的改动"
+            })
+            .clicked()
+        {
+            actions.push(UiAction::Undo);
+        }
+        });
+    });
 
     ui.add_space(2.0);
 
@@ -1835,17 +2860,29 @@ fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, can_reveal_export: bool, acti
     let time_w = 176.0;
     let gap = 8.0;
     let rest = (avail - idx_w - time_w - gap * 3.0).max(160.0);
-    let src_w = (rest * 0.5).floor();
-    let dst_w = rest - src_w;
+    // 原文/译文的分界可拖：长译文读不全时把分界往左拉，这一栏就宽了。
+    // 比例存在 egui memory 里（本次运行记住），默认各占一半。
+    let split_id = egui::Id::unique("sub_source_split");
+    let mut split = ui
+        .data(|d| d.get_temp::<f32>(split_id))
+        .unwrap_or(0.42)
+        .clamp(0.25, 0.75);
+    let mut src_w = (rest * split).floor();
+    let mut dst_w = rest - src_w;
 
     // 表头做成一条浅色带：列名和数据行有明确分界，不用再加分隔线
-    egui::Frame::new()
+    let hdr = egui::Frame::new()
         .fill(SURFACE)
-        .corner_radius(CornerRadius::same(5))
+        .corner_radius(CornerRadius::same(theme::R_CTRL))
         .inner_margin(egui::Margin::symmetric(0, 4))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                for (w, name) in [(idx_w, "#"), (time_w, "时间"), (src_w, "原文"), (dst_w, "译文")] {
+                for (w, name) in [
+                    (idx_w, "#"),
+                    (time_w, crate::i18n::tr("时间")),
+                    (src_w, crate::i18n::tr("原文")),
+                    (dst_w, crate::i18n::tr("译文")),
+                ] {
                     ui.add_sized(
                         [w, 14.0],
                         egui::Label::new(RichText::new(name).size(11.0).color(TEXT_DIM)),
@@ -1853,6 +2890,32 @@ fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, can_reveal_export: bool, acti
                 }
             });
         });
+    // 分界手柄：8px 宽、和表头同高，压在两列之间。
+    // 拖完立刻重算 src/dst，本帧的行绘制就用新宽度（表头晚一帧，看不出来）。
+    let hdr_rect = hdr.response.rect;
+    let bx = hdr_rect.left() + idx_w + time_w + gap * 2.0 + src_w;
+    let handle = egui::Rect::from_center_size(
+        egui::pos2(bx, hdr_rect.center().y),
+        egui::vec2(8.0, hdr_rect.height().max(14.0)),
+    );
+    let drag = ui
+        .interact(handle, egui::Id::unique("sub_source_split_drag"), egui::Sense::drag())
+        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+    if drag.dragged() {
+        split = (split + drag.drag_delta().x / rest).clamp(0.25, 0.75);
+        ui.data_mut(|d| d.insert_temp(split_id, split));
+        src_w = (rest * split).floor();
+        dst_w = rest - src_w;
+        ui.painter()
+            .rect_filled(handle, CornerRadius::ZERO, ACCENT.gamma_multiply(0.55));
+    } else if drag.hovered() {
+        // 常态只画一条 1px 竖线（很淡），悬停才整块提亮成强调色
+        ui.painter().rect_filled(
+            egui::Rect::from_center_size(handle.center(), egui::vec2(1.0, handle.height())),
+            CornerRadius::ZERO,
+            ACCENT.gamma_multiply(0.45),
+        );
+    }
     ui.add_space(2.0);
 
     if tbl.rows.is_empty() {
@@ -1905,7 +2968,8 @@ fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, can_reveal_export: bool, acti
 
     let cur = tbl.current;
     let editable = tbl.editable();
-    let sub_offset = tbl.sub_offset;
+    // 本地表的时间已经包含偏移（平移直接改行、写回文件），显示时不能再加一次
+    let sub_offset = if tbl.local { 0.0 } else { tbl.sub_offset };
     let job = tbl.job_id.clone();
     let mut edited = false;
     let mut seek: Option<f64> = None;
@@ -1977,8 +3041,10 @@ fn table_ui(ui: &mut egui::Ui, tbl: &mut SegTable, can_reveal_export: bool, acti
                                     nudges.push((i, -0.1));
                                 }
                             }
+                            // 提示自己带换行：这一句在小字号下接近 300px，
+                            // 一行铺出去会顶到侧栏边甚至画面区（被 mpv 子窗口盖住）
                             let drag_tip = if editable {
-                                "拖动改这一端的时间（按住 Shift 更精细）；点一下从这儿播"
+                                "拖动改这一端的时间（按住 Shift 更精细）\n点一下从这儿播"
                             } else {
                                 "点一下从这儿播"
                             };
@@ -2138,7 +3204,7 @@ fn find_bar(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
         let q = ui.add(
             egui::TextEdit::singleline(&mut tbl.find.query)
                 .id(qid)
-                .hint_text("查找（输入即定位）")
+                .hint_text(crate::i18n::tr("查找（输入即定位）"))
                 .desired_width(180.0),
         );
         // 单行输入框按 Enter 会主动交还焦点，所以从响应里取这一下，
@@ -2160,27 +3226,27 @@ fn find_bar(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
             });
         ui.checkbox(
             &mut tbl.find.case_sensitive,
-            RichText::new("区分大小写").size(12.0),
+            RichText::new(crate::i18n::tr("区分大小写")).size(12.0),
         );
         ui.checkbox(
             &mut tbl.find.only_matching,
-            RichText::new("只看匹配").size(12.0),
+            RichText::new(crate::i18n::tr("只看匹配")).size(12.0),
         )
-        .on_hover_text("表格只剩命中行；正在编辑的那行不会消失");
+        .on_hover_text(crate::i18n::tr("表格只剩命中行；正在编辑的那行不会消失"));
 
         // 条件刚改过就先重扫一遍，计数才是这一帧的
         tbl.ensure_find();
         let has_hits = !tbl.find.hits.is_empty();
         if ui
             .add_enabled(has_hits, theme::ghost_button("↑"))
-            .on_hover_text("上一处（Shift+Enter）")
+            .on_hover_text(crate::i18n::tr("上一处（Shift+Enter）"))
             .clicked()
         {
             step = -1;
         }
         if ui
             .add_enabled(has_hits, theme::ghost_button("↓"))
-            .on_hover_text("下一处（Enter）")
+            .on_hover_text(crate::i18n::tr("下一处（Enter）"))
             .clicked()
         {
             step = 1;
@@ -2194,27 +3260,27 @@ fn find_bar(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
     ui.horizontal_wrapped(|ui| {
         ui.add(
             egui::TextEdit::singleline(&mut tbl.find.replace)
-                .hint_text("替换为（留空即删除）")
+                .hint_text(crate::i18n::tr("替换为（留空即删除）"))
                 .desired_width(180.0),
         );
         let can = editable && !tbl.find.hits.is_empty();
         if ui
-            .add_enabled(can, theme::primary_button("替换本条"))
-            .on_hover_text("只换当前这一处（就是带蓝边的那行）")
+            .add_enabled(can, theme::primary_button(crate::i18n::tr("替换本条")))
+            .on_hover_text(crate::i18n::tr("只换当前这一处（就是带蓝边的那行）"))
             .clicked()
         {
             do_one = true;
         }
         if ui
-            .add_enabled(can, theme::ghost_button("全部替换"))
-            .on_hover_text("按当前范围替换所有命中")
+            .add_enabled(can, theme::ghost_button(crate::i18n::tr("全部替换")))
+            .on_hover_text(crate::i18n::tr("按当前范围替换所有命中"))
             .clicked()
         {
             do_all = true;
         }
         if !editable {
             ui.label(
-                RichText::new("任务执行中，只能看不能改")
+                RichText::new(crate::i18n::tr("任务执行中，只能看不能改"))
                     .size(11.0)
                     .color(WARN),
             );
@@ -2334,12 +3400,48 @@ fn ts(t: f64) -> String {
     }
 }
 
-/// 目标语言的中文名（只列常用的三种，其余按代码显示）
+/// 语言代码的展示名：优先后端清单（102 种全量），后端没连上才用内置的常用几种。
+fn lang_label_in<'a>(code: &'a str, languages: &'a [(String, String)]) -> &'a str {
+    languages
+        .iter()
+        .find(|(c, _)| c == code)
+        .map(|(_, label)| label.as_str())
+        .unwrap_or_else(|| lang_label(code))
+}
+
+/// 语言名的显示：后端／内置表里那几个中文名（中文、粵語、繁體中文）跟着界面语言走，
+/// 其余语言本来就是自称（English、日本語、Русский…），原样显示。
+fn ui_lang_label(label: &str) -> String {
+    match label {
+        "中文" => crate::i18n::tr("中文").to_string(),
+        "粵語" => crate::i18n::tr("粵語").to_string(),
+        "繁體中文" => crate::i18n::tr("繁體中文").to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// 目标语言的中文名（常用几种给中文名，其余按代码显示）
 fn lang_label(code: &str) -> &str {
     match code {
         "zh" => "中文",
-        "ja" => "日文",
-        "en" => "英文",
+        "zh-tw" => "繁體中文",
+        "ja" => "日本語",
+        "en" => "English",
+        "ko" => "한국어",
+        "fr" => "Français",
+        "de" => "Deutsch",
+        "es" => "Español",
+        "ru" => "Русский",
+        "pt" => "Português",
+        "it" => "Italiano",
+        "ar" => "العربية",
+        "th" => "ไทย",
+        "vi" => "Tiếng Việt",
+        "id" => "Bahasa Indonesia",
+        "tr" => "Türkçe",
+        "nl" => "Nederlands",
+        "pl" => "Polski",
+        "uk" => "Українська",
         other => other,
     }
 }
@@ -2354,7 +3456,8 @@ mod tests {
         UiState {
             local_table: false,
             media_name: "t.mp4".into(),
-            engine_desc: "测试".into(),
+            has_media: true,
+            logo: None,
             subtitle_cues: 0,
             position: 0.0,
             duration: 0.0,
@@ -2363,16 +3466,22 @@ mod tests {
             speed: 1.0,
             paused: true,
             fullscreen: false,
+            always_on_top: false,
+            playlist_tab: 0,
+            live_entries: Vec::new(),
             show_playlist: false,
             playlist: Vec::new(),
             playlist_subs: Vec::new(),
             playlist_paths: Vec::new(),
-            can_reveal_export: false,
             cue_spans: Vec::new(),
+            timeline_view: (0.0, 0.0),
+            waveform: None,
             toast: None,
             workbench_status: None,
+            languages: Vec::new(),
             workbench_job: None,
             workbench_progress: None,
+            translate_progress: None,
             workbench_stage: String::new(),
             has_table,
             edit_mode: if has_table {
@@ -2383,19 +3492,11 @@ mod tests {
             timeline_cue: None,
             caption_editing: false,
             sub_style: Default::default(),
-            models_open: false,
-            models: None,
-            style_open: false,
             video: None,
             audio_only: false,
             video_aspect: None,
             caption: None,
             live_title: None,
-            live_open: false,
-            live_input: String::new(),
-            live_busy: false,
-            live_msg: String::new(),
-            live_focus: false,
         }
     }
 
@@ -2410,6 +3511,7 @@ mod tests {
             width: SUBTITLE_SIDEBAR_W,
             total: rows.len(),
             translated: rows.iter().filter(|r| !r.translation.trim().is_empty()).count(),
+            baseline: rows.clone(),
             rows,
             status: "transcribed".into(),
             sub_offset: 0.0,
@@ -2428,6 +3530,8 @@ mod tests {
             find: Default::default(),
             focus_row: None,
             io: Default::default(),
+            undo: Vec::new(),
+            undo_gate: None,
         }
     }
 
@@ -2440,31 +3544,51 @@ mod tests {
         }
     }
 
-    /// 进度条点选：落在块里选块，落在空隙选最近的一句。
+    /// 时间轴缩放的两个极限：最放大 1 秒窗口、最缩小全片，别无限缩下去。
     #[test]
-    fn click_picks_the_cue_under_the_pointer() {
-        let spans = [(10.0, 20.0), (22.0, 40.0), (41.0, 42.0)];
-        // 块内：哪怕离起点很远也还是这一句（长句中间点一下不该跳到下一句）
-        assert_eq!(pick_cue(&spans, 19.5), Some(0));
-        assert_eq!(pick_cue(&spans, 35.0), Some(1));
-        // 空隙：21 落在第一二句之间，离 20 更近
-        assert_eq!(pick_cue(&spans, 21.0), Some(0));
-        assert_eq!(pick_cue(&spans, 21.6), Some(1));
-        // 边界：区间两端都算命中
-        assert_eq!(pick_cue(&spans, 20.0), Some(0));
-        assert_eq!(pick_cue(&spans, 22.0), Some(1));
-        // 首尾之外
-        assert_eq!(pick_cue(&spans, 0.0), Some(0));
-        assert_eq!(pick_cue(&spans, 99.0), Some(2));
-        assert_eq!(pick_cue(&[], 1.0), None);
+    fn timeline_span_has_two_limits() {
+        let dur = 6934.0; // 1:55:34
+        // 最放大：1 秒窗口，再往里也停住
+        assert!((clamp_timeline_span(0.05, dur) - TIMELINE_MIN_SPAN).abs() < 1e-9);
+        assert!((clamp_timeline_span(-3.0, dur) - TIMELINE_MIN_SPAN).abs() < 1e-9);
+        // 最缩小：全片，不会超过片长
+        assert!((clamp_timeline_span(99999.0, dur) - dur).abs() < 1e-9);
+        // 中间的值原样保留
+        assert!((clamp_timeline_span(90.0, dur) - 90.0).abs() < 1e-9);
+        // 短视频（全片不到 1 秒）：上下限都收成全片，不能 panic
+        assert!((clamp_timeline_span(0.2, 0.4) - 0.4).abs() < 1e-9);
+        // 时长未知（0）：退到最小窗口
+        assert!((clamp_timeline_span(5.0, 0.0) - TIMELINE_MIN_SPAN).abs() < 1e-9);
+        // NaN 不能漏进去
+        assert!((clamp_timeline_span(f64::NAN, dur) - dur).abs() < 1e-9);
     }
 
-    /// 顶栏的字幕编辑开关：三种模式都得画出来、都在面板里、都在右侧按钮左边。
-    ///
-    /// 这条盯的是两个真实翻车点：下拉菜单的弹层被 mpv 子窗口吞掉（切不过去），
-    /// 以及开关被挤到面板外（找不到入口）。
+    /// 时间轴上的吸附：只吸块的首尾，中段和空隙一律自由。
     #[test]
-    fn subtitle_edit_switch_sits_visible_in_the_topbar() {
+    fn snap_only_near_cue_edges() {
+        let spans = [(10.0, 20.0), (22.0, 40.0)];
+        let tol = 0.5;
+        // 边界本身就吸到边界
+        assert!((snap_to_cue_edge(10.0, &spans, tol) - 10.0).abs() < 1e-9);
+        // 6px 以内：吸到最近的边
+        assert!((snap_to_cue_edge(20.3, &spans, tol) - 20.0).abs() < 1e-9);
+        assert!((snap_to_cue_edge(21.8, &spans, tol) - 22.0).abs() < 1e-9);
+        // 块中段、两句空隙的正中间：原样返回，不被整块吞掉
+        assert!((snap_to_cue_edge(15.0, &spans, tol) - 15.0).abs() < 1e-9);
+        assert!((snap_to_cue_edge(21.0, &spans, tol) - 21.0).abs() < 1e-9);
+        // 首句之前、末句之后：同样自由
+        assert!((snap_to_cue_edge(9.2, &spans, tol) - 9.2).abs() < 1e-9);
+        assert!((snap_to_cue_edge(41.3, &spans, tol) - 41.3).abs() < 1e-9);
+        // 没有字幕块时不做任何事
+        assert!((snap_to_cue_edge(7.25, &[], tol) - 7.25).abs() < 1e-9);
+    }
+
+    /// 最简顶栏：标题 + 自绘窗口按钮组，工具入口一个都不在顶栏。
+    ///
+    /// 盯三件事：窗口按钮画在顶栏右端（不会被挤出去），
+    /// 顶栏只剩标题类文字，以及字幕/转录/样式这些入口不该常驻顶栏。
+    #[test]
+    fn minimal_topbar_keeps_only_window_buttons() {
         for width in [1440.0f32, 1280.0, 1024.0, 900.0] {
             let ctx = egui::Context::default();
             let mut st = state(true);
@@ -2480,6 +3604,8 @@ mod tests {
                 egui::vec2(width, 800.0),
             ));
             let mut texts: Vec<(String, egui::Rect)> = Vec::new();
+            let mut top_lines = 0usize;
+            let mut top_right = 0.0f32;
             for i in 0..6 {
                 input.time = Some(i as f64 * 0.1);
                 let mut out = ctx.run_ui(input.clone(), |ui| {
@@ -2496,73 +3622,105 @@ mod tests {
                         _ => None,
                     })
                     .collect();
+                // 自绘图标只有线段：统计顶栏带里的线段，顺手记最右边的 x
+                top_lines = 0;
+                top_right = 0.0;
+                for cs in &out.shapes {
+                    if let egui::Shape::LineSegment { points, .. } = &cs.shape {
+                        if points[0].y <= TOPBAR_H && points[1].y <= TOPBAR_H {
+                            top_lines += 1;
+                            top_right = top_right.max(points[0].x).max(points[1].x);
+                        }
+                    }
+                }
                 out.textures_delta.clear();
             }
 
-            let find = |needle: &str| {
-                texts
-                    .iter()
-                    .find(|(t, _)| t == needle)
-                    .map(|(_, r)| *r)
-                    .unwrap_or_else(|| panic!("{width} 宽下没画出「{needle}」"))
-            };
-            let new_job = find("新建转录…");
-            for label in ["方案1", "方案2", "关"] {
-                let r = find(label);
+            // 五个图标（置顶/最小化/最大化/全屏/关闭）合计远不止 6 段线
+            assert!(
+                top_lines >= 6,
+                "{width} 宽下顶栏没画出窗口按钮：{top_lines} 段线"
+            );
+            assert!(
+                top_right > width - 250.0 && top_right <= width,
+                "{width} 宽下窗口按钮不在右上角：最右 {top_right}"
+            );
+
+            let name = texts
+                .iter()
+                .find(|(t, _)| t.starts_with("20261128_客户访谈"))
+                .map(|(_, r)| *r)
+                .unwrap_or_else(|| panic!("{width} 宽下没画出文件名"));
+            assert!(
+                name.min.x >= 0.0 && name.max.x <= width,
+                "{width} 宽下文件名跑到面板外了：{name:?}"
+            );
+            assert!(
+                name.min.y >= 0.0 && name.max.y <= TOPBAR_H,
+                "{width} 宽下文件名不在顶栏里：{name:?}"
+            );
+            for gone in [
+                "新建转录…",
+                "方案1",
+                "方案2",
+                "载入本地字幕…",
+                "置顶",
+                "全屏",
+                "240 句",
+                "时间线字幕",
+                "字幕表",
+            ] {
                 assert!(
-                    r.min.x >= 0.0 && r.max.x <= width,
-                    "{width} 宽下「{label}」跑到面板外了：{r:?}"
-                );
-                assert!(
-                    r.min.y >= 0.0 && r.max.y <= TOPBAR_H,
-                    "{width} 宽下「{label}」不在顶栏里：{r:?}"
-                );
-                // 开关在左半区，绝不能被右侧那堆按钮压住
-                assert!(
-                    r.max.x < new_job.min.x,
-                    "{width} 宽下「{label}」压到「新建转录」上了：{r:?} vs {new_job:?}"
+                    texts.iter().all(|(t, _)| t != gone),
+                    "{width} 宽下最简顶栏不该常驻「{gone}」"
                 );
             }
-            // 顺序得是 方案1 → 方案2 → 关，别又是反的
-            assert!(find("方案1").min.x < find("方案2").min.x);
-            assert!(find("方案2").min.x < find("关").min.x);
         }
     }
 
+    /// 设置面板已经搬进画面左上角的原生浮窗（settings_float.rs）。
+    /// 这里只守一件事：egui 的画面里不该再冒出这些设置文案，
+    /// 否则就是两条路线并存、用户会看到重复入口。
     #[test]
-    fn local_video_without_table_still_offers_subtitle_loading() {
+    fn settings_texts_moved_out_of_egui() {
+        let gone = [
+            "列表编辑字幕",
+            "时间轴编辑字幕",
+            "关闭字幕编辑模式",
+            "主行",
+            "副行",
+            "描边",
+            "贴底",
+            "恢复默认",
+            "载入本地字幕…",
+            "重新扫描",
+        ];
         for width in [1440.0f32, 1280.0, 1024.0, 900.0] {
-            let ctx = egui::Context::default();
-            let mut st = state(false);
-            st.live_title = None;
-            st.media_name = "一个名字非常非常长的本地竖屏视频文件_最终版.mp4".into();
-            let mut input = egui::RawInput::default();
-            input.screen_rect = Some(egui::Rect::from_min_size(
-                egui::pos2(0.0, 0.0),
-                egui::vec2(width, 800.0),
-            ));
-            let mut texts = Vec::new();
-            let mut actions = Vec::new();
-            for i in 0..4 {
-                input.time = Some(i as f64 * 0.1);
-                actions.clear();
-                let mut out = ctx.run_ui(input.clone(), |ui| {
-                    let (a, _) = draw(ui, &st, None);
-                    actions.extend(a);
-                });
-                texts = texts_of(&out);
-                out.textures_delta.clear();
+            for has_table in [true, false] {
+                let ctx = egui::Context::default();
+                let mut st = state(has_table);
+                st.media_name = "一个名字非常非常长的本地竖屏视频文件_最终版.mp4".into();
+                let mut tbl = table(vec![seg("x")]);
+                let mut input = egui::RawInput::default();
+                input.screen_rect = Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(width, 800.0),
+                ));
+                for i in 0..4 {
+                    input.time = Some(i as f64 * 0.1);
+                    let mut out = ctx.run_ui(input.clone(), |ui| {
+                        let _ = draw(ui, &st, if has_table { Some(&mut tbl) } else { None });
+                    });
+                    let texts = texts_of(&out);
+                    for needle in gone {
+                        assert!(
+                            texts.iter().all(|(t, _)| t != needle),
+                            "{width} 宽、has_table={has_table} 时 egui 里还画着「{needle}」"
+                        );
+                    }
+                    out.textures_delta.clear();
+                }
             }
-            let rect = texts
-                .iter()
-                .find(|(t, _)| t == "载入字幕…")
-                .map(|(_, r)| *r)
-                .unwrap_or_else(|| panic!("{width} 宽下字幕入口消失"));
-            assert!(rect.min.x >= 0.0 && rect.max.x <= width, "{rect:?}");
-            assert!(rect.min.y >= 0.0 && rect.max.y <= TOPBAR_H, "{rect:?}");
-            assert!(texts.iter().any(|(t, _)| t == "字幕编辑"));
-            // 最后一帧没有点击，不应误发动作。
-            assert!(!actions.iter().any(|a| matches!(a, UiAction::LoadLocalSubtitle)));
         }
     }
 
@@ -2698,7 +3856,7 @@ mod tests {
             let mut rect = egui::Rect::NOTHING;
             let mut actions = Vec::new();
             let mut out = ctx.run_ui(input, |ui| {
-                rect = subtitle_sidebar(ui, tbl, false, &mut actions);
+                rect = subtitle_sidebar(ui, tbl, &[], SubtitleEditMode::Table, &mut actions);
             });
             out.textures_delta.clear();
             rect
@@ -2801,11 +3959,17 @@ mod tests {
         out.textures_delta.clear();
         let texts = texts_from_shapes(&out.shapes);
         let all = texts.join("\n");
-        for expected in ["任务中心", "正在处理的长文件名.mp4", "42%", "取消任务", "继续转录", "模型加载失败", "重新翻译", "当前", "已完成"] {
+        for expected in ["任务中心", "正在处理的长文件名.mp4", "42%", "取消任务", "继续转录", "模型加载失败", "已打开", "run · 0 句", "已完成"] {
             assert!(all.contains(expected), "任务中心缺少 {expected}\n{all}");
         }
         assert!(video.right() < 1440.0, "任务面板应让出视频区");
-        assert!(actions.is_empty(), "仅绘制不应产生任务动作");
+        // 顶栏每帧都会回报设置按钮位置（浮窗贴靠用），它不是“动作”
+        assert!(
+            actions
+                .iter()
+                .all(|a| matches!(a, UiAction::SettingsAnchor(_))),
+            "仅绘制不应产生任务动作"
+        );
 
         jobs.show_new = true;
         jobs.form.paths = vec![r"D:\media\a.mp4".into()];
@@ -2865,7 +4029,7 @@ mod tests {
             out.textures_delta.clear();
             let text = texts_from_shapes(&out.shapes).join("\n");
             assert!(text.contains("任务"), "{width} 宽缺少任务入口");
-            assert!(text.contains("新建转录…"), "{width} 宽缺少新建入口");
+            assert!(text.contains("＋ 新建"), "{width} 宽缺少新建入口");
             assert!(video.width() > 200.0, "{width} 宽视频区被压得过窄");
 
             jobs.open = false;
@@ -2889,131 +4053,6 @@ mod tests {
             }
         }
         out
-    }
-
-    /// 样式面板展开时也要能画：面板占一条顶栏下面的高度，
-    /// 视频区得跟着让位（这里只确认不 panic、动作不外溢）
-    fn fake_catalog() -> crate::models::Catalog {
-        let choice = |key: &str, dir: &str, size: &str, usable: bool, note: &str| {
-            crate::models::Choice {
-                key: key.to_string(),
-                name: format!("{key}.gguf"),
-                dir: dir.to_string(),
-                size: size.to_string(),
-                usable,
-                note: note.to_string(),
-            }
-        };
-        crate::models::Catalog {
-            asr: vec![
-                choice("a", "models/qwen3-asr-ja", "1.7 GB", true, ""),
-                choice("b", "models/qwen3-asr", "2.0 GB", false, "缺 mmproj 投影，起不来"),
-            ],
-            mt: vec![choice("m", "models/hy-mt3-7b", "4.8 GB", true, "")],
-            current_asr: "a".into(),
-            current_mt: "m".into(),
-            running_asr: true,
-            running_mt: false,
-            stopped: Vec::new(),
-            plan: Some(crate::models::Plan {
-                tier: crate::models::Tier::Serial,
-                label: "显存 8.0 GB · 一次跑一个（先识别后翻译）".into(),
-                reason: "识别约 2.8 GB、翻译约 5.8 GB，合计超过显存。".into(),
-                concurrent: false,
-            }),
-        }
-    }
-
-    /// 模型面板：两栏都画出来、点当前项不发动作、面板会真的占掉一条高度。
-    #[test]
-    fn models_panel_renders_both_rows() {
-        let ctx = egui::Context::default();
-        let mut tbl = table(vec![seg("你好")]);
-
-        // 先量不展开时视频区有多高
-        let mut closed = state(true);
-        closed.models = Some(fake_catalog());
-        let mut video_closed = egui::Rect::NOTHING;
-        {
-            let mut input = egui::RawInput::default();
-            input.screen_rect = Some(egui::Rect::from_min_size(
-                egui::pos2(0.0, 0.0),
-                egui::vec2(1280.0, 800.0),
-            ));
-            let mut out = ctx.run_ui(input, |ui| {
-                let (_, r, _) = draw_with_layout(ui, &closed, Some(&mut tbl), None);
-                video_closed = r;
-            });
-            out.textures_delta.clear();
-        }
-
-        let mut st = state(true);
-        st.models_open = true;
-        st.models = Some(fake_catalog());
-
-        let mut texts: Vec<String> = Vec::new();
-        let mut video_open = egui::Rect::NOTHING;
-        for i in 0..4 {
-            let mut input = egui::RawInput::default();
-            input.screen_rect = Some(egui::Rect::from_min_size(
-                egui::pos2(0.0, 0.0),
-                egui::vec2(1280.0, 800.0),
-            ));
-            input.time = Some(i as f64 * 0.1);
-            let mut out = ctx.run_ui(input, |ui| {
-                let (_, r, _) = draw_with_layout(ui, &st, Some(&mut tbl), None);
-                video_open = r;
-            });
-            texts = out
-                .shapes
-                .iter()
-                .filter_map(|cs| match &cs.shape {
-                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
-                    _ => None,
-                })
-                .collect();
-            out.textures_delta.clear();
-        }
-
-        // 两栏标题 + 三个权重都在
-        for want in ["识别模型", "翻译模型", "qwen3-asr-ja · 1.7 GB", "qwen3-asr", "hy-mt3-7b · 4.8 GB"] {
-            assert!(texts.iter().any(|t| t == want), "没画出「{want}」");
-        }
-        // 「已加载 / 未加载」要如实反映侧车状态
-        assert!(texts.iter().any(|t| t == "已加载"));
-        assert!(texts.iter().any(|t| t == "未加载"));
-        // 第三行：这台机器怎么跑（串行/并行/CPU），文案是后端算的
-        assert!(
-            texts.iter().any(|t| t.contains("一次跑一个")),
-            "没画出配置建议行：{:?}",
-            texts
-        );
-
-        // 面板真的占了高度，不是画在控制栏上
-        assert!(
-            video_closed.height() - video_open.height() >= MODEL_BAR_H - 1.0,
-            "面板没占高度：开 {} 关 {}",
-            video_open.height(),
-            video_closed.height()
-        );
-    }
-
-    #[test]
-    fn frames_render_with_style_panel() {
-        let ctx = egui::Context::default();
-        let mut st = state(true);
-        st.style_open = true;
-        st.sub_style = crate::style::SubStyle {
-            fs_main: 48.0,
-            fs_sub: 40.0,
-            margin_v: 60.0,
-            ..Default::default()
-        };
-        let mut tbl = table(vec![seg("你好")]);
-        for _ in 0..2 {
-            let acts = run(&ctx, &st, &mut tbl);
-            assert!(!acts.iter().any(|a| matches!(a, UiAction::SetSubStyle(_))));
-        }
     }
 
     #[test]
@@ -3040,7 +4079,12 @@ mod tests {
         ];
         for _ in 0..3 {
             let acts = run(&ctx, &st, &mut tbl);
-            assert!(acts.is_empty(), "只是绘制不应产生操作");
+            // 设置按钮位置的每帧回报不算操作
+            assert!(
+                acts.iter()
+                    .all(|a| matches!(a, UiAction::SettingsAnchor(_))),
+                "只是绘制不应产生操作"
+            );
         }
     }
 
@@ -3433,8 +4477,9 @@ mod tests {
             "画面被面板挤没了：高 {}",
             video.height()
         );
+        // 左侧抽屉把手常驻（列表关着时 12 点），其余宽度全给画面
         assert!(
-            (video.width() - 1280.0).abs() <= 1.0,
+            (video.width() - (1280.0 - 12.0)).abs() <= 1.0,
             "视频区宽度 {}",
             video.width()
         );
@@ -3537,43 +4582,5 @@ mod tests {
                 .any(|a| matches!(a, UiAction::Seek(_) | UiAction::SeekPreview(_) | UiAction::SeekFinal(_))),
             "直播不能拖进度条"
         );
-    }
-
-    /// 直播地址条必须整条落在画面之上。
-    ///
-    /// 这条测试的存在意义：这个输入框之所以不做成弹窗，就是因为 egui 的浮层
-    /// 一压到画面区就会被 mpv 的子窗口吞掉（底栏倍速下拉就是这么废的）。
-    /// 哪天有人把它改成 overlay，这条会立刻红。
-    #[test]
-    fn live_bar_stays_above_the_video_rect() {
-        let ctx = egui::Context::default();
-        let mut st = state(false);
-        st.live_open = true;
-        let mut input = egui::RawInput::default();
-        input.screen_rect = Some(egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            egui::vec2(1280.0, 800.0),
-        ));
-        let mut video = egui::Rect::NOTHING;
-        let mut labels = Vec::new();
-        for i in 0..4 {
-            input.time = Some(i as f64 * 0.1);
-            let mut out = ctx.run_ui(input.clone(), |ui| {
-                let (_, r) = draw(ui, &st, None);
-                video = r;
-            });
-            labels = texts_of(&out);
-            out.textures_delta.clear();
-        }
-
-        let (_, bar) = labels
-            .iter()
-            .find(|(t, _)| t == "直播地址")
-            .expect("地址条的标签没画出来");
-        assert!(
-            bar.bottom() <= video.top() + 0.5,
-            "地址条压到画面区了：条 {bar:?}，画面 {video:?}"
-        );
-        assert!(video.height() > 500.0, "地址条把画面挤没了：{:?}", video);
     }
 }

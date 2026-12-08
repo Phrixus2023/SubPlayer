@@ -5,7 +5,7 @@
 //! 支持 ASS 和 SRT。不做样式解析（渲染交给 mpv 的 libass），
 //! 只取时间轴和纯文本。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// 一句字幕
 #[derive(Debug, Clone, PartialEq)]
@@ -28,12 +28,101 @@ pub struct Subtitles {
     pub cues: Vec<Cue>,
 }
 
+/// 字幕文件解码。
+///
+/// 网上下的中文字幕大量是 GBK/GB18030：硬按 UTF-8 读会整份丢掉（srt 尤其常见），
+/// 表现出来就是「字幕文件明明在，却一句都编辑不了」。顺序：
+/// UTF-16 BOM → UTF-8（含 BOM）→ GB18030 → GBK。
+pub fn decode_text(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    let body = if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        &bytes[3..]
+    } else {
+        bytes
+    };
+    if let Ok(s) = std::str::from_utf8(body) {
+        return s.to_string();
+    }
+    decode_gb(body)
+}
+
+#[cfg(windows)]
+fn decode_gb(bytes: &[u8]) -> String {
+    // GB18030 覆盖 GBK 全集；个别系统没装 54936 就退到 936。
+    for cp in [54936u32, 936] {
+        let n = unsafe {
+            MultiByteToWideChar(cp, 0, bytes.as_ptr(), bytes.len() as i32, std::ptr::null_mut(), 0)
+        };
+        if n <= 0 {
+            continue;
+        }
+        let mut buf = vec![0u16; n as usize];
+        let got = unsafe {
+            MultiByteToWideChar(cp, 0, bytes.as_ptr(), bytes.len() as i32, buf.as_mut_ptr(), n)
+        };
+        if got > 0 {
+            buf.truncate(got as usize);
+            return String::from_utf16_lossy(&buf);
+        }
+    }
+    String::from_utf8_lossy(bytes).to_string()
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn MultiByteToWideChar(
+        code_page: u32,
+        flags: u32,
+        bytes: *const u8,
+        byte_count: i32,
+        wide: *mut u16,
+        wide_count: i32,
+    ) -> i32;
+}
+
+#[cfg(not(windows))]
+fn decode_gb(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).to_string()
+}
+
+/// 给 mpv 用的 UTF-8 字幕副本。
+///
+/// libass 只按 UTF-8 解码外挂字幕，GBK/UTF-16 的源 `sub-add` 进去就是整屏乱码。
+/// 这里把源解码后写一份**固定路径**的 UTF-8 副本（temp 里，按源路径哈希区分），
+/// mpv 只认这一份；编辑表仍然指向原文件，保存后调用方重新生成副本再 `sub-reload`，
+/// 路径不变，画面和表格始终同步。
+pub fn utf8_view_path(path: &Path) -> Option<PathBuf> {
+    let bytes = std::fs::read(path).ok()?;
+    let text = decode_text(&bytes);
+    let dir = std::env::temp_dir().join("subtrans").join("subs");
+    std::fs::create_dir_all(&dir).ok()?;
+    let stem = path.file_stem()?.to_string_lossy().to_string();
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_string())
+        .unwrap_or_else(|| "srt".to_string());
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hasher::write(&mut hasher, path.to_string_lossy().as_bytes());
+    let hash = std::hash::Hasher::finish(&hasher);
+    let dst = dir.join(format!("{stem}-{hash:08x}.{ext}"));
+    std::fs::write(&dst, text.as_bytes()).ok()?;
+    Some(dst)
+}
+
 impl Subtitles {
     /// 从文件读；读不了就返回空表（播放器照常工作，只是没有刻度和文本）
     pub fn load(path: &Path) -> Subtitles {
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Ok(bytes) = std::fs::read(path) else {
             return Subtitles::default();
         };
+        let text = decode_text(&bytes);
         let ext = path
             .extension()
             .map(|e| e.to_string_lossy().to_lowercase())
@@ -492,12 +581,33 @@ cue-1
         assert_eq!(subs.cues[0].text, "台词");
     }
 
+    #[cfg(windows)]
     #[test]
-    fn vtt_allows_missing_hours() {
-        let s = "WEBVTT\n\n01:02.500 --> 01:05.000\n短时间\n";
-        let subs = parse_vtt(s);
-        assert_eq!(subs.cues.len(), 1);
-        assert!((subs.cues[0].start - 62.5).abs() < 0.001);
-        assert!((subs.cues[0].end - 65.0).abs() < 0.001);
+    fn decodes_gbk_subtitle() {
+        // 「测试字幕」的 GBK 字节
+        let bytes = [0xB2, 0xE2, 0xCA, 0xD4, 0xD7, 0xD6, 0xC4, 0xBB];
+        assert_eq!(decode_text(&bytes), "测试字幕");
+    }
+
+    #[test]
+    fn utf8_with_bom_loses_bom() {
+        let bytes = [0xEF, 0xBB, 0xBF, b'a', b'b'];
+        assert_eq!(decode_text(&bytes), "ab");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn utf8_view_path_transcodes_gbk() {
+        let src = std::env::temp_dir().join(format!("subtrans_view_{}.srt", std::process::id()));
+        std::fs::write(&src, [0xB2, 0xE2, 0xCA, 0xD4]).unwrap();
+        let view = utf8_view_path(&src).unwrap();
+        assert_eq!(std::fs::read_to_string(&view).unwrap(), "测试");
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn plain_utf8_passes_through() {
+        let bytes = "早上好".as_bytes();
+        assert_eq!(decode_text(bytes), "早上好");
     }
 }

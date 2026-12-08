@@ -47,6 +47,8 @@ pub enum Update {
     SubtitleReloaded(PathBuf),
     /// 状态变了（转录进度、句数等）
     StateChanged,
+    /// 音频波形到了（时间轴下方那条带子要重画）
+    Waveform(std::sync::Arc<crate::waveform::Waveform>),
 }
 
 /// 一次后台轮询的原始结果。合并状态、判断跳句和写临时字幕都留在
@@ -80,6 +82,8 @@ struct ReportRequest {
 pub struct Workbench {
     endpoint: Endpoint,
     job_id: String,
+    /// 字幕内容：bilingual / source / target。改了就要重拉 ASS（旧 ETag 作废）
+    mode: String,
     /// 后端给的 ETag，内容没变就回 304
     etag: Option<String>,
     /// 字幕临时文件路径
@@ -104,6 +108,13 @@ pub struct Workbench {
     report_in_flight: bool,
     report_rx: mpsc::Receiver<ReportResult>,
     report_tx: mpsc::Sender<ReportResult>,
+    /// 音频波形（时间轴用）。只在拿到第一份状态后拉一次，
+    /// 失败就记下来不再重试——没有音轨的任务回 404，反复问没意义。
+    waveform: Option<std::sync::Arc<crate::waveform::Waveform>>,
+    wave_in_flight: bool,
+    wave_failed: bool,
+    wave_rx: mpsc::Receiver<Option<std::sync::Arc<crate::waveform::Waveform>>>,
+    wave_tx: mpsc::Sender<Option<std::sync::Arc<crate::waveform::Waveform>>>,
 }
 
 impl Workbench {
@@ -111,9 +122,11 @@ impl Workbench {
         let subtitle_path = std::env::temp_dir().join(format!("subtrans_wb_{job_id}.ass"));
         let (poll_tx, poll_rx) = mpsc::channel();
         let (report_tx, report_rx) = mpsc::channel();
+        let (wave_tx, wave_rx) = mpsc::channel();
         Workbench {
             endpoint,
             job_id: String::from(job_id),
+            mode: String::from("bilingual"),
             etag: None,
             subtitle_path,
             last_state: None,
@@ -128,6 +141,11 @@ impl Workbench {
             report_in_flight: false,
             report_rx,
             report_tx,
+            waveform: None,
+            wave_in_flight: false,
+            wave_failed: false,
+            wave_rx,
+            wave_tx,
         }
     }
 
@@ -143,11 +161,11 @@ impl Workbench {
         )
     }
 
-    /// 字幕地址
+    /// 字幕地址。`mode` 让后端只排一种语言（双语 / 原文 / 译文）
     fn subtitle_url(&self) -> String {
         format!(
-            "http://{}:{}/api/jobs/{}/subtitles.ass",
-            self.endpoint.host, self.endpoint.port, self.job_id
+            "http://{}:{}/api/jobs/{}/subtitles.ass?mode={}",
+            self.endpoint.host, self.endpoint.port, self.job_id, self.mode
         )
     }
 
@@ -165,14 +183,53 @@ impl Workbench {
         )
     }
 
+    /// 音频峰值的地址（后端第一次算完会缓存到任务目录）
+    fn waveform_url(&self) -> String {
+        format!(
+            "http://{}:{}/api/jobs/{}/waveform",
+            self.endpoint.host, self.endpoint.port, self.job_id
+        )
+    }
+
     /// 偏移等一次性修改后，允许下一轮立即拉取新 ASS，而不是等满 2 秒。
     pub fn force_poll(&mut self) {
         self.last_poll = Instant::now() - POLL_INTERVAL;
     }
 
+    /// 切换字幕内容（bilingual / source / target）。
+    ///
+    /// URL 里带着 mode，换一种就是另一份 ASS；旧 ETag 必须清掉，
+    /// 否则服务器按旧标签回 304，画面上什么都不会变。
+    /// 返回 true 表示真的换了（false = 本来就是这个模式，别折腾 mpv 重载）。
+    pub fn set_mode(&mut self, mode: &str) -> bool {
+        let mode = if matches!(mode, "source" | "target" | "bilingual") {
+            mode
+        } else {
+            "bilingual"
+        };
+        if self.mode == mode {
+            return false;
+        }
+        self.mode = String::from(mode);
+        self.etag = None;
+        self.force_poll();
+        true
+    }
+
     /// 推进后台轮询并收取已完成的结果。没有结果时立即返回，绝不等待网络。
     pub fn poll(&mut self) -> Vec<Update> {
         let mut out = Vec::new();
+        // 波形是「一次拉、长期用」的资源：到了就存下，失败也别再重试
+        while let Ok(arrived) = self.wave_rx.try_recv() {
+            self.wave_in_flight = false;
+            match arrived {
+                Some(w) => {
+                    self.waveform = Some(w.clone());
+                    out.push(Update::Waveform(w));
+                }
+                None => self.wave_failed = true,
+            }
+        }
         while let Ok(result) = self.poll_rx.try_recv() {
             self.poll_in_flight = false;
             self.merge_poll_result(result, &mut out);
@@ -205,6 +262,27 @@ impl Workbench {
                 let _ = req.tx.send(PollResult { subtitle, state });
             });
         }
+
+        // 状态到手后再拉波形：后端要 ffmpeg 解一遍音轨（长片可能十几秒），
+        // 所以放独立线程、给足 60 秒，绝不挡字幕轮询这条主路。
+        if self.waveform.is_none()
+            && !self.wave_failed
+            && !self.wave_in_flight
+            && self.last_state.is_some()
+        {
+            self.wave_in_flight = true;
+            let ep = self.endpoint.clone();
+            let url = self.waveform_url();
+            let tx = self.wave_tx.clone();
+            std::thread::spawn(move || {
+                let parsed = http::get(&ep, &url, None, Duration::from_secs(60))
+                    .ok()
+                    .filter(|r| r.status == 200)
+                    .and_then(|r| crate::waveform::Waveform::parse(&r.body))
+                    .map(std::sync::Arc::new);
+                let _ = tx.send(parsed);
+            });
+        }
         out
     }
 
@@ -225,7 +303,10 @@ impl Workbench {
                     }
                     let text = resp.text();
                     if !text.trim().is_empty() {
-                        if let Err(e) = std::fs::write(&self.subtitle_path, text.as_bytes()) {
+                        if let Err(e) = crate::io_util::write_atomic(
+                            &self.subtitle_path,
+                            text.as_bytes(),
+                        ) {
                             eprintln!("写字幕临时文件失败：{e}");
                         } else if self.subtitle_ready {
                             out.push(Update::SubtitleReloaded(self.subtitle_path.clone()));
@@ -330,62 +411,19 @@ impl Workbench {
 ///
 /// 不想引 serde_json——这个接口字段固定，手写个极简取值就够。
 fn parse_state(json: &str) -> Option<WorkbenchState> {
+    let value = crate::json::Value::parse(json)?;
+    let field = |key: &str| value.get(key);
     let mut st = WorkbenchState::default();
-    st.status = json_string(json, "status").unwrap_or_default();
-    st.phase = json_string(json, "phase").unwrap_or_default();
-    st.source_name = json_string(json, "source_name").unwrap_or_default();
-    st.segments = json_number(json, "segments").unwrap_or(0.0) as usize;
-    st.sub_offset = json_number(json, "sub_offset").unwrap_or(0.0);
-    st.has_translation = json_bool(json, "has_translation").unwrap_or(false);
-    st.translated = json_number(json, "translated").unwrap_or(0.0).max(0.0) as usize;
-    st.progress = json_number(json, "progress").unwrap_or(0.0).clamp(0.0, 1.0);
-    st.stage = json_string(json, "stage").unwrap_or_default();
+    st.status = field("status").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    st.phase = field("phase").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    st.source_name = field("source_name").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    st.segments = field("segments").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0) as usize;
+    st.sub_offset = field("sub_offset").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    st.has_translation = field("has_translation").and_then(|v| v.as_bool()).unwrap_or(false);
+    st.translated = field("translated").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0) as usize;
+    st.progress = field("progress").and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(0.0, 1.0);
+    st.stage = field("stage").and_then(|v| v.as_str()).unwrap_or_default().to_string();
     Some(st)
-}
-
-/// 从 JSON 里取一个字符串字段
-fn json_string(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let start = json.find(&needle)? + needle.len();
-    let rest = &json[start..];
-    let colon = rest.find(':')? + 1;
-    let rest = &rest[colon..];
-    let rest = rest.trim_start();
-    if !rest.starts_with('"') {
-        return None;
-    }
-    let rest = &rest[1..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
-}
-
-/// 从 JSON 里取一个数字字段
-fn json_number(json: &str, key: &str) -> Option<f64> {
-    let needle = format!("\"{key}\"");
-    let start = json.find(&needle)? + needle.len();
-    let rest = &json[start..];
-    let colon = rest.find(':')? + 1;
-    let rest = rest[colon..].trim_start();
-    let end = rest
-        .find(|c: char| !(c.is_ascii_digit() || c == '-' || c == '.' || c == 'e' || c == '+'))
-        .unwrap_or(rest.len());
-    rest[..end].parse().ok()
-}
-
-/// 从 JSON 里取一个布尔字段
-fn json_bool(json: &str, key: &str) -> Option<bool> {
-    let needle = format!("\"{key}\"");
-    let start = json.find(&needle)? + needle.len();
-    let rest = &json[start..];
-    let colon = rest.find(':')? + 1;
-    let rest = rest[colon..].trim_start();
-    if rest.starts_with("true") {
-        Some(true)
-    } else if rest.starts_with("false") {
-        Some(false)
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]
@@ -406,6 +444,13 @@ mod tests {
         assert!(!st.has_translation);
         assert!((st.progress - 0.625).abs() < 1e-9);
         assert_eq!(st.stage, "转录中 80/128");
+    }
+
+    #[test]
+    fn parses_escaped_strings() {
+        let st = parse_state(r#"{"source_name":"a \"quoted\" \\ path.mp4","stage":"翻译 \"第 1 批\""}"#).unwrap();
+        assert_eq!(st.source_name, "a \"quoted\" \\ path.mp4");
+        assert_eq!(st.stage, "翻译 \"第 1 批\"");
     }
 
     #[test]
@@ -433,7 +478,24 @@ mod tests {
     fn media_and_subtitle_urls() {
         let wb = Workbench::new(Endpoint::default(), "job7");
         assert_eq!(wb.media_url(), "http://127.0.0.1:8765/api/media/job7");
-        assert!(wb.subtitle_url().ends_with("/api/jobs/job7/subtitles.ass"));
+        assert!(wb
+            .subtitle_url()
+            .ends_with("/api/jobs/job7/subtitles.ass?mode=bilingual"));
         assert!(wb.playback_url().ends_with("/api/jobs/job7/playback"));
+    }
+
+    #[test]
+    fn switching_mode_drops_etag_and_takes_effect() {
+        let mut wb = Workbench::new(Endpoint::default(), "job7");
+        // 同一种模式：不算切换，别让调用方白白 reload 一次
+        assert!(!wb.set_mode("bilingual"));
+        // 换一种：URL 跟着变，旧 ETag 必须清掉（否则服务器回 304 永远不刷新）
+        assert!(wb.set_mode("target"));
+        assert!(wb.subtitle_url().ends_with("?mode=target"));
+        assert!(wb.etag.is_none());
+        // 乱写的模式落回双语，不能让后端收到一个它不认识的值
+        wb.etag = Some("W/\"x\"".to_string());
+        assert!(wb.set_mode("nonsense"));
+        assert!(wb.subtitle_url().ends_with("?mode=bilingual"));
     }
 }

@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 
 use crate::http::{self, Endpoint};
 
-const START_TIMEOUT: Duration = Duration::from_secs(45);
+const START_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(300);
-const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 由播放器创建的后端。Drop 时结束整棵进程树；复用的已有后端不会进这里。
 pub struct OwnedBackend {
@@ -83,7 +83,7 @@ fn status_ok(ep: &Endpoint) -> bool {
 /// release: <root>/rust/player/target/release/player.exe
 /// debug:   <root>/rust/player/target/debug/deps/player.exe
 /// 最多向上 8 层，避免播放器被放到很深的目录时做无意义遍历。
-fn find_project_root(exe: &Path) -> Option<PathBuf> {
+pub(crate) fn find_project_root(exe: &Path) -> Option<PathBuf> {
     for dir in exe.ancestors().skip(1).take(8) {
         if dir.join("app").join("main.py").is_file() {
             return Some(dir.to_path_buf());
@@ -108,10 +108,17 @@ fn python_exe(root: &Path) -> Option<PathBuf> {
     None
 }
 
+const LOG_LIMIT: u64 = 8 * 1024 * 1024;
+
 fn open_log(root: &Path) -> Result<fs::File, String> {
     let dir = root.join("logs");
     fs::create_dir_all(&dir).map_err(|e| format!("无法创建 {}：{e}", dir.display()))?;
     let path = dir.join("player-backend.log");
+    if fs::metadata(&path).map(|m| m.len() >= LOG_LIMIT).unwrap_or(false) {
+        let backup = dir.join("player-backend.log.1");
+        let _ = fs::remove_file(&backup);
+        let _ = fs::rename(&path, &backup);
+    }
     OpenOptions::new()
         .create(true)
         .append(true)
@@ -218,10 +225,31 @@ mod tests {
     }
 
     #[test]
+    fn oversized_log_is_rotated_before_open() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "subplayer-log-test-{}-{unique}",
+            std::process::id()
+        ));
+        let logs = root.join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let path = logs.join("player-backend.log");
+        fs::write(&path, vec![b'x'; LOG_LIMIT as usize]).unwrap();
+        let file = open_log(&root).unwrap();
+        drop(file);
+        assert!(!path.exists() || fs::metadata(&path).unwrap().len() == 0);
+        assert_eq!(fs::metadata(logs.join("player-backend.log.1")).unwrap().len(), LOG_LIMIT);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn finds_source_root_from_player_target() {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
         let expected = manifest.ancestors().nth(2).unwrap();
-        let exe = manifest.join("target/release/subtrans-player.exe");
+        let exe = manifest.join("target/release/subplayer.exe");
         assert_eq!(find_project_root(&exe), Some(expected.to_path_buf()));
     }
 }

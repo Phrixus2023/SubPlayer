@@ -9,23 +9,21 @@ pub enum SubtitleEditMode {
     Timeline,
 }
 
-impl SubtitleEditMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Off => "关闭编辑",
-            Self::Table => "方案1 · 字幕表",
-            Self::Timeline => "方案2 · 时间线字幕",
-        }
-    }
-
-    /// 顶栏分段按钮上的短名字：不带解释，省横向空间
-    pub fn short_label(self) -> &'static str {
-        match self {
-            Self::Off => "关",
-            Self::Table => "方案1",
-            Self::Timeline => "方案2",
-        }
-    }
+/// 设置页。
+///
+/// 界面由画面左上角的原生浮窗画（settings_float.rs），这里只是主线程的状态标签。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsPage {
+    #[default]
+    Menu,
+    /// 字幕的二级菜单：关闭 / 字幕方案 1 / 字幕方案 2 / 字幕样式
+    SubtitleMenu,
+    /// 字幕样式（四个滑杆那一页）
+    Subtitle,
+    /// 界面语言（左边语言清单，右边主菜单）
+    Language,
+    /// 关于：版本 / 内核 / 模型 / 代码库
+    About,
 }
 
 /// 画面纹理（render API 模式才有；老路子画面是独立子窗口）
@@ -49,7 +47,6 @@ pub struct Caption {
 /// 这一帧要画的东西
 pub struct UiState {
     pub media_name: String,
-    pub engine_desc: String,
     pub subtitle_cues: usize,
     pub position: f64,
     pub duration: f64,
@@ -58,7 +55,22 @@ pub struct UiState {
     pub speed: f64,
     pub paused: bool,
     pub fullscreen: bool,
+    /// 窗口是否置顶（置顶按钮点亮的依据）
+    ///
+    /// 顶栏的置顶按钮已经收进设置菜单里，egui 侧暂时没人读它；
+    /// 留着是因为 main 仍按它决定 `SetWindowPos(HWND_TOPMOST)` 的状态显示。
+    #[allow(dead_code)]
+    pub always_on_top: bool,
     pub show_playlist: bool,
+    /// 当前有没有打开媒体（空窗口要画 logo + 提示，别去画音频舞台）
+    pub has_media: bool,
+    /// 启动后还没打开任何媒体时，画面中央那块 logo（解不出就是 None）
+    pub logo: Option<egui::TextureId>,
+    /// 播放列表侧栏的标签页：0 视频 / 1 直播 / 2 音频
+    pub playlist_tab: usize,
+    /// 直播列表：地址 + 名字 + 开播状态 + 自动录制开关
+    /// （持久化在 `%APPDATA%\subtrans\live.txt`，跟只存本次运行的 live_history 不同）
+    pub live_entries: Vec<crate::live_list::LiveEntry>,
     /// 播放列表：文件名 + 是否当前
     pub playlist: Vec<(String, bool)>,
     /// 播放列表每一项的字幕文件名
@@ -70,36 +82,38 @@ pub struct UiState {
     /// 用区间而不是起点：只有起点看不出「这句多长、两句之间空了多久」，
     /// 而对校对来说，句长和空隙比「有多少句」有用得多。
     pub cue_spans: Vec<(f64, f64)>,
+    /// 方案 2 时间轴的可见窗口：(起点秒, 时长秒)。
+    ///
+    /// 时长为 0 或超过总时长都算「全片」——这样默认不必知道 duration 就能画。
+    pub timeline_view: (f64, f64),
+    /// 方案 2 时间轴下方的音频波形（后端算好的峰值，没有音轨时为空）
+    pub waveform: Option<std::sync::Arc<crate::waveform::Waveform>>,
     /// 右下角浮层提示
     pub toast: Option<String>,
     /// 工作台联动状态（独立播放时为空）
     pub workbench_status: Option<String>,
+    /// 翻译目标语言清单（code, 展示名），后端 `/api/status` 下发；空时界面用兜底几种
+    pub languages: Vec<(String, String)>,
     /// 当前绑定的任务 id，任务中心据此标记“当前”。
     pub workbench_job: Option<String>,
     /// 转录/翻译进度 0.0~1.0（没有任务在跑时为空）
     pub workbench_progress: Option<f32>,
+    /// 本地字幕翻译进度（已翻句数 / 总句数），没有在翻时为空
+    pub translate_progress: Option<(usize, usize)>,
     /// 阶段文案，例如「转录中 80/128」
     pub workbench_stage: String,
     /// 有没有可显示的字幕表（工作台任务或已载入的本地字幕）
     pub has_table: bool,
     /// 字幕表是否来自独立本地文件；本地模式不调用任务保存/翻译接口。
     pub local_table: bool,
-    /// 本次运行是否已有可在资源管理器中定位的导出文件。
-    pub can_reveal_export: bool,
     /// 当前字幕编辑方案（工作台和本地字幕都可用）
     pub edit_mode: SubtitleEditMode,
     /// 方案 2：时间线上选中的字幕区间（媒体时间，秒）
     pub timeline_cue: Option<(f64, f64)>,
     /// 方案 2：画面里的字幕正处于「可打字」状态吗
     pub caption_editing: bool,
-    /// 当前字幕样式（后端下发，面板上拖的就是它）
+    /// 当前字幕样式（后端下发，设置里拖的就是它）
     pub sub_style: crate::style::SubStyle,
-    /// 样式面板展开着吗
-    pub style_open: bool,
-    /// 模型面板展开着吗
-    pub models_open: bool,
-    /// 当前可用权重清单（没展开、没拉到就是 None）
-    pub models: Option<crate::models::Catalog>,
     /// 画面（render API 模式）
     pub video: Option<VideoImage>,
     /// 当前媒体没有视频轨：视频区改成「字幕舞台」，铺不了画面
@@ -113,16 +127,6 @@ pub struct UiState {
     /// 直播没有时长、没法拖、也没字幕，进度条和倍速都要跟着换样子，
     /// 所以这个字段不是「顺带显示个标题」，而是切换整个播放态。
     pub live_title: Option<String>,
-    /// 直播地址条展开着吗
-    pub live_open: bool,
-    /// 地址条里的输入内容（每帧拷进 UI，改过再通过动作送回来）
-    pub live_input: String,
-    /// 正在解析地址（后台请求中）
-    pub live_busy: bool,
-    /// 地址条下面的提示：解析进度或失败原因
-    pub live_msg: String,
-    /// 刚展开地址条，要把光标放进输入框
-    pub live_focus: bool,
 }
 
 /// UI 上要响应的事件
@@ -138,16 +142,44 @@ pub enum UiAction {
     ToggleMute,
     /// 直接选择播放速度（倍）
     SetSpeed(f64),
+    /// 点开播放倍速菜单；`at` 是按钮的右上角（egui 点）。
+    /// 菜单是原生浮窗，由 main 照着这个锚点往上弹。
+    ToggleSpeedMenu { at: egui::Pos2 },
     ToggleFullscreen,
+    /// 窗口置顶开关（始终在最前）
+    ToggleAlwaysOnTop,
+    /// 网络中转开关：本机是否替 Yao 网络当中转（写偏好 + 重启宿主）
+    ToggleRelay,
+    /// 展开/收起设置抽屉
+    ToggleSettings,
+    /// 记住设置按钮右边缘（窗口逻辑点），菜单贴着它挂
+    SettingsAnchor(f32),
+    /// 界面语言：`auto` 或语言 code
+    SetUiLang(String),
+    /// 打开帮助文档
+    OpenHelp,
+    /// 设置抽屉翻页（菜单 → 字幕 / 模型）
+    SetSettingsPage(SettingsPage),
     TogglePlaylist,
+    /// 播放列表侧栏切标签页：0 视频 / 1 直播 / 2 音频
+    SetPlaylistTab(usize),
+    /// 播放历史里的某个直播地址
+    PlayLive(String),
+    /// 直播列表条目被右键：请求弹「录制 / 删除」小菜单
+    LiveMenu { index: usize, at: egui::Pos2 },
+    /// 打开第 i 条的录制面板（直播列表右键「录制…」）
+    LiveRecordPanel(usize),
+    /// 从直播列表里删掉第 i 条
+    LiveDelete(usize),
+    /// 展开直播地址条（侧栏「直播」页的添加入口）
+    LiveOpen,
     /// 播放列表里点第几项
-    PlayIndex(usize),
-    /// 打开系统文件框，添加一个或多个媒体到队列
+    PlayIndex(usize),    /// 打开系统文件框，添加一个或多个媒体到队列
     AddPlaylist,
     /// 从队列移除第几项（不删除磁盘文件、不停止播放）
     RemovePlaylist(usize),
-    /// 上移（-1）或下移（+1）第几项
-    MovePlaylist { index: usize, direction: i32 },
+    /// 在当前音频/视频分组内移动到相邻项（使用完整列表下标）。
+    MovePlaylist { from: usize, to: usize },
     /// 打开任务中心并进入新建转录表单
     NewJob,
     /// 展开/收起任务中心
@@ -156,61 +188,71 @@ pub enum UiAction {
     RefreshJobs,
     /// 打开/绑定一个历史任务
     OpenJob(String),
+    /// 任务列表上右键：在指针处弹出「删除任务」小菜单。
+    /// `at` 是 egui 点坐标（转屏幕坐标后摆浮窗），`job_id` 是那一行
+    OpenJobMenu { at: egui::Pos2, job_id: String },
     /// 关闭当前任务绑定，回到本地播放（不删除任务）
     CloseJob,
     /// 取消/继续/翻译任务；翻译会先打开并绑定任务。
     JobAction { job_id: String, action: String },
     /// 任务中心搜索/筛选/表单等状态由 UI 直接修改，无需动作。
-    /// 选择本机文件作为新建任务输入。
-    PickJobFiles,
-    /// 直接为指定本机绝对路径创建转录任务。
+    /// 直接为指定本机绝对路径创建转录任务（播放列表里的「转录这一条」）。
     TranscribePath(String),
-    /// 移除新建表单中的某个待转录路径。
-    RemoveJobPath(usize),
     /// 提交新建转录批次。
     SubmitNewJobs,
     /// 切换字幕编辑方案
     SetEditMode(SubtitleEditMode),
+    /// 画面字幕只显示其中一种语言：bilingual / source / target
+    SetSubDisplay(String),
+    /// 画面字幕总开关：关掉时画面上不出字幕（表、编辑、导出都不受影响）
+    SetSubVisible(bool),
     /// 为当前本地媒体选择并载入字幕文件
     LoadLocalSubtitle,
     /// 时间线上选中某句字幕并定位
     EditCue(usize),
+    /// 时间轴上拖字幕块：给出新的起止（秒，绝对时间）。
+    /// 夹紧（不越过邻居、最小时长）在 table 里做，这里只是"想把它放哪"。
+    SetCueSpan { index: usize, start: f64, end: f64 },
+    /// 时间轴上右键：请求弹出「新建 / 拆分 / 删除」小菜单。
+    /// `at` 是 egui 点坐标（转成屏幕坐标后摆浮窗），`row` 是按下位置覆盖的那一句。
+    OpenTimelineMenu {
+        at: egui::Pos2,
+        time: f64,
+        row: Option<usize>,
+    },
+    /// 在时间轴的这个时间点补一个空字幕块
+    NewCueAt(f64),
+    /// 把第 i 块从中间拆成两块
+    SplitCue(usize),
+    /// 删掉第 i 块
+    DeleteCue(usize),
+    /// 时间轴缩放/平移后的可见窗口（起点秒, 时长秒）。
+    /// UI 只管算「用户想看到哪一段」，夹紧和持久化由 main 做。
+    TimelineView { start: f64, span: f64 },
+    /// 自绘标题栏：最小化到任务栏
+    Minimize,
+    /// 自绘标题栏：最大化 / 还原
+    ToggleMaximize,
+    /// 自绘标题栏：关窗口（走 prepare_exit，先保存位置和样式）
+    RequestExit,
     /// 提交翻译（目标语言）
     TranslateJob(String),
     /// 把当前编辑写回任务 segments（不是导出到同目录）。
     RetrySave,
-    /// 把当前字幕存到源文件同目录
-    SaveToMedia,
+    /// 撤销上一步整表改动（Ctrl+Z）
+    Undo,
     /// 选择本机目标文件并导出当前字幕。
     ExportAs,
-    /// 在系统资源管理器中选中最近一次导出的文件。
-    RevealLastExport,
     /// 整体调整任务字幕偏移（秒）；0 为重置。
     SetSubtitleOffset(f64),
-    /// 存盘格式 / 内容类型换了（记住这一项，下次启动还用同一个）
-    ExportChoice { fmt: String, kind: String },
-    /// 丢掉本地改动，重新从后端载入整表
-    ReloadTable,
     /// 弹一条右下角提示（表格里的批量操作没法直接碰 main 的 toast）
     Toast(String),
-    /// 展开/收起字幕样式面板
-    ToggleStyle,
     /// 样式被拖过了（整份带回来，main 负责防抖推给后端）
     SetSubStyle(Box<crate::style::SubStyle>),
     /// 把第 i 句的时间轴挪 delta 秒（±0.1）
     NudgeCue(usize, f64),
     /// 展开/收起模型面板
-    ToggleModels,
-    /// 切换识别/翻译权重（只发要改的那一栏）
-    PickModel { kind: crate::models::Kind, key: String },
-    /// 地址条：输入框内容变了
-    LiveInput(String),
-    /// 地址条：按「开始观看」或回车
-    LiveSubmit(String),
-    /// 地址条：收起来
-    LiveCancel,
-    /// 光标已经放进地址条了（下一帧不用再抢焦点）
-    LiveFocused,
+    OpenModels,
     /// 停止直播，回到「没有媒体」的状态
     LiveStop,
 }

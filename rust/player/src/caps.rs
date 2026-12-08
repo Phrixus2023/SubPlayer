@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use crate::engine::Engine;
 use crate::json::Value;
-use crate::{http, positions, subs::Subtitles, workbench};
+use crate::{http, subs::Subtitles};
 
 /// 一个命令的参数
 pub struct Param {
@@ -529,7 +529,7 @@ pub fn lookup(name: &str) -> Option<&'static Command> {
 /// 能力清单（功能声明）：一份机器可读的自述
 pub fn manifest(engine: &str) -> Value {
     let mut v = Value::object();
-    v.set("name", Value::from("subtrans-player"));
+    v.set("name", Value::from("subplayer"));
     v.set("version", Value::from(env!("CARGO_PKG_VERSION")));
     v.set("protocol", Value::from("subtrans-control/1"));
     v.set("engine", Value::from(engine));
@@ -662,8 +662,12 @@ pub fn run(app: &mut crate::PlayerApp, name: &str, args: &Value) -> Result<Value
         "load_media" => {
             let path = need_str(args, "path")?;
             let sub = args.get("sub").and_then(|v| v.as_str()).map(PathBuf::from);
-            app.open_media(PathBuf::from(path), sub)?;
-            Ok(ok_value())
+            let opened = app.open_media(PathBuf::from(path), sub)?;
+            let mut v = ok_value();
+            if !opened {
+                v.set("scheduled", Value::from(true));
+            }
+            Ok(v)
         }
         "playlist" => Ok(playlist_json(app)),
         "playlist_add" => {
@@ -745,7 +749,11 @@ pub fn run(app: &mut crate::PlayerApp, name: &str, args: &Value) -> Result<Value
             let path = need_str(args, "path")?;
             let count = app.load_external_subtitle(Path::new(&path))?;
             let mut v = ok_value();
-            v.set("cues", Value::from(count as i64));
+            if let Some(count) = count {
+                v.set("cues", Value::from(count as i64));
+            } else {
+                v.set("scheduled", Value::from(true));
+            }
             Ok(v)
         }
         "reload_subtitle" => {
@@ -1035,6 +1043,10 @@ pub fn run(app: &mut crate::PlayerApp, name: &str, args: &Value) -> Result<Value
         }
         "set_workbench_job" => {
             let job_id = need_str(args, "job_id")?;
+            // 已做完的任务等于「视频 + 字幕文件」：直接按文件打开，不进任务库。
+            if app.try_open_done_job_as_files(&job_id) {
+                return Ok(ok_value());
+            }
             // 同一个任务重复挂载应当是幂等的：重新 open_url + load_table
             // 会打断播放，并可能用服务端旧内容覆盖还没落盘的编辑。
             if app
@@ -1050,42 +1062,12 @@ pub fn run(app: &mut crate::PlayerApp, name: &str, args: &Value) -> Result<Value
                 }
                 return Ok(ok_value());
             }
-            // 切到另一个任务前必须先保住当前表里未落盘的修改。
-            app.save_pending_table()
-                .map_err(|e| format!("当前任务字幕还没保存，已取消切换：{e}"))?;
-            let ep = app.backend.clone();
-            let wb = workbench::Workbench::new(ep, &job_id);
-            let url = wb.media_url();
-            let p = app
-                .player
-                .as_mut()
-                .ok_or_else(|| "播放器还没准备好".to_string())?;
-            p.open_url(&url)
-                .map_err(|e| format!("切换任务失败：{e:#}"))?;
-            app.workbench = Some(wb);
-            // 双击启动时要回到「最后看的那个任务」，这里也记一笔
-            crate::save_last_job(
-                &job_id,
-                &format!("{}:{}", app.backend.host, app.backend.port),
-            );
-            app.media = PathBuf::from(url);
-            app.position_key = positions::job_key(&job_id);
-            app.playlist.clear_current();
-            // 新媒体还没加载完：作废旧任务的待挂载字幕、刻度和轨道状态，
-            // 等新任务轮询到 SubtitleAdded / FileLoaded 后再挂新字幕。
-            app.media_loaded = false;
-            app.pending_subtitle = None;
-            app.subtitle = None;
-            app.subtitles = Subtitles::default();
-            app.has_video = true;
-            app.audio_misses = 0;
-            app.title = format!("subtrans 播放器 — 工作台 {job_id}");
-            if let Some(w) = app.window.as_ref() {
-                let _ = w.set_title(&app.title);
+            let scheduled = app.switch_workbench(&job_id)?;
+            let mut v = ok_value();
+            if scheduled {
+                v.set("scheduled", Value::from(true));
             }
-            // 字幕表跟着任务走：没有表的话原生界面就只能看不能改
-            app.load_table(&job_id);
-            Ok(ok_value())
+            Ok(v)
         }
         "fullscreen" => {
             app.toggle_fullscreen();

@@ -1,4 +1,11 @@
-﻿//! subtrans 桌面播放器（M1：egui 自建界面）
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+//! subtrans 桌面播放器（M1：egui 自建界面）
+//!
+//! 发布构建走 GUI 子系统：console 子系统双击时，Windows 10/11 的「默认终端」
+//! （Windows Terminal / ConPTY）会接管并弹一个终端窗口，运行时 ShowWindow
+//! 藏不掉它（拿到的是 Pseudoconsole 句柄）。GUI 子系统从根上不会建控制台；
+//! 从 cmd 里跑 `--describe` / `--control` 这类要 stdout 的入口再主动
+//! AttachConsole 接回父窗口，两边都不吃亏。
 //!
 //! 这一版在 M0（能播片）之上加了一整套自建界面：
 //! - 底部控制栏：播放/暂停、进度条（带字幕刻度）、时间码、音量、全屏
@@ -16,6 +23,7 @@
 //! 那种交换链和子 HWND 的合成会打架；OpenGL 走 GDI 合成路径，和子窗口共存是成熟方案。
 
 mod backend;
+mod appenv;
 mod caps;
 #[cfg(windows)]
 mod caption_edit;
@@ -24,16 +32,32 @@ mod dialog;
 mod engine;
 mod find;
 mod fonts;
+mod fullscreen_bar;
+mod help;
 mod host;
 mod http;
+mod i18n;
+mod io_util;
 mod jobs;
 mod json;
+mod logo;
 mod live;
+#[cfg(windows)]
+mod live_add;
+mod live_list;
+mod live_rec_win;
+mod live_status;
+#[cfg(windows)]
+mod model_win;
 mod models;
 mod mpv;
 mod playlist;
 mod positions;
 mod prefs;
+mod settings_float;
+#[cfg(windows)]
+mod speed_menu;
+mod timeline_menu;
 mod style;
 mod subs;
 mod table;
@@ -41,9 +65,13 @@ mod theme;
 mod ui;
 mod ui_types;
 mod video;
+mod waveform;
 #[cfg(windows)]
 mod video_menu;
+#[cfg(windows)]
+mod win_util;
 mod workbench;
+mod yao_apps;
 
 use anyhow::{anyhow, Result};
 use std::path::{Path, PathBuf};
@@ -59,22 +87,29 @@ use host::{HostRect, VideoHost};
 use positions::Positions;
 use prefs::Prefs;
 use subs::Subtitles;
-use ui_types::{Caption, SubtitleEditMode, UiAction, UiState, VideoImage};
+use ui_types::{Caption, SettingsPage, SubtitleEditMode, UiAction, UiState, VideoImage};
 use video::VideoSurface;
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowId};
+
+/// 任务栏 / Alt+Tab 图标：64×64 原始 RGBA（`assets/icon_64.rgba`，
+/// 由 `assets/icon.png` 缩出来）。
+///
+/// 用原始像素而不是 PNG：为了这张图标去引 `image` 依赖（连带一串解码器）
+/// 不值得，winit 正好只要 RGBA 数组。
+const ICON_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
 
 /// glutin 的 WGL 显示对象
 use glutin::api::wgl::display::Display as WglDisplay;
 use glutin::display::GlDisplay;
 
 fn usage() -> String {
-    "用法：subtrans-player <视频文件> [--sub <字幕文件>]\n\
-     \x20      subtrans-player --workbench <任务id> [--workbench-url 主机:端口]\n\
+    "用法：subplayer <视频文件> [--sub <字幕文件>]\n\
+     \x20      subplayer --workbench <任务id> [--workbench-url 主机:端口]\n\
      \n\
      AI 接入：\n\
      \x20   --describe            打印能力清单（JSON）后退出\n\
@@ -136,6 +171,73 @@ fn hide_own_console() {
 #[cfg(not(windows))]
 fn hide_own_console() {}
 
+/// GUI 子系统下 stdout 默认是空的。从终端跑 `--describe` / `--control`
+/// 这类要输出的入口时，把父控制台接回来，并重绑 stdout/stderr。
+/// 走管道（AI 调用方）时句柄本来就能继承，这里 attach 失败也不影响。
+#[cfg(all(windows, not(debug_assertions)))]
+fn attach_console_if_cli() {
+    use std::os::raw::{c_int, c_void};
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(process_id: u32) -> c_int;
+        fn GetStdHandle(kind: i32) -> *mut c_void;
+        fn SetStdHandle(kind: i32, handle: *mut c_void) -> c_int;
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            sec: *mut c_void,
+            disp: u32,
+            flags: u32,
+            template: *mut c_void,
+        ) -> *mut c_void;
+    }
+    const ATTACH_PARENT: u32 = 0xFFFF_FFFF;
+    const STD_OUTPUT: i32 = -11;
+    const STD_ERROR: i32 = -12;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_RW: u32 = 0x0000_0003;
+    const OPEN_EXISTING: u32 = 3;
+
+    let cli = std::env::args().skip(1).any(|a| {
+        matches!(
+            a.as_str(),
+            "--describe" | "--control" | "--mcp" | "--no-window" | "--version" | "--help"
+        ) || a.starts_with("--print")
+    });
+    if !cli {
+        return;
+    }
+    unsafe {
+        // 管道 / 重定向进来的句柄直接可用，别拿 CONOUT$ 覆盖掉——
+        // 覆盖了 `--describe > out.json` 就写进控制台、文件是空的。
+        let inherited = GetStdHandle(STD_OUTPUT);
+        if !inherited.is_null() && inherited as isize != -1 {
+            return;
+        }
+        if AttachConsole(ATTACH_PARENT) == 0 {
+            return; // 没有父控制台（Explorer 启动 / 已是唯一控制台）
+        }
+        let wide: Vec<u16> = "CONOUT$\0".encode_utf16().collect();
+        let h = CreateFileW(
+            wide.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_RW,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        );
+        if !h.is_null() && h as isize != -1 {
+            SetStdHandle(STD_OUTPUT, h);
+            SetStdHandle(STD_ERROR, h);
+        }
+    }
+}
+
+#[cfg(not(all(windows, not(debug_assertions))))]
+fn attach_console_if_cli() {}
+
 /// 启动失败时把原因告诉用户：控制台可能已经被藏起来，
 /// 所以既要落文件（双击也能事后查），又要在双击场景弹个窗。
 fn report_fatal(e: &anyhow::Error) {
@@ -162,11 +264,8 @@ fn report_fatal(e: &anyhow::Error) {
                 ty: u32,
             ) -> i32;
         }
-        fn wide(s: &str) -> Vec<u16> {
-            s.encode_utf16().chain(std::iter::once(0)).collect()
-        }
-        let body = wide(&format!("播放器没能启动：\n\n{msg}"));
-        let cap = wide("subtrans 播放器");
+        let body = crate::win_util::wide_cstr(&format!("播放器没能启动：\n\n{msg}"));
+        let cap = crate::win_util::wide_cstr("SubPlayer");
         // MB_ICONERROR | MB_OK = 0x10
         unsafe {
             MessageBoxW(std::ptr::null_mut(), body.as_ptr(), cap.as_ptr(), 0x10);
@@ -221,18 +320,55 @@ fn preferred_speed(prefs: &Prefs) -> f64 {
         .unwrap_or(ui::SPEED_DEFAULT)
 }
 
-/// 后端上这个任务还在吗——双击启动时用它决定要不要接着上次的任务。
+/// 一次任务详情探测的结果。
+///
+/// 完成的任务不续：它已经是「视频 + 字幕文件」了，自动跳回任务库里那份
+/// 字幕，用户去视频目录反而找不到——字幕看着像凭空冒出来的。
+struct JobPeek {
+    /// 还没做完（在跑、中断、可续）
+    unfinished: bool,
+    /// 源片路径（后端给的绝对路径，可能已不存在）
+    source: Option<PathBuf>,
+    /// 保存到磁盘的那份字幕（同上，可能已被移走）
+    saved: Option<PathBuf>,
+}
+
+/// 读一次任务详情（/api/jobs/{id}）。后端没起、任务已删都算 None。
 /// 超时给得很短：后端没起的话不该让窗口干等。
-fn job_alive(ep: &http::Endpoint, job_id: &str) -> bool {
-    matches!(
-        http::get(
-            ep,
-            &format!("/api/jobs/{job_id}/state"),
-            None,
-            Duration::from_millis(800)
-        ),
-        Ok(r) if r.status == 200
+fn job_state(ep: &http::Endpoint, job_id: &str) -> Option<JobPeek> {
+    let r = http::get(
+        ep,
+        &format!("/api/jobs/{job_id}"),
+        None,
+        Duration::from_millis(800),
     )
+    .ok()?;
+    if r.status != 200 {
+        return None;
+    }
+    let v = json::Value::parse(&r.text())?;
+    let status = v.get("status").and_then(json::Value::as_str).unwrap_or("");
+    let path = |key: &str| {
+        v.get(key)
+            .and_then(json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    };
+    Some(JobPeek {
+        // 只有真正「还没产出成品」的状态才算未完：transcribed / done 都已落盘，
+        // 一律按文件打开；transcribed 也算完成，否则转录完还得再开一套任务表。
+        unfinished: matches!(
+            status,
+            "pending" | "running" | "transcribing" | "translating" | "interrupted" | "cancelled"
+        ),
+        source: path("source_path"),
+        saved: path("saved_path"),
+    })
+}
+
+/// 上次看过的那份片子（positions.json 里最新的一条本地视频，文件还在才算）。
+fn last_played_media() -> Option<PathBuf> {
+    positions::Positions::load_default().latest_file()
 }
 
 struct Args {
@@ -382,6 +518,13 @@ enum StyleResult {
     Saved(Result<style::SubStyle, String>),
 }
 
+/// CPU / 显卡名字里的 `(R)`、`(TM)`、多余空格：一行放得下才不挤
+#[cfg(windows)]
+fn tidy(name: &str) -> String {
+    let cleaned = name.replace("(R)", "").replace("(TM)", "").replace(" CPU ", " ");
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// 后台模型请求的结果。
 ///
 /// 切换要等后端停侧车，可能磨几秒——必须走后台，不能卡 UI。
@@ -389,12 +532,32 @@ enum ModelsResult {
     Loaded(Result<models::Catalog, String>),
     /// 带上切的是哪一栏，提示里才能说清「下次转录/翻译」哪一个会用新权重
     Applied(models::Kind, Result<models::Catalog, String>),
+    /// 模型库清单（本地在不在、缺的在下到哪一步了）
+    Library(Result<models::Library, String>),
+    /// 一次「开始下载」请求的受理结果
+    Downloaded(Result<(), String>),
+    /// 模型页「重新检测」：只回一档新算出来的硬件结论
+    Hardware(Result<models::Plan, String>),
 }
 
 /// 直播地址解析结果（后台线程送回主线程）
 enum LiveResult {
     Resolved(Result<live::Resolved, String>),
 }
+
+/// 直播列表的后台任务结果：一轮开播探测 / 一次录制请求
+///
+/// 两条共用一个通道：它们本来就都是「直播列表的事」，也都是后台线程写、
+/// 主线程读，拆成两个通道只会多一份样板。
+enum LiveScan {
+    /// 一轮探测：(每个地址的状态, 录制任务表)
+    Statuses(Result<(Vec<live_status::Status>, Vec<live_status::RecJob>), String>),
+    /// 一次录制请求：地址、是不是 start、结果
+    Rec(Result<live_status::RecJob, String>, bool),
+}
+
+/// 开播检测的间隔。30 秒是折中：再密会把抖音页面刷太狠，再疏「开播了没」会明显滞后。
+const LIVE_SCAN_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// 任务自己的保存设置优先；旧后端没有这些字段时才使用全局偏好。
 fn job_save_choice(job: Option<&jobs::JobSummary>, prefs: &Prefs) -> (String, String) {
@@ -441,15 +604,41 @@ struct JobMutationResult {
 enum PendingAfterSave {
     Translate { job_id: String, lang: String },
     ExportAs { job_id: String, kind: String, fmt: String, path: PathBuf },
-    SaveCopy { job_id: String, kind: String, fmt: String },
+}
+
+/// 离开当前字幕表前，先确保旧表保存成功，再执行真正的切换。
+/// 等待期间不阻塞 UI，也不提前改变播放列表或任务绑定。
+#[derive(Debug, Clone)]
+enum PendingSwitch {
+    Media {
+        media: PathBuf,
+        subtitle: Option<PathBuf>,
+        playlist_item: Option<playlist::Item>,
+    },
+    ExternalSubtitle(PathBuf),
+    Live(live::Resolved),
+    Workbench(String),
+    CloseJob {
+        source: Option<PathBuf>,
+    },
+}
+
+impl PendingSwitch {
+    fn label(&self) -> &'static str {
+        match self {
+            PendingSwitch::Media { .. } => "切换媒体",
+            PendingSwitch::ExternalSubtitle(_) => "载入字幕",
+            PendingSwitch::Live(_) => "进入直播",
+            PendingSwitch::Workbench(_) => "切换任务",
+            PendingSwitch::CloseJob { .. } => "关闭任务",
+        }
+    }
 }
 
 impl PendingAfterSave {
     fn job_id(&self) -> &str {
         match self {
-            Self::Translate { job_id, .. }
-            | Self::ExportAs { job_id, .. }
-            | Self::SaveCopy { job_id, .. } => job_id,
+            Self::Translate { job_id, .. } | Self::ExportAs { job_id, .. } => job_id,
         }
     }
 
@@ -457,9 +646,29 @@ impl PendingAfterSave {
         match self {
             Self::Translate { .. } => "translate",
             Self::ExportAs { .. } => "export",
-            Self::SaveCopy { .. } => "save_copy",
         }
     }
+}
+
+/// 本地翻译的一批结果：`start` 是这批在表里的起始行，`done/total` 供顶栏画进度。
+struct LocalTranslateResult {
+    request: u64,
+    generation: u64,
+    start: usize,
+    done: usize,
+    total: usize,
+    result: Result<Vec<String>, String>,
+}
+
+/// 后台启动本机后端的结果。上次任务是否存在也在后台探测，避免阻塞首窗。
+struct BackendStartup {
+    owned: Option<backend::OwnedBackend>,
+    restore_job: Option<String>,
+    /// 没有可续任务时，接着打开上次看过的那个片子（字幕只认同目录文件）
+    restore_media: Option<PathBuf>,
+    /// 那份字幕的文件（后端记的 saved_path，仍在磁盘上才算）
+    restore_subtitle: Option<PathBuf>,
+    error: Option<String>,
 }
 
 /// 整个应用状态
@@ -492,20 +701,80 @@ struct PlayerApp {
     toast: Option<(String, Instant)>,
     /// 窗口在全屏吗
     fullscreen: bool,
+    /// 窗口是否置顶（SetWindowPos 的 HWND_TOPMOST 状态）
+    always_on_top: bool,
+    /// 设置抽屉展开着吗（右下角齿轮）
+    settings_open: bool,
+    /// 刚刚因为「点了别处」把设置菜单收掉的时间点：
+    /// 同一击里顺带点到的齿轮按钮不该再把它打开。
+    settings_dismissed_at: Option<Instant>,
+    /// 设置抽屉当前页：菜单 / 字幕 / 模型
+    settings_page: SettingsPage,
+    /// 播放列表侧栏当前标签页：0 视频 / 1 直播 / 2 音频
+    playlist_tab: usize,
+    /// 直播列表：地址 + 名字 + 自动录制；落盘在 `%APPDATA%\subtrans\live.txt`
+    live_list: live_list::LiveList,
+    /// 直播列表右键菜单指向第几条（浮窗和时间轴菜单共用同一个原生窗口）
+    live_menu_target: Option<usize>,
+    /// 「录制」面板开着吗（面板本体在 live_rec_win.rs，是独立原生窗口）
+    live_rec_open: bool,
+    /// 「录制」面板正在编辑第几条直播
+    live_rec_target: Option<usize>,
+    /// 面板上刚点了开始/停录的时刻：按钮先显示「处理中…」，别让人连点
+    live_rec_fired: Option<Instant>,
+    /// 手动停过、这一轮开播别自动起的地址（下场开播 / 手动开录就清掉）
+    live_auto_skip: Option<String>,
+    /// 全屏时那枚「退出全屏」小条（原生浮窗，见 fullscreen_bar.rs）
+    #[cfg(windows)]
+    fs_bar: Option<fullscreen_bar::Bar>,
+    /// 光标上一次的位置 / 移动时刻：全屏里靠它判断「手在动」和「停手了」
+    fs_cursor: Option<(i32, i32)>,
+    fs_move_at: Option<Instant>,
+    /// 进全屏前的窗口位置与大小（退出时按它还原，别让 winit 自己按 DPI 偏出去）
+    fs_restore: Option<(i32, i32, u32, u32)>,
+    /// 任务中心右键菜单指向哪个任务（`None` = 这个浮窗此刻不是任务菜单）
+    job_menu_target: Option<String>,
+    /// 开播检测后台线程的结果通道
+    live_scan_tx: mpsc::Sender<LiveScan>,
+    live_scan_rx: mpsc::Receiver<LiveScan>,
+    /// 有一轮探测在飞（别叠起来）
+    live_scan_in_flight: bool,
+    /// 这一轮是什么时候发出的（线程意外死掉时靠它兜底解卡）
+    live_scan_since: Instant,
+    /// 下一轮探测的时间点（每 30 秒一次）
+    live_scan_due: Instant,
+    /// 最近一次拿到的录制任务表（「录制中」标记 + 自动录制去重都用它）
+    live_recs: Vec<live_status::RecJob>,
+    /// 正在飞的录制请求（地址 + 发出时间；同一时刻只发一个）
+    live_rec_in_flight: Option<(String, Instant)>,
     /// 当前按着哪些修饰键（Ctrl/Alt 的组合不该触发单键快捷键）
     mods: winit::keyboard::ModifiersState,
     /// 播放列表面板展开
     show_playlist: bool,
+    /// 空画面中央的 logo 纹理（启动时加载一次）
+    logo: Option<egui::TextureHandle>,
     /// 引擎描述
     engine_desc: String,
     /// 等文件加载完再挂上的字幕
     pending_subtitle: Option<PathBuf>,
     /// 工作台联动（None = 独立播放）
     workbench: Option<workbench::Workbench>,
+    /// 画面字幕显示哪种：bilingual / source / target。
+    /// 只影响工作台任务拉下来的 ASS；本地外挂字幕文件是死的，切不了。
+    sub_display: String,
+    /// 界面语言偏好：`auto`（跟随系统）或某个 code，存 prefs 的 `ui_lang`
+    lang_pref: String,
+    /// 画面字幕总开关（prefs 里存 `sub_visible`）。关掉时 mpv 的
+    /// `sub-visibility` 置 false，字幕表 / 编辑 / 导出一概照旧。
+    sub_visible: bool,
     /// 工作台后端地址（AI 接入时用来操作任务：不绑定任务也能用）
     backend: http::Endpoint,
     /// 本进程按需拉起的后端；退出 PlayerApp 时结束它，复用的已有后端为 None。
     _owned_backend: Option<backend::OwnedBackend>,
+    backend_ready_rx: mpsc::Receiver<BackendStartup>,
+    #[allow(dead_code)] // 保持发送端存活，接收端断开时能明确结束轮询。
+    backend_ready_tx: mpsc::Sender<BackendStartup>,
+    startup_restore_job: Option<String>,
     /// 原生任务中心的列表、表单和异步操作。
     jobs: jobs::Center,
     /// 上次已落盘的新建任务偏好，避免每帧写文件。
@@ -521,10 +790,13 @@ struct PlayerApp {
     table_load_tx: mpsc::Sender<table::LoadResult>,
     table_load_in_flight: Option<u64>,
     table_load_generation: u64,
-    /// 任务中心发起翻译时，等待对应任务字幕表载入后自动提交。
-    pending_translate: Option<(String, String)>,
+    /// 任务刚建好时置位：字幕表一载入就切「列表编辑字幕」，
+    /// 不管偏好里上次选的是什么（用户要的是「转完直接看着表」）。
+    force_table_mode: bool,
     /// 翻译/导出时若后台保存尚未结束，等保存成功后再执行，避免同步等待网络。
     pending_after_save: Option<PendingAfterSave>,
+    /// 媒体/任务切换在旧表保存成功后继续；值为 (表代际, 切换)。
+    pending_switch: Option<(u64, PendingSwitch)>,
     /// 原生另存为的后台 HTTP + 写文件结果。
     export_rx: mpsc::Receiver<Result<PathBuf, String>>,
     export_tx: mpsc::Sender<Result<PathBuf, String>>,
@@ -533,19 +805,39 @@ struct PlayerApp {
     job_mutation_tx: mpsc::Sender<JobMutationResult>,
     /// 防止重复提交翻译或同目录保存。
     job_mutation_in_flight: bool,
-    /// 最近一次成功导出的文件，供“打开所在位置”使用。
-    last_export_path: Option<PathBuf>,
+    /// 本地字幕翻译（没有任务，直接调 /api/translate）：后台线程 + 结果通道
+    local_translate_rx: mpsc::Receiver<LocalTranslateResult>,
+    local_translate_tx: mpsc::Sender<LocalTranslateResult>,
+    /// 正在翻译的目标语言；None 表示空闲
+    local_translate_lang: Option<String>,
+    /// 本地媒体的波形拉取（路径 + 波形）；本地表没有任务 id，走 /api/waveform?path=
+    wave_tx: mpsc::Sender<(PathBuf, Option<std::sync::Arc<waveform::Waveform>>)>,
+    wave_rx: mpsc::Receiver<(PathBuf, Option<std::sync::Arc<waveform::Waveform>>)>,
+    /// 本地翻译的分批进度（已翻句数 / 总句数）；空闲时为 0
+    local_translate_done: usize,
+    local_translate_total: usize,
+    /// 标识当前字幕表，防止切换任务/字幕后旧译文写进新表。
+    table_generation: u64,
+    local_translate_request: u64,
+    /// 工作台绑定周期；解绑后，旧偏移响应不能结束新任务的请求。
+    workbench_generation: u64,
     /// 最后一次本地偏移修改及待提交值；短时间内不让旧轮询快照覆盖拖动。
     offset_edit_at: Option<Instant>,
     offset_pending: Option<(String, f64)>,
     offset_in_flight: Option<(String, f64)>,
     offset_failures: u32,
-    offset_tx: mpsc::Sender<(String, f64, Result<(), String>)>,
-    offset_rx: mpsc::Receiver<(String, f64, Result<(), String>)>,
+    offset_tx: mpsc::Sender<(u64, String, f64, Result<(), String>)>,
+    offset_rx: mpsc::Receiver<(u64, String, f64, Result<(), String>)>,
     /// 当前字幕编辑方案：右侧字幕表 / 时间线字幕 / 关闭
     edit_mode: SubtitleEditMode,
     /// 方案 2 当前编辑的第几句；输入框有焦点时冻结，不随播放跳句
+    /// 方案 2：时间轴上选中的那一句
     timeline_row: Option<usize>,
+    /// 方案 2 时间轴的可见窗口：(起点秒, 时长秒)。时长 0 = 全片。
+    timeline_view_start: f64,
+    timeline_view_span: f64,
+    /// 方案 2 时间轴下方的音频波形（工作台任务才有；本地字幕为空）
+    waveform: Option<std::sync::Arc<waveform::Waveform>>,
     /// 方案 2：画面里的字幕此刻是否处于「可以打字」的状态（双击进入）
     caption_editing: bool,
     /// 进入编辑时这一句的原文/译文快照，Esc 用它还原
@@ -555,10 +847,16 @@ struct PlayerApp {
     caption_commands: Rc<RefCell<Vec<caption_edit::EditorCommand>>>,
     #[cfg(windows)]
     caption_editor: Option<caption_edit::CaptionEditor>,
-    /// 字幕样式（后端是唯一真源，这里只是缓存 + 面板上的当前值）
+    /// 字幕样式（后端是唯一真源，这里只是缓存 + 设置里的当前值）
     sub_style: style::SubStyle,
-    /// 样式面板展开着吗
-    style_open: bool,
+    /// 画面左上角的悬浮设置按钮（原生 owner 浮窗，压得住 mpv 的子窗口）
+    #[cfg(windows)]
+    settings_float: Option<settings_float::FloatSettings>,
+    /// 独立的模型设置窗口（原生浮窗，见 model_win.rs）
+    #[cfg(windows)]
+    model_win: Option<model_win::ModelWin>,
+    /// 模型设置窗口开着吗（设置菜单里点「模型」时先收菜单再开它）
+    model_open: bool,
     /// 样式改过、还没推回后端（防抖用）
     style_edit_at: Option<Instant>,
     /// 已经从后端拉到过样式了吗（启动时后端可能还没起，见 fetch_style）
@@ -570,36 +868,74 @@ struct PlayerApp {
     style_tx: mpsc::Sender<StyleResult>,
     style_load_in_flight: bool,
     style_save_in_flight: bool,
-    /// 模型面板展开着吗
-    models_open: bool,
     /// 最近一次拉到的权重清单（没拉过就是 None）
     models: Option<models::Catalog>,
+    /// 模型库：本该有哪些权重、缺的在下到哪了（没拉过就是 None）
+    model_lib: Option<models::Library>,
     models_rx: mpsc::Receiver<ModelsResult>,
     models_tx: mpsc::Sender<ModelsResult>,
     models_load_in_flight: bool,
     models_save_in_flight: bool,
+    lib_in_flight: bool,
+    /// 拉不到模型库时只抱怨一次（后端没起时会每 3 秒重试一次）
+    lib_warned: bool,
+    /// 模型库状态签名（`名字:状态` 拼起来）：只在「缺→有」这种变化时才重扫清单，
+    /// 不然下载进度每跳 1% 都会触发一次目录扫描
+    lib_state_sig: String,
+    /// 刚下完的权重点行选中时清单还是旧快照，扫不到它：记下点的是哪个模型，
+    /// 清单刷回来再替他点一次
+    pending_pick: Option<String>,
+    /// 下次允许再拉模型库的时刻（下载中就是轮询节拍，失败就退避）
+    lib_poll_at: Instant,
     /// 上次尝试拉权重清单的时间（启动时后端可能还没起，失败隔 5 秒再试）
     last_models_try: Instant,
     /// 硬件分档的提醒只弹一次，别每隔几秒唠叨一遍
     plan_warned: bool,
+    /// 模型页「重新检测」在跑（按钮上显示「检测中…」）
+    plan_checking: bool,
+    /// 上次提示过的「自动回落 CPU」说明：变了才再弹一次
+    plan_fallback: String,
     /// 媒体已经加载完成（sub-add 必须等这个）
     media_loaded: bool,
     /// 正在看的抖音直播（None = 普通媒体）
     live: Option<live::Resolved>,
-    /// 地址条展开着吗
+    /// 「添加直播」弹窗开着吗（弹窗本体在 live_add.rs，是独立原生窗口）
     live_open: bool,
-    /// 地址条里的输入内容
+    /// 最近一次提交的地址（开始观看成功后用它进直播列表）
     live_input: String,
     /// 正在等后端解析（后台请求中）
     live_busy: bool,
-    /// 地址条下面的提示：进度或失败原因
+    /// 弹窗标题右侧的提示：进度或失败原因
     live_msg: String,
-    /// 刚展开地址条，下一帧把光标塞进输入框
-    live_focus: bool,
+    /// 「添加直播」弹窗（原生浮窗，见 live_add.rs）
+    #[cfg(windows)]
+    live_add: Option<live_add::LiveAdd>,
+    /// 「录制」面板（原生浮窗，见 live_rec_win.rs）
+    #[cfg(windows)]
+    live_rec_win: Option<live_rec_win::LiveRecWin>,
     live_rx: mpsc::Receiver<LiveResult>,
     live_tx: mpsc::Sender<LiveResult>,
     /// 右键是否按着：跨帧判边沿用（和双击判定的做法一样）
     right_down: bool,
+    /// 左键单击画面的状态：mpv 子窗口不转发鼠标消息，只能自己轮询
+    video_click: video_menu::LeftClick,
+    /// 设置卡片的锚点（屏幕坐标）。None = 顶栏按钮下面那处默认位置；
+    /// Some = 画面右键点出来的位置（菜单就长在指针旁边）
+    settings_anchor: Option<(i32, i32)>,
+    /// 中转开关的乐观值（点了先按目标显示，宿主重起回来再以后端为准）
+    relay_pending: Option<(bool, std::time::Instant)>,
+    /// 顶栏「设置」按钮的右边缘（窗口内逻辑点）。菜单要贴着它挂，
+    /// 不再固定“窗口右边留 18 点”——那样按钮一挪，菜单就孤零零地飘着。
+    settings_btn_right: Option<f32>,
+    /// 控制栏的倍速菜单（同一套路的原生浮窗，见 speed_menu.rs）
+    speed_menu: Option<speed_menu::SpeedMenu>,
+    /// 时间轴右键菜单（同上，见 timeline_menu.rs）：新建 / 拆分 / 删除字幕块
+    timeline_menu: Option<timeline_menu::TimelineMenu>,
+    /// 时间轴菜单弹出时记下的「指针时间 + 指针下的行号」。
+    /// 菜单是独立窗口，点了哪一项只能回一个序号，具体对哪一句得靠这里记着。
+    timeline_menu_target: Option<(f64, Option<usize>)>,
+    /// 上次有效单击的时刻：双击的第二下不再切换，否则会「暂停又播放」
+    last_click_at: Option<Instant>,
     /// --live 给的开播地址，等播放器起来后再发请求
     startup_live: Option<String>,
     /// 断点记忆：各片子的播放位置
@@ -641,6 +977,8 @@ struct PlayerApp {
     exit_save_started: bool,
     /// 不开窗口（无界面模式）
     no_window: bool,
+    /// Yao 应用宿主客户端：托管 yaoapp.exe、声明自己、读同类在线数
+    yao: yao_apps::YaoApps,
 }
 
 /// glutin 的窗口 surface（类型别名太长，藏起来）
@@ -654,6 +992,8 @@ type GlCurrent = <GlContext as glutin::context::NotCurrentGlContext>::PossiblyCu
 struct Gui {
     ctx: egui::Context,
     egui_glow: egui_glow::EguiGlow,
+    /// 空画面中央的 logo 纹理（启动时加载一次）
+    logo: Option<egui::TextureHandle>,
     /// GL 上下文本身。必须留着：它一掉，egui 的 painter 就没东西可画了
     _gl: Arc<glow::Context>,
     /// glutin 的窗口 surface
@@ -747,6 +1087,52 @@ impl PlayerApp {
     }
 
     fn handle_key(&mut self, key: Key) {
+        // 模型设置窗口开着时，Esc 先关它
+        if self.model_open {
+            if let Key::Named(NamedKey::Escape) = key {
+                self.close_model_win();
+                return;
+            }
+        }
+        // 设置菜单开着时，Esc 先收菜单，不要顺手退全屏（用户想关的是菜单）
+        if self.settings_open {
+            if let Key::Named(NamedKey::Escape) = key {
+                self.settings_open = false;
+                self.settings_page = SettingsPage::Menu;
+                return;
+            }
+        }
+        // 画面右键菜单同理：Esc 只收菜单
+        if let Key::Named(NamedKey::Escape) = key {
+            // 「添加直播」弹窗开着时，Esc 只关弹窗（焦点还在主窗口的那一下就落在这）
+            if self.live_open {
+                self.close_live_add();
+                return;
+            }
+            // 时间轴右键菜单（原生浮窗）最先收
+            if let Some(m) = self.timeline_menu.as_ref() {
+                if m.is_open() {
+                    m.close();
+                    self.timeline_menu_target = None;
+                    self.live_menu_target = None;
+                    return;
+                }
+            }
+            #[cfg(windows)]
+            {
+                if let Some(menu) = self.speed_menu.as_ref() {
+                    if menu.is_open() {
+                        menu.close();
+                        return;
+                    }
+                }
+            }
+            // 菜单都收干净了，Esc 才退出全屏（浮层优先，别一键两用）
+            if self.fullscreen {
+                self.toggle_fullscreen();
+                return;
+            }
+        }
         // 速度快捷键不需要先拿到引擎：无窗口/延迟初始化时也能先记目标值。
         match key {
             Key::Character(c) if c.as_str() == "[" => {
@@ -848,14 +1234,179 @@ impl PlayerApp {
     }
 
     fn toggle_fullscreen(&mut self) {
-        let Some(w) = self.window.as_ref() else {
+        if self.window.is_none() {
+            return;
+        }
+        let entering = !self.fullscreen;
+        // 进全屏前先记下窗口的位置和大小。winit 在 Windows 上退出全屏时
+        // 会自己按 DPI 缩放还原，实测每切一次窗口就往右下挪几十像素，
+        // 切几次就跑到屏幕外了——所以这里按记下的几何自己摆回去。
+        if entering {
+            if let Some(w) = self.window.as_ref() {
+                if let Ok(pos) = w.inner_position() {
+                    let size = w.inner_size();
+                    self.fs_restore = Some((pos.x, pos.y, size.width, size.height));
+                }
+            }
+        }
+        self.fullscreen = entering;
+        if entering {
+            // 进全屏先把所有浮层收掉：它们都是顶层窗口，会浮在画面上不走
+            self.close_settings();
+            self.close_live_add();
+            self.close_live_rec();
+            if let Some(m) = self.speed_menu.as_ref() {
+                m.close();
+            }
+            if let Some(m) = self.timeline_menu.as_ref() {
+                m.close();
+            }
+        }
+        if let Some(w) = self.window.as_ref() {
+            if entering {
+                let _ = w.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+            } else {
+                let _ = w.set_fullscreen(None);
+            }
+        }
+        if !entering {
+            if let Some((x, y, wd, ht)) = self.fs_restore.take() {
+                if let Some(w) = self.window.as_ref() {
+                    let _ = w.request_inner_size(winit::dpi::PhysicalSize::new(wd.max(1), ht.max(1)));
+                    let _ = w.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+                }
+            }
+        }
+        // 全屏不要圆角（四角露桌面），退出全屏再装回去
+        set_window_corner(self.hwnd(), !self.fullscreen);
+        // 刚切完不弹「退出全屏」条：等鼠标真动了再露，别一进全屏就糊在脸上
+        self.fs_move_at = None;
+        self.fs_cursor = None;
+        if !self.fullscreen {
+            self.sync_fullscreen_bar();
+        }
+    }
+
+    /// 全屏里的「退出全屏」小条：鼠标一动就露，停手 2 秒收起。
+    ///
+    /// 画面是 mpv 的子窗口压在最上面，全屏时主界面上什么都画不出来，
+    /// 所以这枚小条只能是自己的顶层浮窗（见 `fullscreen_bar.rs`）。
+    #[cfg(windows)]
+    fn sync_fullscreen_bar(&mut self) {
+        let Some(bar) = self.fs_bar.as_ref() else {
             return;
         };
-        self.fullscreen = !self.fullscreen;
-        if self.fullscreen {
-            let _ = w.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+        if !self.fullscreen {
+            bar.hide();
+            return;
+        }
+        let cursor = crate::caption_edit::cursor_screen();
+        if let Some(c) = cursor {
+            if self.fs_cursor != Some(c) {
+                self.fs_cursor = Some(c);
+                self.fs_move_at = Some(Instant::now());
+            }
+        }
+        // 光标还压在小条上就别收——正要点的东西不能自己溜走
+        let hot = cursor.map(|c| bar.contains(c)).unwrap_or(false);
+        let fresh = self
+            .fs_move_at
+            .map(|t| t.elapsed().as_millis() < 2200)
+            .unwrap_or(false);
+        bar.sync(hot || fresh);
+    }
+
+    #[cfg(not(windows))]
+    fn sync_fullscreen_bar(&mut self) {}
+
+    /// 小条被点了 → 退出全屏
+    #[cfg(windows)]
+    fn poll_fullscreen_bar(&mut self) {
+        let Some(bar) = self.fs_bar.as_ref() else {
+            return;
+        };
+        if bar.poll() {
+            self.toggle_fullscreen();
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn poll_fullscreen_bar(&mut self) {}
+
+    /// 窗口置顶：SetWindowPos 在 HWND_TOPMOST / HWND_NOTOPMOST 之间切。
+    ///
+    /// winit 没有暴露这个能力（它只管普通层级），只能自己调 user32；
+    /// 全屏时也照常生效，退出全屏后置顶状态还在——和 Windows 惯例一致。
+    fn toggle_always_on_top(&mut self) {
+        self.always_on_top = !self.always_on_top;
+        #[cfg(windows)]
+        {
+            const HWND_TOPMOST: isize = -1;
+            const HWND_NOTOPMOST: isize = -2;
+            const SWP_NOSIZE: u32 = 0x0001;
+            const SWP_NOMOVE: u32 = 0x0002;
+            const SWP_NOACTIVATE: u32 = 0x0010;
+            #[link(name = "user32")]
+            extern "system" {
+                // 签名必须和 caption_edit.rs 里那份一致（同一符号，
+                // 不同签名会被链接器当成重复声明）
+                fn SetWindowPos(
+                    hwnd: *mut std::ffi::c_void,
+                    after: *mut std::ffi::c_void,
+                    x: i32,
+                    y: i32,
+                    cx: i32,
+                    cy: i32,
+                    flags: u32,
+                ) -> bool;
+            }
+            let h = self.hwnd();
+            if h != 0 {
+                unsafe {
+                    let after = if self.always_on_top {
+                        HWND_TOPMOST
+                    } else {
+                        HWND_NOTOPMOST
+                    };
+                    SetWindowPos(
+                        h as *mut std::ffi::c_void,
+                        after as *mut std::ffi::c_void,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
+
+    /// 网络中转开关：把偏好翻面、落盘，然后让宿主按新参数重启一次。
+    ///
+    /// 宿主（yaoapp.exe）的参数只在拉起时生效，所以这里改完偏好就 kill 掉
+    /// 它，supervisor 下一轮会用 `--relay` 重新拉起（最多约 6s）。中转是
+    /// 纯志愿行为：关掉只意味着少一台中转，不会掐断任何已有会话——对端
+    /// 会退回打洞或换别家中转。
+    fn toggle_relay(&mut self) {
+        let mut p = crate::prefs::Prefs::load_default();
+        let on = p.get_or("relay_on", "0") != "1";
+        p.set("relay_on", if on { "1" } else { "0" });
+        p.save();
+        // 先让界面立刻按目标值显示（宿主重起回来要 3–6s，不能等它）。
+        self.relay_pending = Some((on, std::time::Instant::now()));
+        self.yao.restart();
+        if on {
+            // 没填公网地址时先别许诺「公网中转」：宿主会用 STUN 探测，探不到
+            // 就只在局域网生效——这句话得让人看得见，而不是以为全网都在借道。
+            let public = p.get_or("relay_public", "").to_string();
+            if public.is_empty() {
+                self.toast("本机已当中转（公网地址自动探测；探不到则只在局域网）");
+            } else {
+                self.toast(format!("本机已当中转（{public}）"));
+            }
         } else {
-            let _ = w.set_fullscreen(None);
+            self.toast("已停止中转");
         }
     }
 
@@ -889,7 +1440,24 @@ impl PlayerApp {
     /// 工作台任务用字幕表（正文和译文都在那儿，改完立刻反映到画面）；
     /// 独立播放只有外挂字幕的原文，译文留空。
     fn current_caption(&self, pos: f64) -> Option<Caption> {
-        caption_at(self.table.as_ref(), &self.subtitles, pos)
+        let c = caption_at(self.table.as_ref(), &self.subtitles, pos)?;
+        // 纯音频时这层是 egui 自绘的，得跟着「显示」设置走：
+        // 只看原文 → 去掉副行；只看译文 → 主行换成译文（没译文就留原文）。
+        Some(match self.sub_display.as_str() {
+            "source" => Caption {
+                sub: String::new(),
+                ..c
+            },
+            "target" => Caption {
+                main: if c.sub.trim().is_empty() {
+                    c.main
+                } else {
+                    c.sub
+                },
+                sub: String::new(),
+            },
+            _ => c,
+        })
     }
 
     /// 退出前检查：能立即保存就启动后台保存；正在保存就等待结果。
@@ -946,36 +1514,128 @@ impl PlayerApp {
         }
     }
 
-    /// 把字幕表里还没落盘的修改写回当前任务。
-    /// 切换任务/本地媒体前调用，不能直接把旧表覆盖掉。
-    fn save_pending_table(&mut self) -> Result<(), String> {
+    /// 登记一次“旧表保存后再切换”。返回 true 表示现在就可以执行。
+    /// 返回 false 表示已排队等待；不可保存时直接报错，不丢弃旧表。
+    fn prepare_switch(&mut self, switch: PendingSwitch) -> Result<bool, String> {
+        if self.pending_switch.is_some() {
+            return Err("上一个切换还在等待字幕保存，请稍候".to_string());
+        }
+        let table_generation = self.table_generation;
         let Some(t) = self.table.as_mut() else {
-            return Ok(());
+            return Ok(true);
         };
         if !t.local && !t.editable() && (t.dirty || t.saving) {
-            return Err("任务正在执行，字幕修改暂时无法保存".to_string());
+            return Err("任务正在执行，字幕修改暂时无法保存；请先取消任务或稍后重试".to_string());
         }
-        // 等正在进行的后台请求收尾，避免紧接着发出第二个写请求。
-        t.wait_for_save()?;
-        if !t.dirty {
-            return Ok(());
+        if t.saving || t.dirty {
+            if !t.saving {
+                let ep = self.backend.clone();
+                t.request_save(&ep);
+                if !t.saving {
+                    return Err(t
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "字幕保存请求未能启动".to_string()));
+                }
+            }
+            self.pending_switch = Some((table_generation, switch.clone()));
+            self.toast(format!("旧字幕保存后继续{}", switch.label()));
+            return Ok(false);
         }
-        let ep = self.backend.clone();
-        t.save(&ep)
+        Ok(true)
+    }
+
+    /// 后台保存事件到达后继续已登记的切换。失败时保留原媒体和编辑。
+    fn resume_pending_switch(&mut self, ok: bool) {
+        let Some((generation, switch)) = self.pending_switch.clone() else {
+            return;
+        };
+        if self.table_generation != generation || self.table.is_none() {
+            // 等待期间任务被删除或强制解绑：原来的保存事件已不可能到达。
+            self.pending_switch = None;
+            self.toast("字幕表已关闭，未完成的切换已取消；可以重新选择媒体或任务");
+            return;
+        }
+        if !ok {
+            self.pending_switch = None;
+            self.toast("旧字幕保存失败，已取消切换；修改仍保留在字幕表中");
+            return;
+        }
+        let still_saving = self.table.as_ref().map(|t| t.saving).unwrap_or(false);
+        let dirty = self.table.as_ref().map(|t| t.dirty).unwrap_or(false);
+        if still_saving || dirty {
+            // 保存期间又有编辑时，SegTable 会自动发起下一轮；继续等那个干净快照。
+            return;
+        }
+        self.pending_switch = None;
+        match switch {
+            PendingSwitch::Media { media, subtitle, playlist_item } => {
+                match self.open_media_now(media.clone(), subtitle.clone()) {
+                    Ok(()) => {
+                        if let Some(item) = playlist_item {
+                            // open_media_now 会先清掉高亮；按媒体身份重新定位，
+                            // 不能使用排队时的下标（期间可能删除/移动了项目）。
+                            self.playlist.set_current_item(&item);
+                        }
+                    }
+                    Err(e) => self.toast(e),
+                }
+            }
+            PendingSwitch::ExternalSubtitle(path) => {
+                match self.load_external_subtitle_now(&path) {
+                    Ok(n) => self.toast(format!("已载入字幕（{n} 句）")),
+                    Err(e) => self.toast(e),
+                }
+            }
+            PendingSwitch::Live(resolved) => self.start_live_now(resolved),
+            PendingSwitch::Workbench(job_id) => {
+                if let Err(e) = self.switch_workbench_now(&job_id) {
+                    self.toast(e);
+                }
+            }
+            PendingSwitch::CloseJob { source } => self.finish_close_job(source),
+        }
     }
 
     fn set_edit_mode(&mut self, mode: SubtitleEditMode) {
         let mode = if self.table.is_none() {
+            // 没有表就没有可编辑的句子。以前这里静默降级成 Off，菜单点了
+            // 看着像「点不动」；现在把原因说出来。
+            if matches!(mode, SubtitleEditMode::Table | SubtitleEditMode::Timeline) {
+                let msg = if self.media.is_file() {
+                    "这个视频还没有字幕表：先「新建转录」，或「载入字幕」打开字幕文件"
+                } else {
+                    "现在没有字幕表：先打开带字幕的视频/字幕文件，或新建转录"
+                };
+                self.toast(msg);
+            }
             SubtitleEditMode::Off
         } else {
             mode
         };
+        let entering = mode == SubtitleEditMode::Timeline
+            && self.edit_mode != SubtitleEditMode::Timeline;
         self.edit_mode = mode;
         // 进方案 2 不再自动弹编辑层：编辑由「双击画面里的字幕」触发
         self.caption_editing = false;
         self.caption_snapshot = None;
         if mode != SubtitleEditMode::Timeline {
             self.timeline_row = None;
+        }
+        if entering {
+            // 进方案 2 直接停在当前播放位置附近约 90 秒：全片视图下 1242 句
+            // 铺满 1280px，每块只有 1px，既点不中也拖不动，之前每次都要手动
+            // 放大才用得上。上次的镜头未必对得上现在这张表，所以不沿用旧视图。
+            let dur = self.player.as_ref().map(|p| p.duration()).unwrap_or(0.0);
+            let pos = self.player.as_ref().map(|p| p.position()).unwrap_or(0.0);
+            if dur > 90.0 {
+                self.timeline_view_span = 90.0;
+                self.timeline_view_start =
+                    (pos - 90.0 * 0.35).clamp(0.0, (dur - 90.0).max(0.0));
+            } else {
+                self.timeline_view_start = 0.0;
+                self.timeline_view_span = 0.0;
+            }
         }
         let key = match mode {
             SubtitleEditMode::Off => "off",
@@ -984,6 +1644,45 @@ impl PlayerApp {
         };
         self.prefs.set("edit_mode", key);
         self.prefs.save();
+        // 任务中心和字幕表都占右侧：并排会把两边都挤得看不全，开一个就收另一个
+        if mode == SubtitleEditMode::Table {
+            self.jobs.open = false;
+        }
+    }
+
+    /// 打开任务中心前先让位：字幕表（方案 1）在右侧，两者互斥。
+    ///
+    /// 只是切模式，表格和未落盘的编辑都还在（`table` 不随模式消失，800ms 防抖照旧），
+    /// 下次按 `t` 回来还是那一份。
+    fn yield_to_jobs(&mut self) {
+        if self.edit_mode == SubtitleEditMode::Table {
+            self.set_edit_mode(SubtitleEditMode::Off);
+        }
+    }
+
+    /// 窄窗口里两个右栏不能同时显示。只在任务中心打开时收起表格模式；
+    /// 宽屏仍允许对照任务列表和字幕。返回是否改变了模式。
+    fn reconcile_right_panels(&mut self, viewport_width: f32) -> bool {
+        if viewport_width < 1120.0
+            && self.jobs.open
+            && self.edit_mode == SubtitleEditMode::Table
+        {
+            self.set_edit_mode(SubtitleEditMode::Off);
+            return true;
+        }
+        false
+    }
+
+    /// 更换当前编辑表时推进代际。旧的本地翻译结果只能属于发起时的那张表。
+    fn replace_table(&mut self, table: Option<table::SegTable>) {
+        self.table = table;
+        self.table_generation = self.table_generation.wrapping_add(1);
+        self.local_translate_lang = None;
+        // 任何强制换表都会让旧表的保存事件失去接收者。不能让 pending
+        // 一直占着唯一的切换队列；保存成功后的正常路径会先自行清空 pending。
+        if self.pending_switch.take().is_some() {
+            self.toast("字幕表已更换，等待中的切换已取消；请重新选择目标");
+        }
     }
 
     /// 解除工作台绑定。旧任务的轮询、seek 指令和字幕表都必须一起撤掉，
@@ -991,11 +1690,18 @@ impl PlayerApp {
     /// 调用前必须确认表里没有未落盘修改。
     fn clear_workbench_binding(&mut self) {
         self.workbench = None;
-        self.table = None;
+        self.workbench_generation = self.workbench_generation.wrapping_add(1);
+        self.offset_pending = None;
+        self.offset_in_flight = None;
+        self.offset_failures = 0;
+        self.offset_edit_at = None;
+        self.replace_table(None);
         // 让仍在途中的旧任务加载结果失效，防止写回已解除绑定的任务表。
         self.table_load_in_flight = None;
         self.edit_mode = SubtitleEditMode::Off;
         self.timeline_row = None;
+        self.timeline_view_start = 0.0;
+        self.timeline_view_span = 0.0;
         self.caption_editing = false;
         self.caption_snapshot = None;
         self.wb_status.clear();
@@ -1004,16 +1710,35 @@ impl PlayerApp {
         // 调用方替换；打开失败时不能先清掉原任务的字幕状态。
     }
 
+    /// 任务被删、源文件也不在了：把「当前媒体」清干净。
+    /// 否则新建转录表单会一直指向一条已经失效的任务流地址。
+    fn reset_media_after_job_gone(&mut self) {
+        self.media = PathBuf::new();
+        self.subtitle = None;
+        self.subtitles = Default::default();
+        self.pending_subtitle = None;
+        self.media_loaded = false;
+        self.position_key.clear();
+        self.playlist.clear_current();
+    }
+
     /// 打开一个文件（并挂上同名字幕）。
     /// 工作台绑定会在确认旧字幕已保存、新媒体已打开后解除。
-    fn open_media(&mut self, media: PathBuf, subtitle: Option<PathBuf>) -> Result<(), String> {
-        if self.table.is_some() {
-            if let Err(e) = self.save_pending_table() {
-                let msg = format!("旧字幕还没保存，已取消切换：{e}");
-                self.toast(msg.clone());
-                return Err(msg);
-            }
+    fn open_media(&mut self, media: PathBuf, subtitle: Option<PathBuf>) -> Result<bool, String> {
+        let switch = PendingSwitch::Media {
+            media: media.clone(),
+            subtitle: subtitle.clone(),
+            playlist_item: None,
+        };
+        if !self.prepare_switch(switch)? {
+            return Ok(false);
         }
+        self.open_media_now(media, subtitle)?;
+        Ok(true)
+    }
+
+    /// 已确认旧表保存完成后的实际打开操作，不再做任何同步网络/磁盘等待。
+    fn open_media_now(&mut self, media: PathBuf, subtitle: Option<PathBuf>) -> Result<(), String> {
         let Some(p) = self.player.as_mut() else {
             return Err("播放器还没准备好".to_string());
         };
@@ -1053,9 +1778,47 @@ impl PlayerApp {
         // 标题
         if let Some(w) = self.window.as_ref() {
             let name = media.file_name().unwrap_or_default().to_string_lossy();
-            let _ = w.set_title(&format!("subtrans 播放器 — {name}"));
+            let _ = w.set_title(&format!("SubPlayer — {name}"));
         }
+        // 本地文件的波形：没有任务 id，按路径问后端要（后台线程，不阻塞打开）
+        self.load_local_waveform(&media);
         Ok(())
+    }
+
+    /// 本地媒体的波形：先清掉上一片的，再后台拉 `/api/waveform?path=`。
+    /// 解码可能要几十秒（长片），回来时若已经换了片子就丢掉。
+    fn load_local_waveform(&mut self, media: &Path) {
+        self.waveform = None;
+        if media.as_os_str().is_empty() || !media.is_file() {
+            return;
+        }
+        let ep = self.backend.clone();
+        let tx = self.wave_tx.clone();
+        let path = media.to_path_buf();
+        std::thread::spawn(move || {
+            let q = format!(
+                "/api/waveform?path={}",
+                percent_encode(&path.to_string_lossy())
+            );
+            let w = http::get(&ep, &q, None, Duration::from_secs(120))
+                .ok()
+                .filter(|r| r.status == 200)
+                .and_then(|r| waveform::Waveform::parse(&r.body))
+                .map(std::sync::Arc::new);
+            let _ = tx.send((path, w));
+        });
+    }
+
+    fn poll_local_waveform(&mut self) {
+        while let Ok((path, w)) = self.wave_rx.try_recv() {
+            // 期间的片子已经换了：这份峰值属于上一片，丢掉
+            if self.media != path {
+                continue;
+            }
+            if let Some(w) = w {
+                self.waveform = Some(w);
+            }
+        }
     }
 
     /// 加载最开始那份媒体（工作台模式拉后端流，独立模式用命令行给的文件）
@@ -1069,7 +1832,7 @@ impl PlayerApp {
                     .map_err(|e| format!("加载工作台视频失败：{e:#}"))?;
             }
             self.media = PathBuf::from(url);
-            self.title = format!("subtrans 播放器 — 工作台 {}", wb.job_id());
+            self.title = format!("SubPlayer — 工作台 {}", wb.job_id());
             // 工作台任务的音频任务也要走纯音频逻辑：先按有画面算，探到再说
             self.has_video = true;
             self.audio_misses = 0;
@@ -1088,9 +1851,10 @@ impl PlayerApp {
             let sub = self.subtitle.clone();
             self.playlist.push(playlist::Item::new(media.clone(), sub.clone()));
             match self.open_media(media, sub) {
-                Ok(()) => {
+                Ok(true) => {
                     self.playlist.set_current(0);
                 }
+                Ok(false) => {}
                 Err(e) => eprintln!("初始媒体打开失败：{e}"),
             }
         }
@@ -1125,12 +1889,29 @@ impl PlayerApp {
         let Some(item) = self.playlist.items().get(i).cloned() else {
             return false;
         };
-        match self.open_media(item.media, item.subtitle) {
-            Ok(()) => {
-                self.playlist.set_current(i);
-                true
+        let switch = PendingSwitch::Media {
+            media: item.media.clone(),
+            subtitle: item.subtitle.clone(),
+            playlist_item: Some(item.clone()),
+        };
+        match self.prepare_switch(switch) {
+            Ok(true) => {
+                let Some(item) = self.playlist.items().get(i).cloned() else {
+                    return false;
+                };
+                match self.open_media_now(item.media, item.subtitle) {
+                    Ok(()) => {
+                        self.playlist.set_current(i);
+                        true
+                    }
+                    Err(_) => false,
+                }
             }
-            Err(_) => false,
+            Ok(false) => false,
+            Err(e) => {
+                self.toast(e);
+                false
+            }
         }
     }
 
@@ -1166,10 +1947,6 @@ impl PlayerApp {
             self.toast("已从列表移除当前项（继续播放，不删除磁盘文件）");
         }
         true
-    }
-
-    fn move_playlist_item(&mut self, index: usize, direction: i32) -> bool {
-        self.playlist.move_by(index, direction).is_some()
     }
 
     /// 统一的进度跳转入口。
@@ -1314,6 +2091,80 @@ impl PlayerApp {
         });
     }
 
+    /// 模型页「重新检测」：丢掉后端十分钟的硬件缓存，重探一次（走后台）
+    fn recheck_plan(&mut self) {
+        if self.plan_checking {
+            self.toast("上一次检测还没回来，稍等");
+            return;
+        }
+        self.plan_checking = true;
+        let ep = self.backend.clone();
+        let tx = self.models_tx.clone();
+        std::thread::spawn(move || {
+            let result = models::Plan::recheck(&ep);
+            let _ = tx.send(ModelsResult::Hardware(result));
+        });
+    }
+
+    /// 侧车在显卡上起不来、自动退回 CPU 时说一句（说明变了才弹，别唠叨）
+    fn toast_plan_fallback(&mut self) {
+        let note = self
+            .models
+            .as_ref()
+            .and_then(|c| c.plan.as_ref())
+            .map(|p| p.fallback.clone())
+            .unwrap_or_default();
+        if note == self.plan_fallback {
+            return;
+        }
+        self.plan_fallback = note.clone();
+        if !note.is_empty() {
+            self.toast(note);
+        }
+    }
+
+    /// 模型窗口里点了一行：把这个目录下第一份能用的权重设成当前。
+    fn pick_model(&mut self, model: &str) {
+        self.pick_model_with(model, true);
+    }
+
+    /// `retry=false` 表示清单刚重扫过还是没找到——这时只提示，不再重扫。
+    fn pick_model_with(&mut self, model: &str, retry: bool) {
+        let Some(lib) = self.model_lib.as_ref() else {
+            return;
+        };
+        let Some((kind, dir)) = lib
+            .models
+            .iter()
+            .find(|i| i.model == model)
+            .map(|i| (i.kind, i.dir.clone()))
+        else {
+            return;
+        };
+        let key = self.models.as_ref().and_then(|cat| {
+            let list = cat.list(kind);
+            list.iter()
+                .find(|c| c.dir == dir && c.usable)
+                .or_else(|| list.iter().find(|c| c.dir == dir))
+                .map(|c| c.key.clone())
+        });
+        if let Some(key) = key {
+            self.pending_pick = None;
+            self.apply_model(kind, key);
+            return;
+        }
+        // 刚下完的权重磁盘上有、清单里还没有：清单是打开窗口那一刻拍的快照。
+        // 重扫一次，结果回来再替他点这一下。
+        if retry && !self.models_load_in_flight {
+            self.pending_pick = Some(model.to_string());
+            self.fetch_models();
+            self.toast("这份刚下完，正在刷新清单…");
+            return;
+        }
+        self.pending_pick = None;
+        self.toast("这份模型还没到齐，先点「下载」");
+    }
+
     /// 切一份权重。后端会停掉正在跑的侧车，所以慢一点也要走后台。
     fn apply_model(&mut self, kind: models::Kind, key: String) {
         if self.models_save_in_flight {
@@ -1337,6 +2188,11 @@ impl PlayerApp {
                     self.models_load_in_flight = false;
                     self.models = Some(cat);
                     self.warn_plan_once();
+                    self.toast_plan_fallback();
+                    // 用户点的是刚下完那一行：清单刚扫回来，替他补上这一下
+                    if let Some(model) = self.pending_pick.take() {
+                        self.pick_model_with(&model, false);
+                    }
                 }
                 ModelsResult::Loaded(Err(e)) => {
                     self.models_load_in_flight = false;
@@ -1359,12 +2215,111 @@ impl PlayerApp {
                     // 换成一份装不下的权重：档位会变（可能退回 CPU），值得再提醒一次
                     self.plan_warned = false;
                     self.warn_plan_once();
+                    self.toast_plan_fallback();
                 }
                 ModelsResult::Applied(_, Err(e)) => {
                     self.models_save_in_flight = false;
                     self.toast(format!("切换模型失败：{e}"));
                 }
+                ModelsResult::Library(Ok(lib)) => {
+                    self.lib_in_flight = false;
+                    self.lib_warned = false;
+                    // 状态签名只在「缺 → 有」这类台阶上变（下载进度不带进来），
+                    // 变了说明目录里多了/少了权重，清单得重扫一遍
+                    let sig = lib.state_sig();
+                    if sig != self.lib_state_sig {
+                        self.lib_state_sig = sig;
+                        self.fetch_models();
+                    }
+                    // 还在下就继续踩着节拍问进度；下完了就停手
+                    if lib.busy() {
+                        self.lib_poll_at = Instant::now() + Duration::from_millis(700);
+                    }
+                    self.model_lib = Some(lib);
+                }
+                ModelsResult::Library(Err(e)) => {
+                    self.lib_in_flight = false;
+                    // 后端没起 / 接口没上：退避 3 秒，且只在第一次说一声
+                    self.lib_poll_at = Instant::now() + Duration::from_secs(3);
+                    if !self.lib_warned {
+                        self.lib_warned = true;
+                        self.toast(format!("取模型库失败：{e}"));
+                    }
+                }
+                ModelsResult::Downloaded(Ok(())) => {
+                    self.toast("已开始下载，进度会显示在后面");
+                    self.fetch_model_lib();
+                }
+                ModelsResult::Downloaded(Err(e)) => {
+                    self.toast(format!("开始下载失败：{e}"));
+                    self.fetch_model_lib();
+                }
+                ModelsResult::Hardware(Ok(plan)) => {
+                    self.plan_checking = false;
+                    let label = plan.label.clone();
+                    if let Some(cat) = self.models.as_mut() {
+                        cat.plan = Some(plan);
+                    }
+                    // 硬件可能变了（插卡 / 换驱动 / 腾出显存）：档位提醒允许重新弹
+                    self.plan_warned = false;
+                    self.toast(format!("已重新检测：{label}"));
+                    self.toast_plan_fallback();
+                }
+                ModelsResult::Hardware(Err(e)) => {
+                    self.plan_checking = false;
+                    self.toast(format!("重新检测失败：{e}"));
+                }
             }
+        }
+    }
+
+    /// 拉一次模型库（补齐「本该有哪些」）。和 `fetch_models` 分开：那个是扫描
+    /// 目录，这个是核对清单，缺的权重只在这边看得见。
+    fn fetch_model_lib(&mut self) {
+        if self.lib_in_flight {
+            return;
+        }
+        self.lib_in_flight = true;
+        self.lib_poll_at = Instant::now() + Duration::from_millis(800);
+        let ep = self.backend.clone();
+        let tx = self.models_tx.clone();
+        std::thread::spawn(move || {
+            let result = models::Library::load(&ep);
+            let _ = tx.send(ModelsResult::Library(result));
+        });
+    }
+
+    /// 下一个模型（整组文件一起补）：探测源在后台做，这里只把这一行先改成「探测通路…」。
+    fn download_model(&mut self, model: String) {
+        if let Some(lib) = self.model_lib.as_mut() {
+            if let Some(item) = lib.models.iter_mut().find(|i| i.model == model) {
+                item.state = "probing".to_string();
+                item.error.clear();
+            }
+        }
+        let ep = self.backend.clone();
+        let tx = self.models_tx.clone();
+        std::thread::spawn(move || {
+            let result = models::Library::download(&ep, &model);
+            let _ = tx.send(ModelsResult::Downloaded(result));
+        });
+        self.lib_poll_at = Instant::now() + Duration::from_millis(700);
+    }
+
+    /// 模型页开着才轮询：下载中就踩着节拍问进度，没开就一声不吭。
+    fn tick_model_lib(&mut self) {
+        if !self.model_open {
+            return;
+        }
+        let due = Instant::now() >= self.lib_poll_at;
+        let need = self.model_lib.is_none()
+            || self
+                .model_lib
+                .as_ref()
+                .map(|l| l.busy())
+                .unwrap_or(false);
+        if need && due && !self.lib_in_flight {
+            self.fetch_model_lib();
         }
     }
 
@@ -1375,11 +2330,272 @@ impl PlayerApp {
     // 直播没有时长、不能 seek、也没有字幕表，所以一开播就要把工作台绑定解掉，
     // 否则右侧字幕表会挂着一个和画面无关的任务。
 
-    /// 展开地址条，等用户粘地址
+    // ---- 直播列表：持久化 + 开播检测 + 开播自动录制 ----
+    //
+    // 列表本身在 `self.live_list`（落盘 `live.txt`）；探测和录制都在后台线程，
+    // 主线程每帧只做两件事：收结果、按结果更新一屏状态。
+
+    /// 起一轮探测（后台线程）。列表为空就不发请求，只把下次时间推后。
+    fn request_live_scan(&mut self) {
+        if self.live_scan_in_flight {
+            return;
+        }
+        let urls = self.live_list.urls();
+        if urls.is_empty() {
+            self.live_scan_due = Instant::now() + LIVE_SCAN_EVERY;
+            return;
+        }
+        self.live_scan_in_flight = true;
+        self.live_scan_since = Instant::now();
+        let ep = self.backend.clone();
+        let tx = self.live_scan_tx.clone();
+        std::thread::spawn(move || {
+            // 状态和录制任务一起拿：两者都是列表要显示的东西，分两次请求纯属浪费
+            let out = live_status::statuses(&ep, &urls)
+                .and_then(|s| live_status::records(&ep).map(|r| (s, r)));
+            let _ = tx.send(LiveScan::Statuses(out));
+        });
+    }
+
+    /// 发一次录制开始/停止。
+    ///
+    /// 同一时刻只飞一个：start 会先解析再连 CDN，并发几个只会互相抢带宽。
+    /// 剩下的等下一轮探测（30 秒）自然会轮上。
+    fn send_live_record(&mut self, url: String, start: bool, name: String) {
+        if self.live_rec_in_flight.is_some() {
+            return;
+        }
+        self.live_rec_in_flight = Some((url.clone(), Instant::now()));
+        let ep = self.backend.clone();
+        let tx = self.live_scan_tx.clone();
+        // 录制目录 / 格式来自设置页「录制」：自动录制和手动录制走同一份
+        let dir = self.prefs.get_or("live_dir", "").to_string();
+        let fmt = self.prefs.get_or("live_fmt", "flv").to_string();
+        std::thread::spawn(move || {
+            let out = live_status::record(&ep, &url, start, &name, &dir, &fmt);
+            let _ = tx.send(LiveScan::Rec(out, start));
+        });
+    }
+
+    fn poll_live_scan(&mut self) {
+        while let Ok(msg) = self.live_scan_rx.try_recv() {
+            match msg {
+                LiveScan::Statuses(Ok((items, recs))) => {
+                    self.live_scan_in_flight = false;
+                    self.live_scan_due = Instant::now() + LIVE_SCAN_EVERY;
+                    self.apply_live_status(&items, &recs);
+                }
+                LiveScan::Statuses(Err(e)) => {
+                    // 后端没起 / 断网：标黄，但别 toast——每 30 秒弹一次太吵
+                    self.live_scan_in_flight = false;
+                    self.live_scan_due = Instant::now() + LIVE_SCAN_EVERY;
+                    for entry in self.live_list.entries.iter_mut() {
+                        entry.note = e.clone();
+                        entry.live = None;
+                    }
+                }
+                LiveScan::Rec(Ok(job), start) => {
+                    self.live_rec_in_flight = None;
+                    // 立刻打上/摘掉「录制中」标记：下一次状态轮询还要 30 秒，
+                    // 不顺手改的话用户点完录制会觉得没反应
+                    for entry in self.live_list.entries.iter_mut() {
+                        if entry.url == job.url {
+                            entry.recording = job.recording;
+                        }
+                    }
+                    self.toast(if start {
+                        format!("开始录制：{}", job.path)
+                    } else {
+                        format!("已停止录制（{} MB）", job.bytes / 1_048_576)
+                    });
+                }
+                LiveScan::Rec(Err(e), start) => {
+                    self.live_rec_in_flight = None;
+                    self.toast(if start {
+                        format!("开始录制失败：{e}")
+                    } else {
+                        format!("停止录制失败：{e}")
+                    });
+                }
+            }
+        }
+    }
+
+    /// 把一轮探测结果摊到列表上；名字空着的顺手回填（只在真回填时落盘）
+    fn apply_live_status(&mut self, items: &[live_status::Status], recs: &[live_status::RecJob]) {
+        self.live_recs = recs.to_vec();
+        let mut changed = false;
+        for entry in self.live_list.entries.iter_mut() {
+            entry.recording = recs.iter().any(|r| r.url == entry.url && r.recording);
+            entry.live = None;
+            entry.note.clear();
+            if let Some(s) = items.iter().find(|s| s.url == entry.url) {
+                entry.live = match s.state {
+                    live_status::LiveState::Live => Some(true),
+                    live_status::LiveState::Offline => Some(false),
+                    _ => None,
+                };
+                entry.note = s.note.clone();
+                if entry.name.is_empty() {
+                    let label = s.label();
+                    if !label.is_empty() {
+                        entry.name = label;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.live_list.save();
+        }
+        // 开播 + 开了自动录制 + 还没在录 → 起录（一次一个，剩下的下一轮）
+        // 手动停过的那一场先跳过：不然停了半分钟又自己录起来。
+        let skip = self.live_auto_skip.clone();
+        // 下场（不播了）就把这份压制松开，下次开播照常自动录
+        if let Some(s) = skip.as_deref() {
+            let off = self
+                .live_list
+                .entries
+                .iter()
+                .any(|e| e.url == s && e.live == Some(false));
+            if off {
+                self.live_auto_skip = None;
+            }
+        }
+        let skip = self.live_auto_skip.clone();
+        let todo = self
+            .live_list
+            .entries
+            .iter()
+            .find(|e| {
+                e.auto_record
+                    && e.live == Some(true)
+                    && !e.recording
+                    && skip.as_deref() != Some(e.url.as_str())
+            })
+            .map(|e| (e.url.clone(), e.name.clone()));
+        if let Some((url, name)) = todo {
+            self.send_live_record(url, true, name);
+        }
+    }
+
+    /// 每帧：收结果 + 到点探测
+    fn live_tick(&mut self) {
+        self.poll_live_scan();
+        let now = Instant::now();
+        // 兜底：探测线程要是意外死了（panic），别让列表永远停在「检测中」
+        if self.live_scan_in_flight
+            && now.duration_since(self.live_scan_since) > std::time::Duration::from_secs(90)
+        {
+            self.live_scan_in_flight = false;
+            self.live_scan_due = now;
+        }
+        // 兜底：录制请求线程要是意外死了，别让列表永远等不到「录制中」
+        if let Some((_, since)) = self.live_rec_in_flight.as_ref() {
+            if now.duration_since(*since) > std::time::Duration::from_secs(150) {
+                self.live_rec_in_flight = None;
+            }
+        }
+        if self.live_scan_in_flight {
+            return;
+        }
+        if now >= self.live_scan_due {
+            self.request_live_scan();
+            return;
+        }
+        // 纯等待时 egui 会睡过去：按到期时间叫醒它，否则「开播了」要等到下次鼠标动
+        if !self.live_list.entries.is_empty() {
+            if let Some(g) = self.gui.as_ref() {
+                g.ctx
+                    .request_repaint_after(self.live_scan_due.saturating_duration_since(now));
+            }
+        }
+    }
+
+    /// 直播列表右键菜单：跟时间轴菜单共用同一个原生浮窗。
+    ///
+    /// 同一时刻只该有一张菜单，所以开新的先把旧的目标清掉；菜单往上弹，
+    /// 从侧栏伸出来也不会被画面的 mpv 子窗口吞掉。
+    #[cfg(windows)]
+    /// 任务中心右键：在指针处弹「删除任务」。
+    ///
+    /// 复用时间轴那张原生浮窗（它已经在 mpv 画面之上），所以打开前要把
+    /// 另外两个目标清掉，否则同一个 poll 会被错认成时间轴 / 直播菜单。
+    fn open_job_menu(&mut self, at: egui::Pos2, job_id: String) {
+        let ppp = self
+            .gui
+            .as_ref()
+            .map(|g| g.ctx.pixels_per_point())
+            .unwrap_or(1.0);
+        let owner = self.hwnd() as *mut std::ffi::c_void;
+        let at_screen = crate::caption_edit::client_to_screen(
+            owner,
+            ((at.x * ppp).round() as i32, (at.y * ppp).round() as i32),
+        );
+        self.close_settings();
+        if let Some(m) = self.speed_menu.as_ref() {
+            m.close();
+        }
+        self.timeline_menu_target = None;
+        self.live_menu_target = None;
+        // 运行中的任务删不了（后端回 409）：菜单里直接画灰，比点了再报错清楚
+        let running = self
+            .jobs
+            .jobs
+            .iter()
+            .find(|j| j.id == job_id)
+            .map(|j| j.is_running())
+            .unwrap_or(false);
+        self.job_menu_target = Some(job_id);
+        if let Some(menu) = self.timeline_menu.as_ref() {
+            menu.open(at_screen, vec![("删除任务".to_string(), !running)]);
+        }
+    }
+
+    fn open_live_menu(&mut self, index: usize, at: egui::Pos2) {
+        let Some((_recording, _auto)) = self
+            .live_list
+            .entries
+            .get(index)
+            .map(|e| (e.recording, e.auto_record))
+        else {
+            return;
+        };
+        let ppp = self
+            .gui
+            .as_ref()
+            .map(|g| g.ctx.pixels_per_point())
+            .unwrap_or(1.0);
+        let owner = self.hwnd() as *mut std::ffi::c_void;
+        let at_screen = crate::caption_edit::client_to_screen(
+            owner,
+            ((at.x * ppp).round() as i32, (at.y * ppp).round() as i32),
+        );
+        self.close_settings();
+        if let Some(m) = self.speed_menu.as_ref() {
+            m.close();
+        }
+        self.timeline_menu_target = None;
+        self.live_menu_target = Some(index);
+        if let Some(menu) = self.timeline_menu.as_ref() {
+            // 菜单只留「进录制」和「删除」：录制格式、保存目录、以及这一场的
+            // 「开播时自动录制」都在录制面板里，右键菜单保持两项很好点。
+            menu.open(
+                at_screen,
+                vec![
+                    ("录制…".to_string(), true),
+                    ("删除这个直播".to_string(), true),
+                ],
+            );
+        }
+    }
+
+    /// 打开「添加直播」弹窗（`live_add.rs`），把光标放在输入框里
     fn open_live_bar(&mut self) {
         self.live_open = true;
         self.live_msg.clear();
-        self.live_focus = true;
+        self.live_busy = false;
+        self.close_live_rec();
     }
 
     /// 提交解析：请求走后台线程，解析期间画面照常播
@@ -1390,7 +2606,6 @@ impl PlayerApp {
         let text = text.trim().to_string();
         if text.is_empty() {
             self.live_msg = "先粘贴直播间地址或房间号".to_string();
-            self.live_focus = true;
             return;
         }
         self.live_input = text.clone();
@@ -1410,23 +2625,290 @@ impl PlayerApp {
             match out {
                 Ok(r) => self.start_live(r),
                 Err(e) => {
-                    // 地址条留着，让人改一位再试，别逼着重打整条
+                    // 弹窗留着，让人改一位再试，别逼着重打整条
                     self.live_msg = e;
-                    self.live_focus = true;
                 }
             }
         }
     }
 
-    /// 真正开播
-    fn start_live(&mut self, r: live::Resolved) {
-        if self.table.is_some() {
-            // 切到直播 = 离开当前字幕：先把没保存的改动落盘，别丢。
-            if let Err(e) = self.save_pending_table() {
-                self.live_msg = format!("字幕还没保存，已取消进入直播：{e}");
-                self.toast(self.live_msg.clone());
+    /// 每帧把「开没开 / 解析中 / 失败原因」推给弹窗。
+    ///
+    /// 弹窗自己不做业务判断，只照着这份数据画；开/关由 `live_open` 决定，
+    /// 所以取消、成功、Esc、点外面最终都落到「把 live_open 置 false」。
+    #[cfg(windows)]
+    fn sync_live_add(&mut self) {
+        let Some(menu) = self.live_add.as_ref() else {
+            return;
+        };
+        let center = self
+            .window
+            .as_ref()
+            .map(|w| {
+                let pos = w.inner_position().unwrap_or_default();
+                let size = w.inner_size();
+                (
+                    pos.x + (size.width / 2) as i32,
+                    pos.y + (size.height / 2) as i32,
+                )
+            })
+            .unwrap_or((800, 500));
+        menu.sync(self.live_open, self.live_busy, &self.live_msg, center);
+    }
+
+    #[cfg(not(windows))]
+    fn sync_live_add(&mut self) {}
+
+    /// 收弹窗上的操作：开始观看 / 加入列表 / 取消
+    #[cfg(windows)]
+    fn poll_live_add(&mut self) {
+        let (cmd, away) = {
+            let Some(menu) = self.live_add.as_ref() else {
+                return;
+            };
+            let cmd = menu.poll();
+            let away = cmd.is_none() && menu.is_open() && menu.away_click();
+            (cmd, away)
+        };
+        if let Some(cmd) = cmd {
+            match cmd {
+                live_add::Cmd::Play(url) => {
+                    self.live_input = url.clone();
+                    self.submit_live(url);
+                }
+                live_add::Cmd::Add(url) => {
+                    if self.live_list.add(&url, "").is_some() {
+                        self.toast("已加入直播列表");
+                        self.live_scan_due = Instant::now();
+                        self.close_live_add();
+                    }
+                }
+                live_add::Cmd::Cancel => self.close_live_add(),
+            }
+            return;
+        }
+        if away {
+            self.close_live_add();
+        }
+    }
+
+    /// 关掉「添加直播」弹窗：状态和窗口一起收。
+    ///
+    /// 不能只把 `live_open` 置 false 等下一帧 `sync` 去藏——主循环是事件驱动的，
+    /// 关掉后往往就没有下一帧了，窗口会留在屏幕上、而 `i.open` 还是 true，
+    /// 于是下次再点「＋」时 sync 认为「本来就开着」，弹窗再也弹不出来。
+    fn close_live_add(&mut self) {
+        self.live_open = false;
+        self.live_msg.clear();
+        #[cfg(windows)]
+        if let Some(menu) = self.live_add.as_ref() {
+            menu.close();
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn poll_live_add(&mut self) {}
+
+    /// 打开第 `index` 条的「录制」面板（直播列表右键第一项）。
+    ///
+    /// 面板是独立原生窗口：格式 chip、目录选择、自动录制开关都在里面，
+    /// 主窗口这边只记住「正在编辑第几条」，每帧把状态推过去。
+    #[cfg(windows)]
+    fn open_live_rec_panel(&mut self, index: usize) {
+        if self.live_list.entries.get(index).is_none() {
+            return;
+        }
+        if self.live_rec_win.is_none() {
+            let parent = self.hwnd() as *mut std::ffi::c_void;
+            self.live_rec_win = live_rec_win::LiveRecWin::new(parent);
+            if self.live_rec_win.is_none() {
+                self.toast("无法打开录制面板");
                 return;
             }
+        }
+        // 一次只留一张浮层
+        self.close_settings();
+        if let Some(m) = self.speed_menu.as_ref() {
+            m.close();
+        }
+        if let Some(m) = self.timeline_menu.as_ref() {
+            m.close();
+        }
+        self.live_rec_target = Some(index);
+        self.live_rec_fired = None;
+        self.live_rec_open = true;
+        // 主循环是事件驱动的：不在这里立刻推一帧，面板就要等下一次重绘才出现
+        self.sync_live_rec();
+    }
+
+    #[cfg(not(windows))]
+    fn open_live_rec_panel(&mut self, _index: usize) {}
+
+    /// 每帧把这一场的状态推给面板（开 / 关 / 名字 / 是否在录 / 格式 / 目录）
+    #[cfg(windows)]
+    fn sync_live_rec(&mut self) {
+        let Some(win) = self.live_rec_win.as_ref() else {
+            return;
+        };
+        let view = match (self.live_rec_open, self.live_rec_target) {
+            (true, Some(i)) => {
+                let fmt = match self.prefs.get_or("live_fmt", "flv") {
+                    "mp4" => 1,
+                    "mkv" => 2,
+                    "ts" => 3,
+                    _ => 0,
+                };
+                match self.live_list.entries.get(i) {
+                    Some(e) => live_rec_win::View {
+                        open: true,
+                        name: e.name.clone(),
+                        auto: e.auto_record,
+                        recording: e.recording,
+                        busy: self
+                            .live_rec_fired
+                            .map(|t| t.elapsed().as_millis() < 1600)
+                            .unwrap_or(false),
+                        fmt,
+                        dir: self.prefs.get_or("live_dir", "").to_string(),
+                    },
+                    // 面板开着但这一条被删了：跟着收掉
+                    None => live_rec_win::View::default(),
+                }
+            }
+            _ => live_rec_win::View::default(),
+        };
+        let center = self
+            .window
+            .as_ref()
+            .map(|w| {
+                let pos = w.inner_position().unwrap_or_default();
+                let size = w.inner_size();
+                (
+                    pos.x + (size.width / 2) as i32,
+                    pos.y + (size.height / 2) as i32,
+                )
+            })
+            .unwrap_or((800, 500));
+        win.sync(view, center);
+    }
+
+    #[cfg(not(windows))]
+    fn sync_live_rec(&mut self) {}
+
+    /// 收面板上的操作：开始 / 停止 / 自动录制开关 / 格式 / 选目录 / 关闭
+    #[cfg(windows)]
+    fn poll_live_rec(&mut self) {
+        let (cmd, away) = {
+            let Some(win) = self.live_rec_win.as_ref() else {
+                return;
+            };
+            let cmd = win.poll();
+            let away = cmd.is_none() && win.is_open() && win.away_click();
+            (cmd, away)
+        };
+        let Some(cmd) = cmd else {
+            if away {
+                self.close_live_rec();
+            }
+            return;
+        };
+        match cmd {
+            live_rec_win::Cmd::Close => self.close_live_rec(),
+            live_rec_win::Cmd::ToggleAuto => {
+                if let Some(i) = self.live_rec_target {
+                    if let Some(e) = self.live_list.entries.get(i) {
+                        let on = !e.auto_record;
+                        self.live_list.set_auto(i, on);
+                        // 刚打开开关就别再压着这一场
+                        if on {
+                            self.live_auto_skip = None;
+                        }
+                        self.toast(if on {
+                            "开播时会自动录制"
+                        } else {
+                            "已关闭自动录制"
+                        });
+                        // 下一轮立刻探：刚打开就该马上判断要不要起录
+                        self.live_scan_due = Instant::now();
+                    }
+                }
+            }
+            live_rec_win::Cmd::SetFormat(k) => {
+                let fmt = match k {
+                    1 => "mp4",
+                    2 => "mkv",
+                    3 => "ts",
+                    _ => "flv",
+                };
+                self.prefs.set("live_fmt", fmt);
+                self.prefs.save();
+            }
+            live_rec_win::Cmd::PickDir => {
+                let owner = self.hwnd() as isize;
+                // 原生目录框是模态阻塞调用，关掉才回来；画面照常播
+                if let Some(dir) = crate::dialog::pick_folder(owner, "选择录制保存位置") {
+                    self.prefs.set("live_dir", &dir.to_string_lossy());
+                    self.prefs.save();
+                    self.toast("录制目录已更新");
+                }
+            }
+            live_rec_win::Cmd::Start | live_rec_win::Cmd::Stop => {
+                let start = cmd == live_rec_win::Cmd::Start;
+                if let Some(i) = self.live_rec_target {
+                    if let Some(e) = self.live_list.entries.get(i) {
+                        if start && e.live == Some(false) {
+                            self.toast("这场现在没开播，开播后再录");
+                        } else {
+                            self.live_rec_fired = Some(Instant::now());
+                            let (url, name) = (e.url.clone(), e.name.clone());
+                            if start {
+                                // 人明确要录，就不再压着这一场
+                                self.live_auto_skip = None;
+                            } else {
+                                // 手动停 = 这一场别再自动起（下场开播或手动开录再恢复）
+                                self.live_auto_skip = Some(url.clone());
+                            }
+                            self.send_live_record(url, start, name);
+                            if !start {
+                                self.toast("正在停止录制…");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 点完立刻重绘：开关、按钮、chip 都要当场变
+        self.sync_live_rec();
+    }
+
+    #[cfg(not(windows))]
+    fn poll_live_rec(&mut self) {}
+
+    /// 关掉录制面板：状态和窗口一起收（原因同 `close_live_add`）
+    fn close_live_rec(&mut self) {
+        self.live_rec_open = false;
+        self.live_rec_target = None;
+        self.live_rec_fired = None;
+        #[cfg(windows)]
+        if let Some(win) = self.live_rec_win.as_ref() {
+            win.close();
+        }
+    }
+
+    /// 真正开播；旧表有未保存修改时先异步保存。
+    fn start_live(&mut self, r: live::Resolved) {
+        match self.prepare_switch(PendingSwitch::Live(r.clone())) {
+            Ok(true) => self.start_live_now(r),
+            Ok(false) => {}
+            Err(e) => {
+                self.live_msg = format!("字幕还没保存，已取消进入直播：{e}");
+                self.toast(self.live_msg.clone());
+            }
+        }
+    }
+
+    fn start_live_now(&mut self, r: live::Resolved) {
+        if self.table.is_some() {
             self.clear_workbench_binding();
         }
         let Some(p) = self.player.as_mut() else {
@@ -1449,14 +2931,31 @@ impl PlayerApp {
         self.position_key.clear();
         self.pending_seek = None;
         self.timeline_row = None;
-        self.live_open = false;
+        self.close_live_add();
         self.live_msg.clear();
         self.toast(format!("正在看直播：{}", r.label()));
-        self.title = format!("subtrans 播放器 — 直播 · {}", r.label());
+        self.title = format!("SubPlayer — 直播 · {}", r.label());
         if let Some(w) = self.window.as_ref() {
             let _ = w.set_title(&self.title);
         }
+        // 进列表：地址优先用用户输入，没输入就用房间号拼网页地址。
+        // `add` 自己会去重置顶并落盘，这里不必再判断是否重复。
+        let addr = if self.live_input.trim().is_empty() {
+            if r.room_id.is_empty() {
+                String::new()
+            } else {
+                format!("https://live.douyin.com/{}", r.room_id)
+            }
+        } else {
+            self.live_input.trim().to_string()
+        };
+        let name = r.label();
         self.live = Some(r);
+        if !addr.is_empty() {
+            self.live_list.add(&addr, &name);
+            // 看过的这一场立刻探一次，列表上的状态点不用等满 30 秒
+            self.live_scan_due = Instant::now();
+        }
         // 直播从「现在」开始，别继承上一份媒体的暂停态
         if let Some(p) = self.player.as_mut() {
             let _ = p.set_pause(false);
@@ -1475,22 +2974,347 @@ impl PlayerApp {
         self.subtitle = None;
         self.pending_subtitle = None;
         self.subtitles = Subtitles::default();
-        self.table = None;
+        self.replace_table(None);
         self.edit_mode = SubtitleEditMode::Off;
         self.timeline_row = None;
+        self.timeline_view_start = 0.0;
+        self.timeline_view_span = 0.0;
         self.caption_editing = false;
         self.caption_snapshot = None;
         self.media_loaded = false;
         self.position_key.clear();
         self.pending_seek = None;
-        self.title = "subtrans 播放器".to_string();
+        self.title = "SubPlayer".to_string();
         if let Some(w) = self.window.as_ref() {
             let _ = w.set_title(&self.title);
         }
         self.toast("直播已停止");
     }
 
-    /// 画面右键：系统菜单（真正的窗口，能盖住 mpv 的子窗口）
+    /// 画面单击：播放中暂停，暂停中继续播放。
+    ///
+    /// 走的是和右键菜单同一套轮询——画面区被 mpv 的子窗口盖着，鼠标消息进不了
+    /// winit。只在有媒体、且没在改字时响应；双击的第二下会被 260ms 窗口吞掉，
+    /// 免得「双击进编辑」被拆成暂停 + 播放。
+    #[cfg(windows)]
+    /// 客户区坐标是否落在悬浮设置浮窗上（浮窗是屏幕坐标，先减客户区原点）。
+    #[cfg(windows)]
+    fn point_in_settings_float(&self, x: i32, y: i32) -> bool {
+        let Some(float) = self.settings_float.as_ref() else {
+            return false;
+        };
+        let Some((fl, ft, fw, fh)) = float.screen_rect() else {
+            return false;
+        };
+        let Some(window) = self.window.as_ref() else {
+            return false;
+        };
+        let Ok(origin) = window.inner_position() else {
+            return false;
+        };
+        let (x0, y0) = (fl - origin.x, ft - origin.y);
+        x >= x0 && x < x0 + fw && y >= y0 && y < y0 + fh
+    }
+
+    #[cfg(not(windows))]
+    fn point_in_settings_float(&self, _x: i32, _y: i32) -> bool {
+        false
+    }
+
+    /// 客户区坐标是否落在模型设置窗口上（同理：点它不该被当成点画面）
+    #[cfg(windows)]
+    fn point_in_model_win(&self, x: i32, y: i32) -> bool {
+        let Some(win) = self.model_win.as_ref() else {
+            return false;
+        };
+        let Some((fl, ft, fw, fh)) = win.screen_rect() else {
+            return false;
+        };
+        let Some(window) = self.window.as_ref() else {
+            return false;
+        };
+        let Ok(origin) = window.inner_position() else {
+            return false;
+        };
+        let (x0, y0) = (fl - origin.x, ft - origin.y);
+        x >= x0 && x < x0 + fw && y >= y0 && y < y0 + fh
+    }
+
+    #[cfg(not(windows))]
+    fn point_in_model_win(&self, _x: i32, _y: i32) -> bool {
+        false
+    }
+
+    /// 收起悬浮设置菜单（点开别处面板时顺手收掉，别挡画面）。
+    fn close_settings(&mut self) {
+        if self.settings_open {
+            self.settings_open = false;
+            self.settings_page = SettingsPage::Menu;
+        }
+        // 收起同时丢掉右键给的锚点，下次点顶栏按钮回到默认位置
+        self.settings_anchor = None;
+    }
+
+    /// 鼠标在主窗口里按下时：设置菜单 / 模型窗口这类浮层挂着的话，点哪儿都收掉——
+    /// 顶栏、任务中心侧栏、底部控制栏都算，不再只认画面。
+    /// 画面中央那一下留给 `poll_video_click`，那边要区分「只收菜单、别顺手暂停」。
+    #[cfg(windows)]
+    fn dismiss_floats_on_press(&mut self) {
+        if !self.settings_open && !self.model_open {
+            return;
+        }
+        let ppp = self
+            .window
+            .as_ref()
+            .map(|w| w.scale_factor() as f32)
+            .unwrap_or(1.0);
+        let vr = self
+            .gui
+            .as_ref()
+            .map(|g| g.video_rect_pts)
+            .unwrap_or(egui::Rect::NOTHING);
+        let in_video = crate::caption_edit::cursor_screen()
+            .and_then(|s| {
+                crate::caption_edit::screen_to_client(self.hwnd() as *mut std::ffi::c_void, s)
+            })
+            .map(|(x, y)| {
+                (x as f32) >= vr.min.x * ppp
+                    && (x as f32) <= vr.max.x * ppp
+                    && (y as f32) >= vr.min.y * ppp
+                    && (y as f32) <= vr.max.y * ppp
+            })
+            .unwrap_or(false);
+        if in_video {
+            return;
+        }
+        if self.settings_open {
+            self.close_settings();
+            // 记住这一下是「关菜单」：同一击里顺带点到的齿轮别又把它打开
+            self.settings_dismissed_at = Some(Instant::now());
+        }
+        if self.model_open {
+            self.close_model_win();
+        }
+    }
+
+    fn poll_video_click(&mut self, video_rect: egui::Rect, ppp: f32) {
+        let owner = self.hwnd() as *mut std::ffi::c_void;
+        let Some((x, y)) = video_menu::poll_left_click(owner, &mut self.video_click) else {
+            return;
+        };
+        // 悬浮设置浮窗盖在画面上：这块区域的点击归浮窗自己处理，
+        // 主线程既不暂停、也不收菜单（否则点齿轮会顺手把视频停了）。
+        if self.point_in_settings_float(x, y) {
+            return;
+        }
+        if self.point_in_model_win(x, y) {
+            return;
+        }
+        // 只认画面里的点：侧栏、底栏上的点击留给 egui 的按钮
+        let inside = (x as f32) >= video_rect.min.x * ppp
+            && (x as f32) <= video_rect.max.x * ppp
+            && (y as f32) >= video_rect.min.y * ppp
+            && (y as f32) <= video_rect.max.y * ppp;
+        // 只认画面里的点：顶栏、侧栏、字幕表上的点击按原样交给 egui，
+        // 免得「刚点齿轮打开菜单」的那一下又被这里关回去
+        // （那些区域的「点别处收菜单」在按下时已经由 dismiss_floats_on_press 做掉了）。
+        if !inside || self.caption_editing {
+            return;
+        }
+        // 设置菜单开着时，画面里的这一下先用来收菜单，不顺手暂停视频
+        if self.settings_open {
+            self.close_settings();
+            self.last_click_at = Some(Instant::now());
+            return;
+        }
+        // 模型窗口同理：点画面先收窗口，别顺手把视频停了
+        if self.model_open {
+            self.close_model_win();
+            self.last_click_at = Some(Instant::now());
+            return;
+        }
+        if self.player.is_none() || !(self.media_loaded || self.live.is_some()) {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(prev) = self.last_click_at {
+            if now.duration_since(prev) < std::time::Duration::from_millis(260) {
+                self.last_click_at = Some(now);
+                return;
+            }
+        }
+        self.last_click_at = Some(now);
+        if let Some(p) = self.player.as_mut() {
+            let paused = p.is_paused();
+            let _ = p.set_pause(!paused);
+        }
+    }
+
+    /// 倍速菜单：收选中项、处理「点外面关掉」。
+    #[cfg(windows)]
+    /// 时间轴右键菜单：原生浮窗从指针往上长（见 timeline_menu.rs）。
+    ///
+    /// 不能像倍速卡片那样常开常收——它挂在一次右键上，指针换了位置就得重新弹。
+    #[cfg(windows)]
+    fn open_timeline_menu(&mut self, at: egui::Pos2, time: f64, row: Option<usize>) {
+        let ppp = self
+            .gui
+            .as_ref()
+            .map(|g| g.ctx.pixels_per_point())
+            .unwrap_or(1.0);
+        let owner = self.hwnd() as *mut std::ffi::c_void;
+        let at_screen = crate::caption_edit::client_to_screen(
+            owner,
+            ((at.x * ppp).round() as i32, (at.y * ppp).round() as i32),
+        );
+        // 一次只留一张浮层
+        self.close_settings();
+        if let Some(m) = self.speed_menu.as_ref() {
+            m.close();
+        }
+        self.timeline_menu_target = Some((time, row));
+        // 同一个浮窗：时间轴菜单弹出来，直播列表那张就不该还挂着目标
+        self.live_menu_target = None;
+        if let Some(menu) = self.timeline_menu.as_ref() {
+            menu.open(
+                at_screen,
+                vec![
+                    ("新建字幕块".to_string(), true),
+                    // 指针不在任何块上时这两项变灰：没有目标，点了也没意义
+                    ("拆分这一句".to_string(), row.is_some()),
+                    ("删除字幕块".to_string(), row.is_some()),
+                ],
+            );
+        }
+    }
+
+    /// 每帧问一次浮窗：点了哪一项 / 是不是点了外面。
+    fn tick_timeline_menu(&mut self, actions: &mut Vec<UiAction>) {
+        let (picked, away) = {
+            let Some(menu) = self.timeline_menu.as_ref() else {
+                return;
+            };
+            let picked = menu.poll();
+            let away = picked.is_none() && menu.is_open() && menu.away_click();
+            (picked, away)
+        };
+        if let Some(i) = picked {
+            // 同一个浮窗承载三种菜单：任务中心一项最优先，其次直播，最后时间轴
+            if let Some(id) = self.job_menu_target.take() {
+                match i {
+                    0 => actions.push(UiAction::JobAction {
+                        job_id: id,
+                        action: "delete".to_string(),
+                    }),
+                    _ => {}
+                }
+                return;
+            }
+            if let Some(index) = self.live_menu_target.take() {
+                match i {
+                    0 => actions.push(UiAction::LiveRecordPanel(index)),
+                    1 => actions.push(UiAction::LiveDelete(index)),
+                    _ => {}
+                }
+                return;
+            }
+            if let Some((time, row)) = self.timeline_menu_target.take() {
+                match i {
+                    0 => actions.push(UiAction::NewCueAt(time)),
+                    1 => {
+                        if let Some(r) = row {
+                            actions.push(UiAction::SplitCue(r));
+                        }
+                    }
+                    2 => {
+                        if let Some(r) = row {
+                            actions.push(UiAction::DeleteCue(r));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if away {
+            if let Some(m) = self.timeline_menu.as_ref() {
+                m.close();
+            }
+            self.timeline_menu_target = None;
+            self.live_menu_target = None;
+            self.job_menu_target = None;
+        }
+    }
+
+    fn tick_speed_menu(&mut self, actions: &mut Vec<UiAction>) {
+        let Some(menu) = self.speed_menu.as_ref() else {
+            return;
+        };
+        if !menu.is_open() {
+            return;
+        }
+        if let Some(i) = menu.poll() {
+            if let Some(v) = ui::SPEED_STEPS.get(i) {
+                actions.push(UiAction::SetSpeed(*v));
+            }
+            return;
+        }
+        if menu.away_click() {
+            menu.close();
+        }
+    }
+
+    /// 点控制栏的倍速按钮：开 / 收那张卡片。
+    ///
+    /// 卡片是原生 owner 浮窗（speed_menu.rs），从按钮右上角往上长，
+    /// 所以能盖住画面；egui 的 ComboBox 下拉层做不到这一点——它的
+    /// 绘制内容落在画面矩形里，会被 mpv 的子窗口整块吞掉。
+    #[cfg(windows)]
+    fn toggle_speed_menu(&mut self, at: egui::Pos2) {
+        let ppp = self
+            .gui
+            .as_ref()
+            .map(|g| g.ctx.pixels_per_point())
+            .unwrap_or(1.0);
+        let already = self
+            .speed_menu
+            .as_ref()
+            .map(|m| m.is_open())
+            .unwrap_or(false);
+        if already {
+            // 再点一下同一个按钮 = 收起
+            if let Some(m) = self.speed_menu.as_ref() {
+                m.close();
+            }
+            return;
+        }
+        // 一次只留一张卡片：别的浮层先收掉
+        self.close_settings();
+        let owner = self.hwnd() as *mut std::ffi::c_void;
+        let at_screen = crate::caption_edit::client_to_screen(
+            owner,
+            ((at.x * ppp).round() as i32, (at.y * ppp).round() as i32),
+        );
+        let items: Vec<String> = ui::SPEED_STEPS
+            .iter()
+            .map(|v| format!("{}×", ui::format_speed(*v)))
+            .collect();
+        let cur = ui::SPEED_STEPS
+            .iter()
+            .position(|v| (*v - self.speed).abs() < 1e-9);
+        if let Some(menu) = self.speed_menu.as_ref() {
+            menu.open(at_screen, items, cur);
+        }
+        if let Some(g) = self.gui.as_ref() {
+            g.ctx
+                .request_repaint_after(std::time::Duration::from_millis(33));
+        }
+    }
+
+    /// 画面右键：弹出设置卡片，直接长在指针旁边。
+    ///
+    /// 原来是画面专属的菜单（播放 / 暂停 / 倍速 / 直播），和设置里的入口重复；
+    /// 现在右键就是设置：置顶、字幕、模型、任务中心。
     #[cfg(windows)]
     fn poll_video_menu(&mut self, video_rect: egui::Rect, ppp: f32) {
         let owner = self.hwnd() as *mut std::ffi::c_void;
@@ -1509,37 +3333,23 @@ impl PlayerApp {
         if self.caption_editing {
             return;
         }
-        let model = video_menu::MenuModel {
-            playing: self.media_loaded || self.live.is_some(),
-            paused: self
-                .player
-                .as_ref()
-                .map(|p| p.is_paused())
-                .unwrap_or(true),
-            live: self.live.is_some(),
-        };
-        let at = crate::caption_edit::client_to_screen(owner, (x, y));
-        if let Some(action) = video_menu::show(owner, at, model) {
-            self.run_menu_action(action);
+        // 已经开着：这一下右键当「收掉」，和点外面一致
+        if self.settings_open || self.model_open {
+            self.close_settings();
+            self.close_model_win();
+            return;
         }
-    }
-
-    #[cfg(windows)]
-    fn run_menu_action(&mut self, action: video_menu::MenuAction) {
-        use video_menu::MenuAction as A;
-        match action {
-            A::OpenLive => self.open_live_bar(),
-            A::StopLive => self.stop_live(),
-            A::TogglePlay => {
-                if let Some(p) = self.player.as_mut() {
-                    let _ = p.set_pause(!p.is_paused());
-                }
-            }
-            A::ToggleFullscreen => self.toggle_fullscreen(),
-            A::OpenFile => {
-                let paths = dialog::pick_media_files(self.hwnd(), "打开视频 / 音频");
-                self.handle_dropped(&paths);
-            }
+        let at = crate::caption_edit::client_to_screen(owner, (x, y));
+        self.settings_anchor = Some(at);
+        self.settings_open = true;
+        self.settings_page = SettingsPage::Menu;
+        // 一次只留一张浮层：录制面板让位
+        self.close_live_rec();
+        // 卡片靠主线程轮询，暂停时 winit 会睡下去；先要一帧，之后
+        // keep_float_menus_alive 会接着续。
+        if let Some(g) = self.gui.as_ref() {
+            g.ctx
+                .request_repaint_after(std::time::Duration::from_millis(33));
         }
     }
 
@@ -1602,7 +3412,8 @@ impl PlayerApp {
                 workbench::Update::SubtitleAdded(path) => {
                     if self.media_loaded {
                         eprintln!("工作台字幕已就绪，挂载：{}", path.display());
-                        self.attach_subtitle(&path);
+                        // 这份是任务自己的成品，只能挂显示，不能建本地表
+                        self.attach_subtitle(&path, true);
                     } else {
                         // 文件还没加载完，sub-add 会失败——等 FileLoaded 再挂
                         eprintln!("工作台字幕已就绪，等文件加载完再挂");
@@ -1618,6 +3429,8 @@ impl PlayerApp {
                                 eprintln!("热重载失败：{e:#}");
                             }
                         }
+                        // 重载会重新选中字幕轨，把「不显示」压回来
+                        self.apply_sub_visible();
                         self.subtitles = Subtitles::load(&path);
                     }
                     // 字幕内容变了 = 后端那一份变了（识别新增、译文落批、
@@ -1642,6 +3455,10 @@ impl PlayerApp {
                 workbench::Update::StateChanged => {
                     // 具体内容在循环结束后统一刷新（状态字符串在下面格式化）
                 }
+                workbench::Update::Waveform(w) => {
+                    // 时间轴下方那条波形带：拿到就存下，界面每帧从这儿取
+                    self.waveform = Some(w);
+                }
             }
         }
 
@@ -1649,18 +3466,23 @@ impl PlayerApp {
         if let Some(st) = wb.state() {
             self.wb_source = st.source_name.clone();
             self.wb_status = format!(
-                "{} · {} 句{}",
+                "{} · {} {}{}",
                 match st.status.as_str() {
-                    "running" => "转录中",
-                    "transcribed" => "待翻译",
-                    "translating" => "翻译中",
-                    "done" => "已完成",
-                    "cancelled" => "已取消",
-                    "interrupted" => "已中断",
+                    "running" => crate::i18n::tr("转录中"),
+                    "transcribed" => crate::i18n::tr("待翻译"),
+                    "translating" => crate::i18n::tr("翻译中"),
+                    "done" => crate::i18n::tr("已完成"),
+                    "cancelled" => crate::i18n::tr("已取消"),
+                    "interrupted" => crate::i18n::tr("已中断"),
                     other => other,
                 },
                 st.segments,
-                if st.has_translation { " · 已翻译" } else { "" }
+                crate::i18n::tr("句"),
+                if st.has_translation {
+                    format!(" · {}", crate::i18n::tr("已翻译"))
+                } else {
+                    String::new()
+                }
             );
         }
         // 字幕表：句数或状态变了就重拉一次。
@@ -1697,6 +3519,18 @@ impl PlayerApp {
             }
         }
 
+        // 兜底自愈：任务还挂着，表却是本地表（历史版本把任务字幕当本地字幕装过表），
+        // 这种情况下翻译会一直提示「本地字幕没有工作台任务」。任务表是唯一编辑来源，
+        // 重拉一份回来。本地表和任务不可能合法共存：拖本地字幕后会先解绑任务。
+        let stale_local_table = self.table.as_ref().map(|t| t.local).unwrap_or(false);
+        if stale_local_table && self.table_load_in_flight.is_none() {
+            eprintln!(
+                "工作台任务 {} 上挂着本地表，重新载入任务字幕",
+                wb.job_id()
+            );
+            self.load_table(wb.job_id());
+        }
+
         // 把播放位置报回工作台（联动的反向通道）：
         // 网页端拿到这个位置就会把表格高亮跟着挪过来
         if let Some(p) = self.player.as_mut() {
@@ -1710,6 +3544,13 @@ impl PlayerApp {
     fn flush_table_edits(&mut self) {
         let ep = self.backend.clone();
         let mut events = Vec::new();
+        // 本地字幕被外部改过（最典型：任务刚把成品 ass 写下来，表还停在转录中途
+        // 那几行）且自己没有任何未保存改动时，直接跟磁盘同步。
+        if let Some(t) = self.table.as_mut() {
+            if t.sync_local_from_disk() {
+                eprintln!("本地字幕文件已更新，表已重新载入（{} 句）", t.rows.len());
+            }
+        }
         {
             let Some(t) = self.table.as_mut() else {
                 return;
@@ -1727,9 +3568,13 @@ impl PlayerApp {
         for event in events {
             // 错误在表头一直显示；只在第一次失败时弹一下，别每轮重试都弹。
             match event {
-                table::TableEvent::Saved { job_id } => self.resume_after_save(&job_id, true),
+                table::TableEvent::Saved { job_id } => {
+                    self.resume_after_save(&job_id, true);
+                    self.resume_pending_switch(true);
+                }
                 table::TableEvent::SaveFailed { job_id, message, notify } => {
                     self.resume_after_save(&job_id, false);
+                    self.resume_pending_switch(false);
                     if notify {
                         self.toast(format!("字幕保存失败：{message}"));
                     }
@@ -1741,6 +3586,7 @@ impl PlayerApp {
                             eprintln!("本地字幕已保存，但热重载失败：{e:#}");
                         }
                     }
+                    self.apply_sub_visible();
                     self.subtitles = Subtitles::load(&path);
                     self.subtitle = Some(path);
                 }
@@ -1761,6 +3607,504 @@ impl PlayerApp {
             margin_v: px(self.sub_style.margin_v),
             margin_lr: px(self.sub_style.margin_lr),
             two_lines,
+        }
+    }
+
+    /// 顶栏「设置」按钮点开的菜单卡片：推状态、收点击。
+    ///
+    /// 菜单是原生 owner 窗口（见 settings_float.rs），摆在设置按钮下方、
+    /// 右边缘跟窗口右端对齐。位置每帧按窗口当前客户区重算，
+    /// `WindowEvent::Moved` 里还会立刻重摆一次，所以拖窗口时它不会掉队。
+    #[cfg(windows)]
+    fn settings_float_view(&self) -> settings_float::View {
+        let (relay_on, relay_status) = self.relay_view();
+        settings_float::View {
+            open: self.settings_open,
+            page: match self.settings_page {
+                SettingsPage::Menu => 0,
+                SettingsPage::SubtitleMenu => 2,
+                SettingsPage::Subtitle => 1,
+                SettingsPage::Language => 3,
+                SettingsPage::About => 4,
+            },
+            has_table: self.table.is_some(),
+            edit_mode: match self.edit_mode {
+                _ if self.table.is_none() => 2,
+                SubtitleEditMode::Off => 2,
+                SubtitleEditMode::Table => 0,
+                SubtitleEditMode::Timeline => 1,
+            },
+            style: [
+                self.sub_style.fs_main,
+                self.sub_style.fs_sub,
+                self.sub_style.outline_main,
+                self.sub_style.margin_v,
+            ],
+            always_on_top: self.always_on_top,
+            sub_display: match self.sub_display.as_str() {
+                "source" => 1,
+                "target" => 2,
+                _ => 0,
+            },
+            sub_visible: self.sub_visible,
+            ui_lang: crate::i18n::current().to_string(),
+            lang_pref: self.lang_pref.clone(),
+            sub_side: 1,
+            relay_on,
+            relay_status,
+            about: self.about_rows(),
+        }
+    }
+
+    /// 中转开关的「点了立刻变」视图：点击瞬间先按目标值显示，等宿主按新
+    /// 参数重起回来（3–6s）再以后端为准。12s 兜底，防止乐观值卡死。
+    ///
+    /// 为什么需要：宿主参数只在拉起时生效，改一次开关要经历「杀进程 →
+    /// supervisor 下一轮拉起 → /api/apps 回报」三步，图上状态不抢先一步
+    /// 用户就会觉得"点了没反应"。
+    fn relay_view(&self) -> (bool, String) {
+        let ys = self.yao.snapshot();
+        if let Some((want, at)) = self.relay_pending {
+            if at.elapsed() < std::time::Duration::from_secs(12) && ys.relay_on != want {
+                let status = if want {
+                    crate::i18n::tr("中转中").to_string()
+                } else {
+                    String::new()
+                };
+                return (want, status);
+            }
+        }
+        (ys.relay_on, ys.relay_status())
+    }
+    /// 模型设置窗口的内容：库清单先铺（缺的才看得见），再补目录里扫到的额外权重。
+    #[cfg(windows)]
+    fn model_win_view(&self) -> model_win::View {
+        let mut rows = Vec::new();
+        if let Some(cat) = self.models.as_ref() {
+            let empty = models::Library::default();
+            let lib = self.model_lib.as_ref().unwrap_or(&empty);
+            for kind in [models::Kind::Asr, models::Kind::Mt] {
+                let mut first = true;
+                for item in lib.of_kind(kind) {
+                    // 当前选中的文件落在这个模型目录里就算选中（一个模型可能有多份文件）
+                    let selected = cat
+                        .list(kind)
+                        .iter()
+                        .any(|c| c.key == cat.current(kind) && c.dir == item.dir);
+                    rows.push(model_win::Row {
+                        group: if first {
+                            kind.title().to_string()
+                        } else {
+                            String::new()
+                        },
+                        label: item.name.clone(),
+                        selected,
+                        key: item.model.clone(),
+                        status: item.status(),
+                        can_download: item.can_download(),
+                    });
+                    first = false;
+                }
+                for c in cat.list(kind) {
+                    if lib.of_kind(kind).any(|i| i.dir == c.dir) {
+                        continue;
+                    }
+                    rows.push(model_win::Row {
+                        group: if first {
+                            kind.title().to_string()
+                        } else {
+                            String::new()
+                        },
+                        label: c.short(),
+                        selected: c.key == cat.current(kind),
+                        key: c.key.clone(),
+                        status: if c.usable {
+                            "已就绪".to_string()
+                        } else {
+                            "不可用".to_string()
+                        },
+                        can_download: false,
+                    });
+                    first = false;
+                }
+            }
+        }
+        let hint = match self.models.as_ref() {
+            Some(cat) => {
+                let short = |kind: models::Kind| {
+                    cat.list(kind)
+                        .iter()
+                        .find(|c| c.key == cat.current(kind))
+                        .map(|c| c.short())
+                        .unwrap_or_else(|| "未选".to_string())
+                };
+                format!(
+                    "当前：识别 {}；翻译 {}",
+                    short(models::Kind::Asr),
+                    short(models::Kind::Mt)
+                )
+            }
+            None => String::new(),
+        };
+        model_win::View {
+            rows,
+            loading: self.models.is_none(),
+            hint,
+            env: self.model_env(),
+        }
+    }
+
+    /// 模型页顶部的「运行环境」文案。
+    ///
+    /// 数据全部来自后端那一档（`plan`），这里只负责排版：识别/翻译各自跑在
+    /// 显卡还是 CPU、`-ngl` 和线程数是多少、这份权重吃多少显存，一目了然。
+    #[cfg(windows)]
+    fn model_env(&self) -> Option<model_win::Env> {
+        let plan = self.models.as_ref()?.plan.as_ref()?.clone();
+        let gb = |mb: i64| format!("{:.1} GB", mb as f64 / 1024.0);
+        let stage = |st: &models::Stage, need_mb: i64| {
+            let where_ = if st.on_gpu() { "显卡" } else { "CPU" };
+            let mut s = format!("{where_} · ngl {}", st.ngl);
+            if st.threads > 0 {
+                s.push_str(&format!(" · {} 线程", st.threads));
+            }
+            if need_mb > 0 {
+                s.push_str(&format!(" · 约 {}", gb(need_mb)));
+            }
+            s
+        };
+
+        let mut lines = Vec::new();
+        if plan.hw.vram_mb > 0 {
+            lines.push(format!("显卡 {} · {}", tidy(&plan.hw.gpu), gb(plan.hw.vram_mb)));
+        } else {
+            lines.push("显卡 没检测到可用的 NVIDIA 显卡（按 CPU 跑）".to_string());
+        }
+        let cpu = tidy(&plan.hw.cpu);
+        let mut sys = format!("CPU {}", if cpu.is_empty() { "未识别".to_string() } else { cpu });
+        if plan.hw.cores > 0 {
+            sys.push_str(&format!(" · {} 线程", plan.hw.cores));
+        }
+        if plan.hw.ram_mb > 0 {
+            sys.push_str(&format!(" · 内存 {}", gb(plan.hw.ram_mb)));
+        }
+        lines.push(sys);
+        lines.push(format!(
+            "识别 {}",
+            stage(&plan.asr, plan.need_asr_mb)
+        ));
+        lines.push(format!(
+            "翻译 {}",
+            stage(&plan.mt, plan.need_mt_mb)
+        ));
+        lines.push(format!("档位 {}", plan.label));
+
+        Some(model_win::Env {
+            lines,
+            note: plan.fallback.clone(),
+            checking: self.plan_checking,
+        })
+    }
+
+    /// 打开模型设置窗口：先收设置菜单，再把窗口摆到主窗口中央。
+    fn open_model_win(&mut self) {
+        self.settings_open = false;
+        self.settings_page = SettingsPage::Menu;
+        self.model_open = true;
+        // 进来就拉一次：扫描清单 + 库清单（缺的才知道要下哪个）
+        self.fetch_models();
+        self.fetch_model_lib();
+    }
+
+    fn close_model_win(&mut self) {
+        self.model_open = false;
+    }
+
+    /// 模型窗口的位置：主窗口客户区正中（尺寸按行数自动，跟 view_size 一致）
+    #[cfg(windows)]
+    fn model_win_origin(&self) -> Option<(i32, i32)> {
+        let window = self.window.as_ref()?;
+        let pos = window.inner_position().ok()?;
+        let sz = window.inner_size();
+        let (w, h) = model_win::view_size(&self.model_win_view());
+        Some((
+            pos.x + (sz.width as i32 - w) / 2,
+            pos.y + (sz.height as i32 - h) / 2,
+        ))
+    }
+
+    /// 模型窗口每帧推状态 + 收动作（和设置菜单同一套做法）
+    #[cfg(windows)]
+    fn sync_model_win(&mut self) {
+        let Some(win) = self.model_win.as_ref() else {
+            return;
+        };
+        if !self.model_open {
+            win.hide();
+            return;
+        }
+        let view = self.model_win_view();
+        win.sync(view);
+        if let Some((x, y)) = self.model_win_origin() {
+            win.set_origin(x, y);
+        }
+        win.show();
+        let cmds = win.take_commands();
+        for cmd in cmds {
+            match cmd {
+                model_win::Cmd::Close => self.close_model_win(),
+                model_win::Cmd::Rescan => {
+                    self.fetch_models();
+                    self.fetch_model_lib();
+                }
+                model_win::Cmd::Recheck => self.recheck_plan(),
+                model_win::Cmd::Pick(model) => self.pick_model(&model),
+                model_win::Cmd::Download(key) => self.download_model(key),
+            }
+        }
+    }
+
+    /// 浮窗里点了什么 → 翻译成既有的 UiAction，走同一套处理分支。
+    #[cfg(windows)]
+    fn settings_float_action(&self, cmd: settings_float::Cmd) -> Option<UiAction> {
+        use settings_float::Cmd;
+        Some(match cmd {
+            Cmd::Page(p) => UiAction::SetSettingsPage(match p {
+                1 => SettingsPage::Subtitle,
+                2 => SettingsPage::SubtitleMenu,
+                3 => SettingsPage::Language,
+                4 => SettingsPage::About,
+                _ => SettingsPage::Menu,
+            }),
+            Cmd::EditMode(m) => UiAction::SetEditMode(match m {
+                0 => SubtitleEditMode::Table,
+                1 => SubtitleEditMode::Timeline,
+                _ => SubtitleEditMode::Off,
+            }),
+            Cmd::SubVisible(v) => UiAction::SetSubVisible(v),
+            Cmd::SubDisplay(k) => UiAction::SetSubDisplay(
+                match k {
+                    1 => "source",
+                    2 => "target",
+                    _ => "bilingual",
+                }
+                .to_string(),
+            ),
+            Cmd::Style(v) => {
+                let mut s = self.sub_style.clone();
+                s.fs_main = v[0];
+                s.fs_sub = v[1];
+                s.outline_main = v[2];
+                s.margin_v = v[3];
+                UiAction::SetSubStyle(Box::new(s))
+            }
+            Cmd::ResetStyle => UiAction::SetSubStyle(Box::new(style::SubStyle::default())),
+            Cmd::LoadSub => UiAction::LoadLocalSubtitle,
+            Cmd::Jobs => UiAction::ToggleJobs,
+            Cmd::NewJob => UiAction::NewJob,
+            Cmd::ToggleTop => UiAction::ToggleAlwaysOnTop,
+            Cmd::ToggleRelay => UiAction::ToggleRelay,
+            Cmd::Models => UiAction::OpenModels,
+            Cmd::SetLang(code) => UiAction::SetUiLang(code),
+            Cmd::OpenHelp => UiAction::OpenHelp,
+        })
+    }
+    /// 菜单该摆在哪（屏幕坐标，物理像素）。
+    ///
+    /// 浮窗尺寸恒定（见 `settings_float::layout`），页与页之间窗口不移动、
+    /// 不改变大小，只换裁剪区。所以这里只做一件事：把「主菜单左缘」钉在
+    /// 齿轮（或右键锚点）下面，再保证当前页那张卡片完整落在窗口里。
+    #[cfg(windows)]
+    fn settings_menu_origin(&self) -> Option<(i32, i32)> {
+        let window = self.window.as_ref()?;
+        let pos = window.inner_position().ok()?;
+        let sz = window.inner_size();
+        let scale = window.scale_factor();
+        let page = match self.settings_page {
+            SettingsPage::Menu => 0,
+            SettingsPage::SubtitleMenu => 2,
+            SettingsPage::Subtitle => 1,
+            SettingsPage::Language => 3,
+            SettingsPage::About => 4,
+        };
+        let lay = settings_float::layout_for(page, self.sub_side());
+        let (vw, vh) = (sz.width as i32, sz.height as i32);
+        // 主菜单左边缘（并排页里就是「钉住」的那一列）
+        let base_left = match self.settings_anchor {
+            Some((ax, _)) => ax,
+            None => {
+                let anchor_r = match self.settings_btn_right {
+                    Some(r) => pos.x + (r as f64 * scale) as i32,
+                    None => pos.x + vw - (18.0 * scale) as i32,
+                };
+                anchor_r - settings_float::menu_base_width()
+            }
+        };
+        // 主菜单在窗口内的固定列 = lay.menu_dx
+        let want_x = base_left - lay.menu_dx;
+        // 只有「卡片」必须完整可见；窗口两侧留的空区伸出屏幕也无所谓（裁掉了）
+        let min_x = pos.x + 8 - lay.card.0;
+        let max_x = pos.x + vw - 8 - (lay.card.0 + lay.card.2);
+        let x = if max_x < min_x {
+            min_x
+        } else {
+            want_x.clamp(min_x, max_x)
+        };
+        let want_y = match self.settings_anchor {
+            Some((_, ay)) => ay,
+            None => pos.y + crate::ui::TOPBAR_H as i32 + (6.0 * scale) as i32,
+        };
+        let min_y = pos.y + 8 - lay.card.1;
+        let max_y = pos.y + vh - 8 - (lay.card.1 + lay.card.3);
+        let y = if max_y < min_y {
+            min_y
+        } else {
+            want_y.clamp(min_y, max_y)
+        };
+        Some((x, y))
+    }
+
+    /// 并排页的二级面板放哪边：1 = 右侧（默认），0 = 左侧。
+    ///
+    /// 判据是「主菜单右缘到窗口右边」还剩多少。翻边只换卡片往哪边长，
+    /// 窗口位置不动，所以这里可以随便翻。
+    fn sub_side(&self) -> u8 {
+        #[cfg(windows)]
+        {
+            let Some(window) = self.window.as_ref() else {
+                return 1;
+            };
+            let Ok(pos) = window.inner_position() else {
+                return 1;
+            };
+            let sz = window.inner_size();
+            let scale = window.scale_factor();
+            let w_menu = settings_float::menu_base_width();
+            let need = match self.settings_page {
+                SettingsPage::SubtitleMenu => settings_float::sub_extra(),
+                SettingsPage::Language => settings_float::lang_extra(),
+                _ => return 1,
+            };
+            let base_left = match self.settings_anchor {
+                Some((ax, _)) => ax,
+                None => {
+                    let r = match self.settings_btn_right {
+                        Some(r) => pos.x + (r as f64 * scale) as i32,
+                        None => pos.x + sz.width as i32 - (18.0 * scale) as i32,
+                    };
+                    r - w_menu
+                }
+            };
+            let right_limit = pos.x + sz.width as i32 - 8;
+            let left_limit = pos.x + 8;
+            // 右边排得下就右边，否则看左边；两边都挤就保持右边（宁可压边）
+            if base_left + w_menu + need <= right_limit {
+                1
+            } else if base_left - need >= left_limit {
+                0
+            } else {
+                1
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            1
+        }
+    }
+
+    /// 窗口被系统拖动 / 缩放时立刻把菜单重摆一次（不等下一帧）。
+    #[cfg(windows)]
+    fn nudge_settings_float(&self) {
+        if !self.settings_open || self.fullscreen {
+            return;
+        }
+        // 右键叫出来的那张钉在屏幕坐标上，窗口挪动不跟着跑（再点一下画面就收了）
+        if self.settings_anchor.is_some() {
+            return;
+        }
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        if window.is_minimized().unwrap_or(false) {
+            return;
+        }
+        let Some(float) = self.settings_float.as_ref() else {
+            return;
+        };
+        if let Some((x, y)) = self.settings_menu_origin() {
+            float.set_origin(x, y);
+        }
+    }
+
+    /// 浮窗菜单开着时要求持续重绘。
+    ///
+    /// 主线程只在出帧时轮询浮窗（取选中项、查「点外面」）。暂停且没输入时
+    /// winit 会睡下去，菜单就变成点不动的图；用 `request_repaint_after`
+    /// 让它每 33ms 醒一次，菜单才跟得上手。
+    #[cfg(windows)]
+    fn keep_float_menus_alive(&self) {
+        let speed_open = self
+            .speed_menu
+            .as_ref()
+            .map(|m| m.is_open())
+            .unwrap_or(false);
+        let timeline_open = self
+            .timeline_menu
+            .as_ref()
+            .map(|m| m.is_open())
+            .unwrap_or(false);
+        // 「添加直播」弹窗也是浮层：开着时要保证主循环继续出帧，
+        // 否则输入框能打字、按钮却画不出来（和倍速卡片同一条规矩）
+        let live_add_open = self.live_add.as_ref().map(|m| m.is_open()).unwrap_or(false);
+        // 全屏时没有面板可藏，但「退出全屏」小条要看鼠标动没动，
+        // 暂停在全屏里更是没人催帧——这里得自己续上。
+        if !self.settings_open
+            && !self.model_open
+            && !speed_open
+            && !timeline_open
+            && !live_add_open
+            && !self.live_rec_open
+            && !self.fullscreen
+        {
+            return;
+        }
+        if let Some(g) = self.gui.as_ref() {
+            g.ctx
+                .request_repaint_after(std::time::Duration::from_millis(33));
+        }
+    }
+
+    #[cfg(windows)]
+    fn poll_settings_float(&mut self, actions: &mut Vec<UiAction>) {
+        if self.no_window {
+            return;
+        }
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        let view = self.settings_float_view();
+        // 主窗口最小化时把浮窗收起来（否则它会孤零零浮在桌面上）；
+        // 恢复后自动回来。这里按窗口状态决定，不能无脑 show()，
+        // 那样会把「最小化按钮」刚藏起来的浮窗立刻又叫出来。
+        let minimized = window.is_minimized().unwrap_or(false);
+        let floating = self.settings_open && !minimized && !self.fullscreen;
+        let Some(float) = self.settings_float.as_ref() else {
+            return;
+        };
+        if !floating {
+            float.hide();
+            return;
+        }
+        let Some((x, y)) = self.settings_menu_origin() else {
+            return;
+        };
+        float.sync(view);
+        float.set_origin(x, y);
+        float.show();
+        for cmd in float.take_commands() {
+            if let Some(act) = self.settings_float_action(cmd) {
+                actions.push(act);
+            }
         }
     }
 
@@ -1812,9 +4156,13 @@ impl PlayerApp {
                 caption_edit::EditorCommand::BeginEdit => {
                     // 只在暂停时改：播放中画面里的字一秒换一句，
                     // 边播边改既看不清改的是哪句，也容易被下一句顶掉。
+                    //
+                    // 不弹「先暂停」了：画面单击现在也是播放/暂停，双击字幕的第一下
+                    // 可能刚好把暂停变回播放；双击本就是「我要改这一句」，直接暂停更顺。
                     if !self.player.as_ref().map(|p| p.is_paused()).unwrap_or(false) {
-                        self.toast("先暂停（空格）再改这一句");
-                        continue;
+                        if let Some(p) = self.player.as_mut() {
+                            let _ = p.set_pause(true);
+                        }
                     }
                     let editable = self.table.as_ref().map(|t| t.editable()).unwrap_or(false);
                     if !editable {
@@ -1864,6 +4212,31 @@ impl PlayerApp {
                 caption_edit::EditorCommand::Finish => {
                     self.caption_editing = false;
                     self.caption_snapshot = None;
+                }
+                // 拆分：把这句从中间切成两半。
+                //
+                // 编辑框仍钉在前半段（`caption_snapshot` 的行号不变），后半段是
+                // 原样复制出来的新行——两半文本一样，等人工把不要的那半改掉。
+                caption_edit::EditorCommand::Split => {
+                    let row = self
+                        .caption_snapshot
+                        .as_ref()
+                        .map(|(i, _, _)| *i)
+                        .or(self.timeline_row);
+                    let Some(row) = row else {
+                        self.toast("没有正在编辑的句子");
+                        continue;
+                    };
+                    let mut ok = false;
+                    if let Some(t) = self.table.as_mut() {
+                        ok = t.split(row).is_some();
+                    }
+                    if ok {
+                        self.timeline_row = Some(row);
+                        self.toast("已拆成两句：前半段在编辑框里，后半段在时间轴上");
+                    } else {
+                        self.toast("这句拆不开：太短，或者是 ASS 字幕（请转成 SRT）");
+                    }
                 }
                 // Esc：还原成双击进来时的样子
                 caption_edit::EditorCommand::Cancel => {
@@ -1931,19 +4304,27 @@ impl PlayerApp {
 
     /// 用户或 AI 主动载入本地字幕。
     /// 成功后退出旧任务绑定，避免后台轮询立刻把任务字幕又重载回来。
-    fn load_external_subtitle(&mut self, path: &Path) -> Result<usize, String> {
-        if self.table.is_some() {
-            if let Err(e) = self.save_pending_table() {
-                let msg = format!("旧字幕还没保存，已取消载入：{e}");
-                self.toast(msg.clone());
-                return Err(msg);
-            }
+    fn load_external_subtitle(&mut self, path: &Path) -> Result<Option<usize>, String> {
+        let switch = PendingSwitch::ExternalSubtitle(path.to_path_buf());
+        if !self.prepare_switch(switch)? {
+            return Ok(None);
         }
+        self.load_external_subtitle_now(path).map(Some)
+    }
+
+    fn load_external_subtitle_now(&mut self, path: &Path) -> Result<usize, String> {
         let Some(p) = self.player.as_mut() else {
             return Err("播放器还没准备好".to_string());
         };
+        // 空窗口（还没开视频）时 mpv 的 sub-add 会报 "no file loaded"。
+        // 这不是错——用户就是想单独拖一份字幕进来改；表照样建，
+        // 以后播上视频再自动挂回去（`attach_subtitle` 走同一条）。
+        let no_media = self.media.as_os_str().is_empty();
         if let Err(e) = p.load_subtitle(path) {
-            return Err(format!("字幕加载失败：{e:#}"));
+            if !no_media {
+                return Err(format!("字幕加载失败：{e:#}"));
+            }
+            eprintln!("暂无媒体，字幕只进编辑表：{e:#}");
         }
         if self.workbench.is_some() {
             self.clear_workbench_binding();
@@ -1953,6 +4334,7 @@ impl PlayerApp {
         self.subtitles = Subtitles::load(path);
         self.install_local_table(path);
         self.set_edit_mode(SubtitleEditMode::Table);
+        self.apply_sub_visible();
         Ok(self.subtitles.cues.len())
     }
 
@@ -1966,14 +4348,14 @@ impl PlayerApp {
                     modified,
                     &self.subtitles.cues,
                 );
-                self.table = Some(table);
+                self.replace_table(Some(table));
                 self.table_load_in_flight = None;
                 self.timeline_row = None;
                 self.caption_editing = false;
                 self.caption_snapshot = None;
             }
             Err(e) => {
-                self.table = None;
+                self.replace_table(None);
                 self.edit_mode = SubtitleEditMode::Off;
                 eprintln!("本地字幕无法编辑：{e}");
                 self.toast(format!("字幕已载入，但无法建立编辑表：{e}"));
@@ -1983,7 +4365,12 @@ impl PlayerApp {
 
     /// 把字幕挂到当前播放的媒体上。
     /// 工作台生成的临时 ASS 只更新显示与刻度，任务表仍是唯一编辑来源。
-    fn attach_subtitle(&mut self, path: &Path) {
+    ///
+    /// `from_workbench` 必须由调用方明确给出：工作台轮询时 `self.workbench` 被
+    /// 临时 take 出去，这时候判 `workbench.is_none()` 会误判成「独立播放」，
+    /// 把任务字幕当本地字幕建表——任务表被顶掉后就没有 job_id 了，
+    /// 翻译按钮会一直提示「本地字幕没有工作台任务」。
+    fn attach_subtitle(&mut self, path: &Path, from_workbench: bool) {
         let Some(p) = self.player.as_mut() else {
             return;
         };
@@ -1994,11 +4381,27 @@ impl PlayerApp {
         // 本地字幕时间轴也更新一份，好让进度条有刻度
         self.subtitles = Subtitles::load(path);
         self.subtitle = Some(path.to_path_buf());
-        if self.workbench.is_none() {
+        // 注意：函数要的是「当前有没有工作台任务」，不是 is_none()
+        let has_wb = self.workbench.is_some();
+        let install = should_install_local_table(from_workbench, has_wb);
+        eprintln!(
+            "挂字幕：from_workbench={from_workbench} workbench_some={has_wb} install_table={install} cues={}",
+            self.subtitles.cues.len()
+        );
+        if install {
             self.install_local_table(path);
             // 模式由打开流程决定：切换新媒体会先收起，启动时则尊重上次偏好；
             // 不在这里强制关闭，避免把用户选择的时间线编辑模式冲掉。
+            //
+            // 但表建成了、模式还停在「关闭字幕编辑模式」的话，用户会以为字幕没挂上
+            // （只有画面在显示字幕，编辑区一片空白）。带字幕打开就进列表编辑，
+            // 真想关的人自然会再去设置里关。
+            if self.edit_mode == SubtitleEditMode::Off && self.table.is_some() {
+                self.set_edit_mode(SubtitleEditMode::Table);
+            }
         }
+        // sub-add 会自己选中新轨 = 把画面字幕又打开了，这里按总开关压一遍
+        self.apply_sub_visible();
     }
 
     /// 主窗口的 HWND：文件对话框拿它当 owner，框才会跟着窗口、不被盖在后面
@@ -2019,8 +4422,85 @@ impl PlayerApp {
         0
     }
 
+    /// 已做完的任务按「文件」打开：源片 + 它保存到磁盘的那份字幕。
+    ///
+    /// 命中（包括源片或字幕已经不在磁盘上）都返回 true，调用方不再进任务库。
+    /// 任务库只给没做完的过程兜底——已完成还从库里生成字幕，用户去文件夹里
+    /// 找不到文件，就成了「字幕凭空出现」。
+    pub(crate) fn try_open_done_job_as_files(&mut self, job_id: &str) -> bool {
+        let (name, source, saved) = if let Some(j) = self.jobs.jobs.iter().find(|j| j.id == job_id) {
+            // 只要字幕已经落在磁盘上、任务也不再自己写文件了，就按文件打开：
+            // 转录完成后它就是那张同目录字幕表，不再另开一套「任务表」。
+            // 仍在跑（pending/running/transcribing/translating）的才留在任务表里。
+            let settled = !matches!(
+                j.status.as_str(),
+                "pending" | "running" | "transcribing" | "translating"
+            );
+            if !settled || j.source_path.is_empty() || j.saved_path.is_empty() {
+                return false;
+            }
+            (
+                j.source_name.clone(),
+                PathBuf::from(&j.source_path),
+                j.saved_path.clone(),
+            )
+        } else {
+            // 列表还没刷新过：直接问后端这一条
+            let Some(p) = job_state(&self.backend, job_id) else {
+                return false;
+            };
+            if p.unfinished {
+                return false;
+            }
+            // 没有落盘字幕的任务不该按文件打开：那就是「任务表」还该管的事
+            if p.saved.is_none() {
+                return false;
+            }
+            let Some(src) = p.source else {
+                return false;
+            };
+            let name = src
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let saved = p
+                .saved
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            (name, src, saved)
+        };
+        let sub = (!saved.is_empty() && Path::new(&saved).is_file()).then(|| PathBuf::from(&saved));
+        if sub.is_none() && !saved.is_empty() {
+            self.toast(format!(
+                "字幕文件已不在 {saved}；任务库里还有这份字幕，可重新导出"
+            ));
+        }
+        if !source.is_file() {
+            self.toast(format!("源视频不在：{}", source.display()));
+            return true;
+        }
+        let label = if name.is_empty() {
+            source.display().to_string()
+        } else {
+            name
+        };
+        match self.open_media(source, sub) {
+            Ok(true) => {
+                self.jobs.show_new = false;
+                self.jobs.notice = Some(format!("已打开 {label}"));
+                self.jobs.request_refresh(&self.backend, true);
+            }
+            Ok(false) => {}
+            Err(e) => self.toast(format!("打开失败：{e}")),
+        }
+        true
+    }
+
     /// 在任务中心打开一个历史/运行中的任务。
     fn open_job_by_id(&mut self, job_id: &str) {
+        if self.try_open_done_job_as_files(job_id) {
+            return;
+        }
         let mut args = json::Value::object();
         args.set("job_id", json::Value::from(job_id));
         match caps::run(self, "set_workbench_job", &args) {
@@ -2050,18 +4530,34 @@ impl PlayerApp {
                     None
                 }
             });
+        if source.is_some() {
+            match self.open_media(
+                source.clone().unwrap_or_default(),
+                None,
+            ) {
+                Ok(true) => {
+                    self.jobs.notice = Some("已关闭当前任务；历史记录仍保留".to_string());
+                }
+                Ok(false) => {}
+                Err(e) => self.jobs.error = Some(e),
+            }
+            return;
+        }
+        match self.prepare_switch(PendingSwitch::CloseJob { source: None }) {
+            Ok(true) => self.finish_close_job(None),
+            Ok(false) => {}
+            Err(e) => self.jobs.error = Some(format!("字幕尚未保存：{e}")),
+        }
+    }
+
+    fn finish_close_job(&mut self, source: Option<PathBuf>) {
         if let Some(path) = source {
-            if let Err(e) = self.open_media(path, None) {
+            if let Err(e) = self.open_media_now(path, None) {
                 self.jobs.error = Some(e);
                 return;
             }
         } else {
-            if let Err(e) = self.save_pending_table() {
-                self.jobs.error = Some(format!("字幕尚未保存：{e}"));
-                return;
-            }
             self.clear_workbench_binding();
-            self.table = None;
             self.media = PathBuf::new();
             self.position_key = String::new();
             self.player.as_mut().map(|p| p.pause());
@@ -2069,25 +4565,56 @@ impl PlayerApp {
         self.jobs.notice = Some("已关闭当前任务；历史记录仍保留".to_string());
     }
 
-    /// 从任务中心发起翻译。先切换并等待字幕表载入，再由待提交标记续跑，
-    /// 避免对尚未打开的任务使用空表或误把字幕发到当前任务。
-    fn translate_job_from_center(&mut self, job_id: &str) {
-        let lang = self.jobs.target_lang.clone();
-        if self.workbench.as_ref().map(|w| w.job_id()) != Some(job_id) {
-            self.pending_translate = Some((job_id.to_string(), lang));
-            self.open_job_by_id(job_id);
-        } else if self.table.is_some() {
-            if let Some(t) = self.table.as_mut() {
-                t.target_lang = lang.clone();
-            }
-            self.submit_translate(lang);
-        } else {
-            self.pending_translate = Some((job_id.to_string(), lang));
-            if self.table_load_in_flight.is_none() {
-                self.load_table(job_id);
-            }
-            self.toast("字幕载入后自动提交翻译");
+    /// 切换工作台任务。返回 true 表示正在等待旧表保存，false 表示已立即执行。
+    fn switch_workbench(&mut self, job_id: &str) -> Result<bool, String> {
+        if !self.prepare_switch(PendingSwitch::Workbench(job_id.to_string()))? {
+            return Ok(true);
         }
+        self.switch_workbench_now(job_id)?;
+        Ok(false)
+    }
+
+    fn switch_workbench_now(&mut self, job_id: &str) -> Result<(), String> {
+        // 屏幕上的片子若是本地文件，它那份本地表属于别的媒体：
+        // 带进任务里会跟任务表打架，后面 load_table 会换成任务自己的一份。
+        if self.table.as_ref().map(|t| t.local).unwrap_or(false) {
+            self.replace_table(None);
+            self.table_load_in_flight = None;
+        }
+        let ep = self.backend.clone();
+        let wb = workbench::Workbench::new(ep, job_id);
+        let url = wb.media_url();
+        let p = self
+            .player
+            .as_mut()
+            .ok_or_else(|| "播放器还没准备好".to_string())?;
+        p.open_url(&url)
+            .map_err(|e| format!("切换任务失败：{e:#}"))?;
+        self.workbench = Some(wb);
+        self.workbench_generation = self.workbench_generation.wrapping_add(1);
+        self.offset_pending = None;
+        self.offset_in_flight = None;
+        self.offset_failures = 0;
+        self.offset_edit_at = None;
+        crate::save_last_job(
+            job_id,
+            &format!("{}:{}", self.backend.host, self.backend.port),
+        );
+        self.media = PathBuf::from(url);
+        self.position_key = positions::job_key(job_id);
+        self.playlist.clear_current();
+        self.media_loaded = false;
+        self.pending_subtitle = None;
+        self.subtitle = None;
+        self.subtitles = Subtitles::default();
+        self.has_video = true;
+        self.audio_misses = 0;
+        self.title = format!("SubPlayer — 工作台 {job_id}");
+        if let Some(w) = self.window.as_ref() {
+            let _ = w.set_title(&self.title);
+        }
+        self.load_table(job_id);
+        Ok(())
     }
 
     /// 接收任务中心后台结果，并把新创建的第一个任务挂到播放器。
@@ -2105,12 +4632,55 @@ impl PlayerApp {
                     }
                     self.jobs.request_refresh(&self.backend, true);
                     if let Some(job_id) = ids.first() {
+                        // 建好就进编辑：任务中心的面板收起，右栏让给字幕列表，
+                        // 转录一跑起来就能看到逐句生成、随手改。
+                        self.jobs.open = false;
+                        self.force_table_mode = true;
                         self.open_job_by_id(job_id);
                     }
                 }
                 jobs::Event::ActionDone { job_id, action, result } => {
                     match result {
-                        Ok(_) => self.jobs.notice = Some(format!("任务 {job_id} 的{action}请求已处理")),
+                        Ok(_) => {
+                            if action == "delete" {
+                                // 删掉的正是正在编辑的任务：先解绑，
+                                // 否则工作台轮询会一直打 404、表还挂着已删的 id
+                                let was_current = self.workbench.as_ref().map(|w| w.job_id())
+                                    == Some(job_id.as_str());
+                                // 解绑前记下这个任务的源文件：删完得把播放器切回本地文件，
+                                // 否则媒体还停在任务流 URL 上，「当前播放文件」就没了，
+                                // 新建转录会提示「没有在播放的本地文件」。
+                                let source = if was_current {
+                                    self.jobs
+                                        .jobs
+                                        .iter()
+                                        .find(|j| j.id == job_id)
+                                        .map(|j| j.source_path.clone())
+                                        .filter(|p| !p.is_empty() && Path::new(p).is_file())
+                                } else {
+                                    None
+                                };
+                                if was_current {
+                                    self.clear_workbench_binding();
+                                    match source {
+                                        Some(path) => {
+                                            match self.open_media(PathBuf::from(&path), None) {
+                                                Ok(_) => {}
+                                                Err(e) => {
+                                                    eprintln!("删除任务后切回本地文件失败：{e}");
+                                                    self.reset_media_after_job_gone();
+                                                }
+                                            }
+                                        }
+                                        None => self.reset_media_after_job_gone(),
+                                    }
+                                }
+                                self.jobs.notice = Some(format!("任务 {job_id} 已删除"));
+                                self.toast(format!("任务 {job_id} 已删除"));
+                            } else {
+                                self.jobs.notice = Some(format!("任务 {job_id} 的{action}请求已处理"));
+                            }
+                        }
                         Err(e) => {
                             self.jobs.error = Some(e.clone());
                             self.toast(format!("任务操作失败：{e}"));
@@ -2132,9 +4702,11 @@ impl PlayerApp {
         if self.pending_after_save.as_ref().is_some_and(|p| p.job_id() != job_id) {
             self.pending_after_save = None;
         }
-        self.table = None;
+        self.replace_table(None);
         self.edit_mode = SubtitleEditMode::Off;
         self.timeline_row = None;
+        self.timeline_view_start = 0.0;
+        self.timeline_view_span = 0.0;
         self.caption_editing = false;
         self.caption_snapshot = None;
         self.table_load_generation = self.table_load_generation.wrapping_add(1);
@@ -2177,51 +4749,34 @@ impl PlayerApp {
                     t.save_kind = save_kind;
                     t.save_fmt = save_fmt;
                     eprintln!("字幕表已载入：{} 句（{}）", t.rows.len(), t.status);
-                    let loaded_job = t.job_id.clone();
-                    self.table = Some(t);
-                    if self.pending_translate.as_ref().map(|(id, _)| id) == Some(&loaded_job) {
-                        if let Some((_, lang)) = self.pending_translate.take() {
-                            self.submit_translate(lang);
-                        }
-                    }
+                    self.replace_table(Some(t));
                     let preferred = self.prefs.get_or("edit_mode", "table");
-                    self.edit_mode = match preferred {
-                        "timeline" => SubtitleEditMode::Timeline,
-                        "off" => SubtitleEditMode::Off,
-                        _ => SubtitleEditMode::Table,
+                    self.edit_mode = if self.force_table_mode {
+                        // 刚建好的任务：直接进「列表编辑字幕」，右侧就是那张表
+                        self.force_table_mode = false;
+                        SubtitleEditMode::Table
+                    } else {
+                        match preferred {
+                            "timeline" => SubtitleEditMode::Timeline,
+                            "off" => SubtitleEditMode::Off,
+                            _ => SubtitleEditMode::Table,
+                        }
                     };
                     self.caption_editing = false;
                 }
                 Err(e) => {
                     // 载不到表不该影响播放：下一轮状态变化会允许重试。
                     eprintln!("载入字幕表失败：{e}");
-                    self.table = None;
+                    self.replace_table(None);
                     self.edit_mode = SubtitleEditMode::Off;
         self.timeline_row = None;
+        self.timeline_view_start = 0.0;
+        self.timeline_view_span = 0.0;
         self.caption_editing = false;
         self.caption_snapshot = None;
                 }
             }
         }
-    }
-
-    /// 从后端重拉整表（丢掉本地改动）
-    fn reload_table(&mut self) {
-        let Some(job_id) = self.table.as_ref().map(|t| t.job_id.clone()) else {
-            return;
-        };
-        if let Some(t) = self.table.as_ref() {
-            if t.dirty {
-                self.toast("还有改动没存上，先别重载");
-                return;
-            }
-            if t.saving {
-                self.toast("字幕正在保存，等完成后再重载");
-                return;
-            }
-        }
-        self.load_table(&job_id);
-        self.toast("正在重新载入字幕…");
     }
 
     /// 确保最新编辑已进入后台保存；返回 false 表示需等保存结果或不能保存。
@@ -2274,7 +4829,8 @@ impl PlayerApp {
             return;
         };
         if local {
-            self.toast("本地字幕没有工作台任务，不能提交任务翻译");
+            // 本地字幕没有任务 id，走 /api/translate 直接翻原文
+            self.start_local_translate(lang);
             return;
         }
         if !editable {
@@ -2291,6 +4847,167 @@ impl PlayerApp {
         let pending = PendingAfterSave::Translate { job_id: job_id.clone(), lang: lang.clone() };
         if self.ensure_saved_then(pending) {
             self.run_translate_now(&job_id, &lang);
+        }
+    }
+
+    /// 本地字幕翻译：没有任务 id，把原文直接发给 /api/translate，
+    /// 后台线程等结果（长片要翻几分钟），回来再写进表、自动落盘。
+    fn start_local_translate(&mut self, lang: String) {
+        if self.local_translate_lang.is_some() {
+            self.toast("本地字幕正在翻译，等这一轮跑完");
+            return;
+        }
+        let Some(t) = self.table.as_ref() else {
+            return;
+        };
+        if !t.editable() {
+            self.toast("字幕正被别的流程占用，稍后再试");
+            return;
+        }
+        let lines: Vec<String> = t.rows.iter().map(|r| r.text.clone()).collect();
+        if lines.is_empty() {
+            self.toast("还没有字幕，没法翻译");
+            return;
+        }
+        if lines.iter().all(|l| l.trim().is_empty()) {
+            self.toast("表里没有原文，没法翻译");
+            return;
+        }
+        if let Some(t) = self.table.as_mut() {
+            t.target_lang = lang.clone();
+        }
+        let total = lines.len();
+        let ep = self.backend.clone();
+        let tx = self.local_translate_tx.clone();
+        let generation = self.table_generation;
+        self.local_translate_request = self.local_translate_request.wrapping_add(1);
+        let request = self.local_translate_request;
+        self.local_translate_lang = Some(lang.clone());
+        self.local_translate_done = 0;
+        self.local_translate_total = total;
+        self.toast(format!("正在翻译本地字幕（{lang}）：0/{total}"));
+        // 分批送翻译：后端 /api/translate 是整批同步的，一次送 39 句要等几十秒
+        // 才有一点反馈。按 8 句一批，译一批就写回一批，顶栏能看到 8/39 往前走。
+        std::thread::spawn(move || {
+            const CHUNK: usize = 8;
+            let mut done = 0usize;
+            for (i, part) in lines.chunks(CHUNK).enumerate() {
+                let start = i * CHUNK;
+                let mut body = json::Value::object();
+                body.set(
+                    "lines",
+                    json::Value::Arr(part.iter().cloned().map(json::Value::from).collect()),
+                );
+                body.set("target_lang", json::Value::from(lang.clone()));
+                match translate_local_text(&ep, &body.to_json()) {
+                    Ok(mut v) => {
+                        v.truncate(part.len());
+                        done += part.len();
+                        let _ = tx.send(LocalTranslateResult {
+                            request,
+                            generation,
+                            start,
+                            done,
+                            total,
+                            result: Ok(v),
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(LocalTranslateResult {
+                            request,
+                            generation,
+                            start,
+                            done,
+                            total,
+                            result: Err(e),
+                        });
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    /// 收本地字幕的翻译结果：句数必须一一对应，对不上整批丢弃。
+    fn poll_backend_startup(&mut self) {
+        while let Ok(startup) = self.backend_ready_rx.try_recv() {
+            self._owned_backend = startup.owned;
+            if let Some(error) = startup.error {
+                self.toast(error);
+                self.jobs.error = Some("本机后端不可用，请检查 Python 环境与 logs/player-backend.log".into());
+                continue;
+            }
+            self.startup_restore_job = None;
+            if let Some(job_id) = startup.restore_job {
+                if self.workbench.is_none() && self.media.as_os_str().is_empty() {
+                    if let Err(e) = self.switch_workbench_now(&job_id) {
+                        self.toast(format!("恢复上次任务失败：{e}"));
+                    }
+                }
+            } else if let Some(media) = startup.restore_media {
+                // 上次的任务已经干完了：回到那份片子本身，字幕只认磁盘上的文件。
+                if self.workbench.is_none()
+                    && self.media.as_os_str().is_empty()
+                    && media.is_file()
+                {
+                    if let Err(e) = self.open_media(media, startup.restore_subtitle) {
+                        self.toast(format!("打开上次的片子失败：{e}"));
+                    }
+                }
+            }
+            self.jobs.request_refresh(&self.backend, true);
+        }
+    }
+
+    fn poll_local_translate(&mut self) {
+        while let Ok(result) = self.local_translate_rx.try_recv() {
+            if result.request != self.local_translate_request
+                || result.generation != self.table_generation
+            {
+                // 用户已经切换任务、媒体或字幕表。旧译文即使句数相同，
+                // 也绝不能写进当前表；它也不应结束新一轮翻译的等待状态。
+                continue;
+            }
+            match result.result {
+                Ok(texts) => {
+                    let rows = self.table.as_ref().map(|t| t.rows.len()).unwrap_or(0);
+                    if rows == 0 {
+                        self.local_translate_lang = None;
+                        self.toast("字幕表已经关了，译文丢弃");
+                        continue;
+                    }
+                    if result.start + texts.len() > rows {
+                        self.local_translate_lang = None;
+                        self.local_translate_done = 0;
+                        self.local_translate_total = 0;
+                        self.toast("译文句数和表对不上，整批丢弃；请重试");
+                        continue;
+                    }
+                    if let Some(t) = self.table.as_mut() {
+                        t.apply_translations_at(result.start, &texts);
+                    }
+                    self.local_translate_done = result.done;
+                    self.local_translate_total = result.total;
+                    if result.done >= result.total {
+                        self.local_translate_lang = None;
+                        self.toast(format!(
+                            "本地字幕翻译完成（{} 句），已写回文件",
+                            result.total
+                        ));
+                    } else {
+                        self.toast(format!(
+                            "正在翻译本地字幕：{}/{}",
+                            result.done, result.total
+                        ));
+                    }
+                }
+                Err(e) => {
+                    self.local_translate_lang = None;
+                    self.local_translate_done = 0;
+                    self.local_translate_total = 0;
+                    self.toast(format!("本地字幕翻译失败：{e}"));
+                }
+            }
         }
     }
 
@@ -2328,55 +5045,14 @@ impl PlayerApp {
         self.toast("正在提交翻译…");
     }
 
-    fn spawn_job_save_copy(&mut self, job_id: String, kind: String, fmt: String) {
-        if self.job_mutation_in_flight {
-            self.toast("上一个翻译/保存请求还在进行，请稍候");
-            return;
-        }
-        let ep = self.backend.clone();
-        let tx = self.job_mutation_tx.clone();
-        let body = {
-            let mut args = json::Value::object();
-            args.set("kind", json::Value::from(kind));
-            args.set("fmt", json::Value::from(fmt));
-            args.to_json()
-        };
-        self.job_mutation_in_flight = true;
-        std::thread::spawn(move || {
-            let result = http::post_json(&ep, &format!("/api/jobs/{job_id}/save"), &body, Duration::from_secs(60))
-                .map_err(|e| format!("请求失败：{e}"))
-                .and_then(|r| {
-                    if !r.is_ok() {
-                        return Err(jobs::api_error(&r));
-                    }
-                    let v = json::Value::parse(&r.text()).ok_or_else(|| "保存响应无法解析".to_string())?;
-                    Ok(v.get("path").and_then(json::Value::as_str).unwrap_or("").to_string())
-                });
-            let _ = tx.send(JobMutationResult { kind: "save_copy", result });
-        });
-        self.toast("正在保存字幕副本…");
-    }
-
     fn poll_job_mutations(&mut self) {
         while let Ok(msg) = self.job_mutation_rx.try_recv() {
-            if matches!(msg.kind, "translate" | "save_copy") {
+            if matches!(msg.kind, "translate") {
                 self.job_mutation_in_flight = false;
             }
             match (msg.kind, msg.result) {
                 ("translate", Ok(_)) => self.toast("已提交翻译，进度看顶栏"),
                 ("translate", Err(e)) => self.toast(format!("提交翻译失败：{e}")),
-                ("save_copy", Ok(path)) => {
-                    if !path.is_empty() {
-                        self.last_export_path = Some(PathBuf::from(&path));
-                        self.toast(format!("已存到 {path}；可点“打开所在位置”"));
-                    } else {
-                        self.toast("字幕已保存，但后端未返回路径");
-                    }
-                    self.jobs.request_refresh(&self.backend, true);
-                }
-                ("save_copy", Err(e)) => self.toast(format!("保存失败：{e}")),
-                ("save_prefs", Ok(_)) => {}
-                ("save_prefs", Err(e)) => self.toast(format!("任务保存偏好未能同步到后端：{e}；本次选择仍有效")),
                 _ => {}
             }
         }
@@ -2388,7 +5064,6 @@ impl PlayerApp {
         let matches = match &pending {
             PendingAfterSave::Translate { job_id, .. } => job_id == saved_job,
             PendingAfterSave::ExportAs { job_id, .. } => job_id == saved_job,
-            PendingAfterSave::SaveCopy { job_id, .. } => job_id == saved_job,
         };
         if !matches {
             return;
@@ -2404,53 +5079,33 @@ impl PlayerApp {
             PendingAfterSave::ExportAs { job_id, kind, fmt, path } => {
                 self.spawn_export(job_id, kind, fmt, path);
             }
-            PendingAfterSave::SaveCopy { job_id, kind, fmt } => {
-                self.spawn_job_save_copy(job_id, kind, fmt);
-            }
         }
     }
 
-    /// 存到源文件同目录
-    ///
-    /// 格式和内容都由表格头部的两个下拉决定（ASS/SRT/VTT/TTML/JSON/Markdown ×
-    /// 双语/译文/原文）。后端 `save_subtitle` 是同一条路，所以「播完后顺手存一份
-    /// 给别处用」不用再开网页。
-    fn save_subtitle(&mut self) {
-        let Some((job_id, local, empty, fmt, kind)) = self.table.as_ref().map(|t| {
-            (
-                t.job_id.clone(),
-                t.local,
-                t.rows.is_empty(),
-                t.save_fmt.clone(),
-                t.save_kind.clone(),
-            )
-        }) else {
-            return;
-        };
-        if local {
-            self.toast("本地字幕请使用“重试保存”写回原文件；任务副本导出仅适用于工作台任务");
-            return;
-        }
-        if empty {
-            self.toast("还没有字幕，没东西可存");
-            return;
-        }
-        // 顺手记一下这次的选择：用户选过 VTT，下次开播放器还是 VTT
-        self.prefs.set("save_fmt", &fmt);
-        self.prefs.set("save_kind", &kind);
-        self.prefs.save();
-        let pending = PendingAfterSave::SaveCopy { job_id: job_id.clone(), kind: kind.clone(), fmt: fmt.clone() };
-        if self.ensure_saved_then(pending) {
-            self.spawn_job_save_copy(job_id, kind, fmt);
+    /// 把「画面字幕显示」推到 mpv。`sub-add` / `sub-reload` 之后 mpv 会自动选中
+    /// 新字幕轨（相当于把 visibility 又打开），所以每次挂/换字幕都得再压一遍。
+    fn apply_sub_visible(&mut self) {
+        if let Some(p) = self.player.as_mut() {
+            let _ = p.set_sub_visible(self.sub_visible);
         }
     }
 
     fn set_subtitle_offset(&mut self, offset: f64) {
+        let offset = normalize_subtitle_offset(offset);
+        // 本地字幕也走同一个偏移控件，但语义是「真平移」：
+        // 直接把每一句的时间改了、写回字幕文件，可撤销。
+        // 任务表则是行不动、偏移动到后端 job 上（换算时生效）。
+        if let Some(t) = self.table.as_mut().filter(|t| t.local) {
+            let delta = offset - t.sub_offset;
+            if t.shift_all(delta) {
+                t.sub_offset = offset;
+                t.note_time_edit();
+            }
+            return;
+        }
         let Some(job_id) = self.table.as_ref().filter(|t| !t.local).map(|t| t.job_id.clone()) else {
-            self.toast("本地字幕请直接调整字幕文件时间；任务偏移仅适用于工作台任务");
             return;
         };
-        let offset = normalize_subtitle_offset(offset);
         if let Some(t) = self.table.as_mut() {
             if t.job_id == job_id {
                 t.sub_offset = offset;
@@ -2461,8 +5116,11 @@ impl PlayerApp {
     }
 
     fn poll_offset_save(&mut self) {
-        while let Ok((job_id, offset, result)) = self.offset_rx.try_recv() {
-            if self.offset_in_flight.as_ref() != Some(&(job_id.clone(), offset)) {
+        while let Ok((generation, job_id, offset, result)) = self.offset_rx.try_recv() {
+            if generation != self.workbench_generation
+                || self.workbench.as_ref().map(|w| w.job_id()) != Some(job_id.as_str())
+                || self.offset_in_flight.as_ref() != Some(&(job_id.clone(), offset))
+            {
                 continue;
             }
             self.offset_in_flight = None;
@@ -2501,6 +5159,7 @@ impl PlayerApp {
         }
         let ep = self.backend.clone();
         let tx = self.offset_tx.clone();
+        let generation = self.workbench_generation;
         self.offset_in_flight = Some((job_id.clone(), offset));
         std::thread::spawn(move || {
             let mut body = json::Value::object();
@@ -2516,11 +5175,14 @@ impl PlayerApp {
                 Ok(resp) => Err(jobs::api_error(&resp)),
                 Err(e) => Err(e),
             };
-            let _ = tx.send((job_id, offset, result));
+            let _ = tx.send((generation, job_id, offset, result));
         });
     }
 
-    /// 导出当前任务字幕到用户选择的本机路径。
+    /// 导出当前字幕到用户选择的本机路径。
+    ///
+    /// 两种表共用这一个入口：任务表让后端按格式生成，本地表直接在内存里
+    /// 按目标扩展名写一份副本。都是「导出」，不改原文件。
     fn export_subtitle_as(&mut self) {
         let Some((job_id, local, empty, fmt, kind, source_name)) = self.table.as_ref().map(|t| {
             (
@@ -2532,12 +5194,43 @@ impl PlayerApp {
                 self.wb_source.clone(),
             )
         }) else { return };
-        if local {
-            self.toast("本地字幕直接保存回原文件；任务导出仅适用于工作台任务");
-            return;
-        }
         if empty {
             self.toast("还没有字幕，没东西可导出");
+            return;
+        }
+        if local {
+            let stem = self
+                .table
+                .as_ref()
+                .and_then(|t| t.local_path.as_ref())
+                .and_then(|p| p.file_stem())
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "字幕".to_string());
+            let ext = table::fmt_ext(&fmt);
+            let default_name = format!("{stem}.{ext}");
+            let Some(path) = dialog::save_subtitle_as(self.hwnd(), "导出字幕", &default_name, &fmt)
+            else {
+                return;
+            };
+            let Some(file_fmt) =
+                path.extension().and_then(|e| e.to_str()).and_then(table::fmt_from_extension)
+            else {
+                self.toast("不支持这个字幕扩展名；请使用 ass / srt / vtt / ttml / json / md");
+                return;
+            };
+            if !matches!(file_fmt, "ass" | "ssa" | "srt" | "vtt") {
+                self.toast("本地字幕导出暂支持 ass / srt / vtt");
+                return;
+            }
+            self.prefs.set("save_fmt", file_fmt);
+            self.prefs.save();
+            match self.table.as_ref().map(|t| t.export_to(&path)) {
+                Some(Ok(())) => {
+                    self.toast(format!("已导出到 {}", path.display()));
+                }
+                Some(Err(e)) => self.toast(format!("导出失败：{e}")),
+                None => {}
+            }
             return;
         }
         let stem = Path::new(&source_name).file_stem().unwrap_or_default().to_string_lossy().to_string();
@@ -2600,49 +5293,90 @@ impl PlayerApp {
         while let Ok(result) = self.export_rx.try_recv() {
             match result {
                 Ok(path) => {
-                    self.last_export_path = Some(path.clone());
-                    self.toast(format!("已导出到 {}；可点“打开所在位置”", path.display()));
+                    self.toast(format!("已导出到 {}", path.display()));
                 }
                 Err(e) => self.toast(e),
             }
         }
     }
 
-    /// 在资源管理器里选中刚导出的文件。只打开本机目录，不发起网络请求。
-    fn reveal_last_export(&mut self) {
-        let Some(path) = self.last_export_path.clone() else {
-            self.toast("本次运行还没有成功导出的文件");
-            return;
+    /// 打开帮助：把内置的说明书写成 HTML，再用系统默认浏览器打开。
+    ///
+    /// 文档跟着语言走：中文系统给中文版，其它一律英文版（帮助里提到的菜单项
+    /// 名字要和界面对得上，混着语言更看不懂）。
+    fn open_help(&mut self) {
+        let (name, raw) = if crate::i18n::current() == "zh" {
+            ("SubPlayer-帮助.html", crate::help::HELP_ZH)
+        } else {
+            ("SubPlayer-help.html", crate::help::HELP_EN)
         };
-        if !path.is_file() {
-            self.toast(format!("文件已不存在：{}", path.display()));
+        // 帮助里的版本号和「关于」页同源：都用编译时刻，别写死成 0.1.0
+        let body = raw.replace("{{VERSION}}", env!("SUBPLAYER_BUILD"));
+        let dir = crate::appenv::config_dir().join("help");
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.toast(format!("无法创建帮助目录：{e}"));
             return;
         }
-        #[cfg(windows)]
-        {
-            let result = std::process::Command::new("explorer.exe")
-                .arg(format!("/select,{}", path.display()))
-                .spawn();
-            match result {
-                Ok(_) => self.toast("已在资源管理器中打开"),
-                Err(e) => self.toast(format!("无法打开资源管理器：{e}")),
-            }
+        let path = dir.join(name);
+        if let Err(e) = std::fs::write(&path, body) {
+            self.toast(format!("无法写入帮助文档：{e}"));
+            return;
         }
-        #[cfg(target_os = "macos")]
-        {
-            match std::process::Command::new("open").arg("-R").arg(&path).spawn() {
-                Ok(_) => self.toast("已在访达中显示"),
-                Err(e) => self.toast(format!("无法打开访达：{e}")),
-            }
+        let arg = path.to_string_lossy().to_string();
+        let result = std::process::Command::new("cmd")
+            .args(["/C", "start", "", &arg])
+            .spawn();
+        match result {
+            Ok(_) => self.toast(crate::i18n::tr("已打开帮助文档")),
+            Err(e) => self.toast(format!("无法打开浏览器：{e}")),
         }
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            let parent = path.parent().unwrap_or_else(|| Path::new("."));
-            match std::process::Command::new("xdg-open").arg(parent).spawn() {
-                Ok(_) => self.toast("已打开所在目录"),
-                Err(e) => self.toast(format!("无法打开文件管理器：{e}")),
-            }
-        }
+    }
+
+    /// 关于页的信息行（标签都走 i18n，值保持官方写法）
+    fn about_rows(&self) -> Vec<(String, String)> {
+        let t = crate::i18n::tr;
+        // 在线数放在这里而不是顶栏：首发阶段人还少，天天看着一个 1 没意义，
+        // 想查的时候在关于页看一眼就够。未接网时把话说明白，别让人以为"就我一个"。
+        let ys = self.yao.snapshot();
+        let online = if !ys.ready {
+            "—".to_string()
+        } else if ys.linked {
+            ys.online.to_string()
+        } else {
+            format!("{} · {}", ys.online, t("未接入网络"))
+        };
+        // 中转状态（2026-12-08）：不再当关于页的普通信息行——它是个开关，
+        // 由 settings_float 的关于页画成可点行（实验项，没有公网落点前
+        // 只在本网段有实际作用），这里只留在线数这类纯读信息。
+        vec![
+            // 版本按编译时刻走（年月日时分秒），每次构建自动更替
+            (t("版本").to_string(), env!("SUBPLAYER_BUILD").to_string()),
+            (t("作者").to_string(), "Phrixus".to_string()),
+            (t("电子邮件").to_string(), "hatm1860f@163.com".to_string()),
+            (t("QQ群").to_string(), "779839319".to_string()),
+            (t("内核").to_string(), "libmpv (mpv)".to_string()),
+            (t("界面").to_string(), "egui 0.38 · winit · glutin".to_string()),
+            (t("转录").to_string(), "Qwen3-ASR / Whisper".to_string()),
+            // 翻译权重是可切的，别写死成一个型号——切到 9B 还显示 Hy-MT3 会让人以为没生效
+            (
+                t("翻译").to_string(),
+                self.models
+                    .as_ref()
+                    .and_then(|c| {
+                        let cur = c.current(models::Kind::Mt);
+                        c.list(models::Kind::Mt)
+                            .iter()
+                            .find(|x| x.key == cur)
+                            .map(|x| x.dir.rsplit('/').next().unwrap_or("").to_string())
+                    })
+                    .filter(|d| !d.is_empty())
+                    .map(|d| format!("{d} GGUF (llama.cpp)"))
+                    .unwrap_or_else(|| "GGUF (llama.cpp)".to_string()),
+            ),
+            (t("后端").to_string(), "FastAPI + uvicorn".to_string()),
+            (t("代码库").to_string(), "Rust · egui · libmpv".to_string()),
+            (t("在线播放器").to_string(), online),
+        ]
     }
 
     /// 该从哪儿续播（没有记录就 None）
@@ -2740,19 +5474,36 @@ impl PlayerApp {
     }
 
     /// 拖放进来的文件：视频/音频进播放列表，字幕跟着媒体走
+    /// 「当前在播的文件」本地路径。新建转录就转录它，不再单独挑文件。
+    ///
+    /// 直播（m3u8 流）和工作台任务（媒体来自后端 URL）都没有可转录的本地
+    /// 文件，一律返回 None——这时候「开始转录」按钮是灰的。
+    fn current_media_path(&self) -> Option<String> {
+        if self.live.is_some() || self.workbench.is_some() {
+            return None;
+        }
+        let p = self.media.clone();
+        if p.as_os_str().is_empty() || !p.is_file() {
+            return None;
+        }
+        Some(p.to_string_lossy().into_owned())
+    }
+
     fn handle_dropped(&mut self, files: &[PathBuf]) {
         let mut media = Vec::new();
         for f in files {
             match classify_media(f) {
                 MediaKind::Video | MediaKind::Audio => media.push(f.clone()),
                 MediaKind::Subtitle => match self.load_external_subtitle(f) {
-                    Ok(n) => self.toast(format!("已载入字幕（{n} 句）")),
+                    Ok(Some(n)) => self.toast(format!("已载入字幕（{n} 句）")),
+                    Ok(None) => {}
                     Err(e) => self.toast(e),
                 },
                 MediaKind::Other => {}
             }
         }
         if !media.is_empty() && self.jobs.form.drag_creates_job {
+            self.yield_to_jobs();
             self.jobs.open = true;
             self.jobs.show_new = false;
             self.jobs.form.paths = media
@@ -2766,15 +5517,26 @@ impl PlayerApp {
         }
         if !media.is_empty() {
             let first_new = self.playlist.len();
-            let added = self.enqueue_media(media);
-            if added > 0 {
-                // 拖进来的第一个新文件直接播；切换被旧任务的未保存修改拦下时，
-                // 文件仍留在列表里，用户保存后可以再点。
-                if self.play_index(first_new) {
-                    self.toast(format!("已加入 {added} 个文件"));
-                }
+            let added = self.enqueue_media(media.clone());
+            // 已经在列表里也要切到它：否则会停在旧媒体（比如上一个工作台任务流），
+            // 「新建转录」表单就会报「没有在播放的本地文件」——
+            // 用户眼里明明是同一条片子正在播。
+            let target = if added > 0 {
+                Some(first_new)
             } else {
-                self.toast("这些媒体已经在播放列表里");
+                self.playlist
+                    .items()
+                    .iter()
+                    .position(|it| media.iter().any(|m| same_media_path(&it.media, m)))
+            };
+            match target {
+                Some(i) if self.play_index(i) => {
+                    if added > 0 {
+                        self.toast(format!("已加入 {added} 个文件"));
+                    }
+                }
+                Some(_) => {}
+                None => self.toast("这些媒体已经在播放列表里"),
             }
         }
     }
@@ -2801,6 +5563,22 @@ impl PlayerApp {
     fn draw_ui(&mut self) {
         if self.gui.is_none() || self.window.is_none() {
             return;
+        }
+        let viewport_width = self
+            .gui
+            .as_ref()
+            .map(|gui| gui.ctx.content_rect().width())
+            .unwrap_or(1280.0);
+        self.reconcile_right_panels(viewport_width);
+
+        // 「新建转录」表单只读跟随当前播放：每帧都对一次。
+        // 只在事件点（FileLoaded / 打开面板）同步的话，面板先开、片后拖，
+        // 或者从别的入口打开面板，表单就会一直挂着「没有在播放的本地文件」。
+        if self.jobs.open && self.jobs.show_new {
+            let cur: Vec<String> = self.current_media_path().into_iter().collect();
+            if self.jobs.form.paths != cur {
+                self.jobs.form.paths = cur;
+            }
         }
 
         // 收集状态
@@ -2932,6 +5710,30 @@ impl PlayerApp {
             }
         }
 
+        // 时间轴放大后，播放头会跑出可视窗口：像剪辑软件那样自动跟着滚，
+        // 免得放大以后只能看见「开头那一段」，播到后面全靠猜。
+        if self.edit_mode == SubtitleEditMode::Timeline && self.timeline_view_span <= 0.0 {
+            // 还没设过视图（刚进方案 2、或者从上次的任务恢复回来）：默认给
+            // 一个 90 秒的窗口。全片视图下 1242 句在 1280px 里每块只有 1px，
+            // 既点不中也拖不动，一进来就放大到能干活的程度。
+            if duration > 90.0 {
+                self.timeline_view_span = 90.0;
+                self.timeline_view_start =
+                    (position - 90.0 * 0.35).clamp(0.0, (duration - 90.0).max(0.0));
+            }
+        }
+        if self.edit_mode == SubtitleEditMode::Timeline && self.timeline_view_span > 0.0 {
+            let span = self.timeline_view_span.min(duration.max(2.0));
+            if duration > 0.0 && span < duration * 0.999 {
+                let start = self.timeline_view_start;
+                if position > start + span * 0.92 {
+                    self.timeline_view_start = (position - span * 0.2).clamp(0.0, duration - span);
+                } else if position < start {
+                    self.timeline_view_start = (position - span * 0.5).clamp(0.0, duration - span);
+                }
+            }
+        }
+
         let timeline_cue = if self.edit_mode == SubtitleEditMode::Timeline {
             self.timeline_row
                 .and_then(|i| self.table.as_ref()?.rows.get(i))
@@ -2945,9 +5747,10 @@ impl PlayerApp {
 
         let st = UiState {
             media_name,
-            engine_desc: self.engine_desc.clone(),
+            has_media: !self.media.as_os_str().is_empty(),
+            logo: self.logo.as_ref().map(|t| t.id()),
             // 工作台模式的句子在字幕表里，独立播放才看外挂字幕——
-            // 顶栏那个「N 句」和音频舞台的空状态都要靠它
+            // 音频舞台的空状态要按它判断
             subtitle_cues: self
                 .table
                 .as_ref()
@@ -2961,15 +5764,36 @@ impl PlayerApp {
             speed: self.speed,
             paused,
             fullscreen: self.fullscreen,
+            always_on_top: self.always_on_top,
+            playlist_tab: self.playlist_tab,
+            live_entries: self.live_list.entries.clone(),
             show_playlist: self.show_playlist,
             playlist,
             playlist_subs,
             playlist_paths,
             cue_spans,
+            timeline_view: (self.timeline_view_start, self.timeline_view_span),
+            waveform: self.waveform.clone(),
             toast,
             workbench_job: self.workbench.as_ref().map(|w| w.job_id().to_string()),
+            // 翻译目标语言以后端下发的清单为准（Hy-MT3 支持的全量），
+            // 界面里那些硬编码的三五种只是后端没连上时的兜底。
+            languages: self.jobs.status.languages.clone(),
             workbench_status: if self.workbench.is_some() {
                 Some(self.wb_status.clone())
+            } else if let Some(t) = self.table.as_ref().filter(|t| t.local) {
+                // 本地文件表没有后端任务可显示，顶栏就报它自己的状态：
+                // 句数 + 改动有没有落盘。之前这里恒为 None，顶栏右侧整块空了。
+                let n = t.rows.len();
+                Some(if t.saving {
+                    format!("保存中… · {n} 句")
+                } else if t.dirty {
+                    format!("未保存 · {n} 句")
+                } else if t.saved_at.is_some() {
+                    format!("已保存 · {n} 句")
+                } else {
+                    format!("本地字幕 · {n} 句")
+                })
             } else {
                 None
             },
@@ -2978,10 +5802,16 @@ impl PlayerApp {
             } else {
                 None
             },
+            translate_progress: if self.local_translate_lang.is_some()
+                && self.local_translate_total > 0
+            {
+                Some((self.local_translate_done, self.local_translate_total))
+            } else {
+                None
+            },
             workbench_stage: wb_state.map(|s| s.stage.clone()).unwrap_or_default(),
             has_table: self.table.is_some(),
             local_table: self.table.as_ref().map(|t| t.local).unwrap_or(false),
-            can_reveal_export: self.last_export_path.is_some(),
             edit_mode: if self.table.is_some() {
                 self.edit_mode
             } else {
@@ -2990,9 +5820,6 @@ impl PlayerApp {
             timeline_cue,
             caption_editing: self.caption_editing,
             sub_style: self.sub_style.clone(),
-            models_open: self.models_open,
-            models: self.models.clone(),
-            style_open: self.style_open,
             video: video_img,
             audio_only: !self.has_video,
             video_aspect: self
@@ -3000,18 +5827,14 @@ impl PlayerApp {
                 .as_ref()
                 .and_then(|p| p.video_size())
                 .map(|(w, h)| w as f32 / h as f32),
-            // 纯音频时字幕由界面自己画；有画面就交给 mpv 的 libass
-            caption: if self.has_video {
+            // 纯音频时字幕由界面自己画；有画面就交给 mpv 的 libass。
+            // 总开关关着时哪边都不画。
+            caption: if self.has_video || !self.sub_visible {
                 None
             } else {
                 self.current_caption(position)
             },
             live_title: self.live.as_ref().map(|l| l.label()),
-            live_open: self.live_open,
-            live_input: self.live_input.clone(),
-            live_busy: self.live_busy,
-            live_msg: self.live_msg.clone(),
-            live_focus: self.live_focus,
         };
 
         // 画 UI，拿到交互动作和视频区矩形
@@ -3033,6 +5856,19 @@ impl PlayerApp {
         }
 
         perf_phase("egui_layout", t, 12);
+
+        // 悬浮齿轮：推状态 + 收它那边的点击（菜单/滑杆/换模型），
+        // 翻译成 UiAction 后和 egui 的动作一起处理。
+        #[cfg(windows)]
+        self.poll_settings_float(&mut actions);
+        // 倍速卡片开着时每帧收一下选中项（和右键菜单同一个套路）
+        #[cfg(windows)]
+        self.tick_speed_menu(&mut actions);
+        self.tick_timeline_menu(&mut actions);
+        // 直播列表：收探测结果、到点探测、开播自动录制（后台线程，不阻塞一帧）
+        self.live_tick();
+        #[cfg(windows)]
+        self.keep_float_menus_alive();
 
         // 新建任务偏好即时保存；路径和临时状态不写入偏好文件。
         let job_prefs_now = self.jobs.prefs();
@@ -3077,8 +5913,83 @@ impl PlayerApp {
                         self.toast(e);
                     }
                 }
+                UiAction::ToggleSpeedMenu { at } => {
+                    #[cfg(windows)]
+                    self.toggle_speed_menu(at);
+                    #[cfg(not(windows))]
+                    let _ = at;
+                }
                 UiAction::ToggleFullscreen => self.toggle_fullscreen(),
-                UiAction::TogglePlaylist => self.show_playlist = !self.show_playlist,
+                // 自绘标题栏的三个窗口按钮：走 winit 的窗口命令，
+                // 关闭复用 prepare_exit 流程（先保存，失败会取消退出）。
+                UiAction::Minimize => {
+                    if let Some(w) = self.window.as_ref() {
+                        w.set_minimized(true);
+                    }
+                    // 浮窗是独立顶层窗口，主窗口最小化后它会留在桌面上，
+                    // 跟着一起收起来。
+                    #[cfg(windows)]
+                    if let Some(f) = self.settings_float.as_ref() {
+                        f.hide();
+                    }
+                }
+                UiAction::ToggleMaximize => {
+                    if let Some(w) = self.window.as_ref() {
+                        let maxed = w.is_maximized();
+                        w.set_maximized(!maxed);
+                        self.fullscreen = false;
+                    }
+                }
+                UiAction::RequestExit => self.exit_requested = true,
+                UiAction::ToggleAlwaysOnTop => self.toggle_always_on_top(),
+                UiAction::ToggleRelay => self.toggle_relay(),
+                UiAction::SettingsAnchor(right) => {
+                    self.settings_btn_right = Some(right);
+                }
+                UiAction::SetUiLang(pref) => {
+                    crate::i18n::set_current(crate::i18n::resolve(&pref));
+                    self.lang_pref = pref;
+                    self.prefs.set("ui_lang", &self.lang_pref);
+                    self.prefs.save();
+                }
+                UiAction::OpenHelp => self.open_help(),
+                UiAction::ToggleSettings => {
+                    // 同一击里「点别处先收菜单」，紧接着齿轮这一下不该再把它打开
+                    let just_dismissed = self
+                        .settings_dismissed_at
+                        .map(|t| t.elapsed() < std::time::Duration::from_millis(200))
+                        .unwrap_or(false);
+                    self.settings_dismissed_at = None;
+                    if just_dismissed && !self.settings_open {
+                        continue;
+                    }
+                    self.settings_open = !self.settings_open;
+                    // 顶栏按钮叫出来的卡片固定贴右上角，不沿用右键留下的锚点
+                    self.settings_anchor = None;
+                    if !self.settings_open {
+                        // 收起时回到菜单页：下次点开就是那排入口
+                        self.settings_page = SettingsPage::Menu;
+                    }
+                }
+                UiAction::SetSettingsPage(page) => {
+                    self.settings_page = page;
+                    // 字幕页要用样式：进来时按需补拉一次
+                    if page == SettingsPage::Subtitle && !self.style_loaded {
+                        self.fetch_style();
+                    }
+                }
+                UiAction::OpenModels => self.open_model_win(),
+                UiAction::SetPlaylistTab(tab) => self.playlist_tab = tab.min(2),
+                UiAction::PlayLive(url) => self.submit_live(url),
+                UiAction::LiveOpen => {
+                    self.open_live_bar();
+                    // 直播地址条是右侧面板，菜单没必要继续挂着
+                    self.close_settings();
+                }
+                UiAction::TogglePlaylist => {
+                    self.show_playlist = !self.show_playlist;
+                    self.close_settings();
+                }
                 UiAction::PlayIndex(i) => {
                     self.play_index(i);
                 }
@@ -3086,31 +5997,33 @@ impl PlayerApp {
                 UiAction::RemovePlaylist(i) => {
                     self.remove_playlist_item(i);
                 }
-                UiAction::MovePlaylist { index, direction } => {
-                    self.move_playlist_item(index, direction);
+                UiAction::MovePlaylist { from, to } => {
+                    self.playlist.move_to(from, to);
                 }
                 UiAction::NewJob => {
+                    self.yield_to_jobs();
                     self.jobs.open = true;
                     self.jobs.show_new = true;
+                    // 转录的就是当前播放的文件：路径直接带进来，不再让用户挑
+                    self.jobs.form.paths = self.current_media_path().into_iter().collect();
                     self.jobs.request_refresh(&self.backend, true);
+                    self.close_settings();
                 }
                 UiAction::ToggleJobs => {
+                    if !self.jobs.open {
+                        self.yield_to_jobs();
+                    }
                     self.jobs.open = !self.jobs.open;
                     if self.jobs.open {
+                        // 面板一开就按当前播放填好路径：表单只读跟随当前媒体，
+                        // 早开面板晚拖文件也不会一直挂着「没有在播放的本地文件」
+                        self.jobs.form.paths =
+                            self.current_media_path().into_iter().collect();
                         self.jobs.request_refresh(&self.backend, false);
                     }
+                    self.close_settings();
                 }
                 UiAction::RefreshJobs => self.jobs.request_refresh(&self.backend, true),
-                UiAction::PickJobFiles => {
-                    let paths = dialog::pick_media_files(self.hwnd(), "选择要转录的音视频");
-                    if !paths.is_empty() {
-                        self.jobs.form.paths = paths
-                            .into_iter()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .collect();
-                        self.jobs.notice = Some(format!("已选择 {} 个文件", self.jobs.form.paths.len()));
-                    }
-                }
                 UiAction::TranscribePath(path) => {
                     if !Path::new(&path).is_absolute() || !Path::new(&path).is_file() {
                         self.toast("只能直接转录本机存在的媒体文件");
@@ -3119,18 +6032,18 @@ impl PlayerApp {
                     } else {
                         self.jobs.form.paths = vec![path.clone()];
                         self.jobs.show_new = true;
+                        self.yield_to_jobs();
                         self.jobs.open = true;
                         if self.jobs.start_create(&self.backend) {
                             self.jobs.notice = Some(format!("正在为 {} 创建转录任务…", Path::new(&path).file_name().unwrap_or_default().to_string_lossy()));
                         }
                     }
                 }
-                UiAction::RemoveJobPath(index) => {
-                    if index < self.jobs.form.paths.len() {
-                        self.jobs.form.paths.remove(index);
-                    }
-                }
                 UiAction::SubmitNewJobs => {
+                    // 面板开着的时候可能换了片子：提交这一刻以当前播放为准
+                    if let Some(p) = self.current_media_path() {
+                        self.jobs.form.paths = vec![p];
+                    }
                     if self.jobs.start_create(&self.backend) {
                         self.jobs.notice = Some("正在创建转录任务…".to_string());
                     }
@@ -3138,30 +6051,103 @@ impl PlayerApp {
                 UiAction::OpenJob(job_id) => self.open_job_by_id(&job_id),
                 UiAction::CloseJob => self.close_current_job(),
                 UiAction::JobAction { job_id, action } => {
-                    if action == "translate" {
-                        self.translate_job_from_center(&job_id);
+                    if action == "delete" {
+                        // 运行中不让删：后台线程还拿着 work 目录在写
+                        if self.jobs.jobs.iter().any(|j| j.id == job_id && j.is_running()) {
+                            self.toast("任务还在运行，先取消再删除");
+                        } else if self.jobs.request_action(&self.backend, &job_id, &action) {
+                            self.jobs.notice = Some(format!("正在删除任务 {job_id}…"));
+                        }
                     } else if self.jobs.request_action(&self.backend, &job_id, &action) {
                         self.jobs.notice = Some(format!("正在处理任务 {job_id}…"));
                     }
                 }
-                // ---- 直播地址条 ----
-                UiAction::LiveInput(text) => self.live_input = text,
-                UiAction::LiveSubmit(text) => self.submit_live(text),
-                UiAction::LiveCancel => {
-                    self.live_open = false;
-                    self.live_msg.clear();
-                    self.live_busy = false;
+                // ---- 直播添加 / 列表 ----
+                // 「添加直播」弹窗上的动作由 poll_live_add 直接处理（那是原生窗口的
+                // 命令队列，不经过 egui）；这里只剩 egui 侧发出的列表动作。
+                UiAction::OpenJobMenu { at, job_id } => {
+                    #[cfg(windows)]
+                    self.open_job_menu(at, job_id);
+                    #[cfg(not(windows))]
+                    let _ = (at, job_id);
                 }
-                UiAction::LiveFocused => self.live_focus = false,
+                UiAction::LiveMenu { index, at } => {
+                    #[cfg(windows)]
+                    self.open_live_menu(index, at);
+                    #[cfg(not(windows))]
+                    let _ = (index, at);
+                }
+                UiAction::LiveRecordPanel(index) => {
+                    #[cfg(windows)]
+                    self.open_live_rec_panel(index);
+                    #[cfg(not(windows))]
+                    let _ = index;
+                }
+                UiAction::LiveDelete(index) => {
+                    if let Some(e) = self.live_list.remove(index) {
+                        // 正在录就一起停：从列表删了，后台不该继续往磁盘写这一场
+                        if e.recording {
+                            self.send_live_record(e.url.clone(), false, String::new());
+                        }
+                        self.live_menu_target = None;
+                        self.toast("已从直播列表删除");
+                    }
+                }
                 UiAction::LiveStop => self.stop_live(),
                 UiAction::SetEditMode(mode) => self.set_edit_mode(mode),
+                UiAction::SetSubVisible(on) => {
+                    // 总开关：只碰 mpv 的 sub-visibility。字幕表、编辑、导出都不动。
+                    if self.sub_visible != on {
+                        self.sub_visible = on;
+                        self.prefs
+                            .set("sub_visible", if on { "true" } else { "false" });
+                        self.prefs.save();
+                        self.apply_sub_visible();
+                    }
+                }
+                UiAction::SetSubDisplay(mode) => {
+                    // 画面字幕只显示一种语言：换 URL 里的 mode，让后端只排那一种。
+                    // 字幕表 / 存盘偏好一概不动——表里永远两列，导出仍按 save_kind。
+                    if self.sub_display != mode {
+                        self.sub_display = mode;
+                        self.prefs.set("sub_display", &self.sub_display);
+                        self.prefs.save();
+                        if let Some(wb) = self.workbench.as_mut() {
+                            if wb.set_mode(&self.sub_display) {
+                                self.wb_status = "切换字幕语言…".to_string();
+                            }
+                        } else if self.subtitle.is_some() {
+                            // 外挂字幕是一份写死的文件，里面既有什么就显示什么
+                            self.toast("本地字幕文件切不了语言，工作台任务才行");
+                        }
+                    }
+                }
                 UiAction::LoadLocalSubtitle => {
                     if let Some(path) = dialog::pick_subtitle(self.hwnd(), "选择字幕文件") {
                         match self.load_external_subtitle(&path) {
-                            Ok(n) => self.toast(format!("已载入字幕（{n} 句）")),
+                            Ok(Some(n)) => self.toast(format!("已载入字幕（{n} 句）")),
+                            Ok(None) => {}
                             Err(e) => self.toast(e),
                         }
                     }
+                }
+                UiAction::TimelineView { start, span } => {
+                    // UI 只报「想看哪一段」，夹紧在这里做：越界会让色块歪到轨外。
+                    //
+                    // 缩放的两个极限也在 `ui::clamp_timeline_span` 里：最放大 1 秒窗口、
+                    // 最缩小就是全片。缩到全片要用 `duration` 而不是 0——0 是「视图还
+                    // 没设过」的哨兵，tick 见到 0 会自动给 90 秒窗口，缩到底会立刻弹回来。
+                    let s = if duration > 0.0 {
+                        ui::clamp_timeline_span(span.max(0.0), duration)
+                    } else {
+                        0.0
+                    };
+                    self.timeline_view_span = s;
+                    self.timeline_view_start = if s <= 0.0 {
+                        0.0
+                    } else {
+                        start.clamp(0.0, (duration - s).max(0.0))
+                    };
                 }
                 UiAction::EditCue(row) => {
                     // 点时间轴上的色块 = 选中这句并跳过去，但不自动进编辑
@@ -3184,69 +6170,129 @@ impl PlayerApp {
                         }
                     }
                 }
-                UiAction::SaveToMedia => self.save_subtitle(),
                 UiAction::ExportAs => self.export_subtitle_as(),
-                UiAction::RevealLastExport => self.reveal_last_export(),
+                UiAction::Undo => {
+                    if self.table.as_mut().map(|t| t.undo()).unwrap_or(false) {
+                        self.toast("已撤销上一步改动");
+                    } else {
+                        self.toast("没有可撤销的改动");
+                    }
+                }
                 UiAction::SetSubtitleOffset(offset) => self.set_subtitle_offset(offset),
-                // 下拉改了就落盘：不落的话下次启动又回到 ASS，用户会以为没记住
-                UiAction::ExportChoice { fmt, kind } => {
-                    let task_id = self.table.as_ref().filter(|t| !t.local).map(|t| t.job_id.clone());
-                    if let Some(job) = task_id.as_ref().and_then(|id| self.jobs.jobs.iter_mut().find(|j| &j.id == id)) {
-                        job.save_fmt = fmt.clone();
-                        job.save_kind = kind.clone();
-                    }
-                    if let Some(job_id) = task_id {
-                        let ep = self.backend.clone();
-                        let body = json::Value::Obj(vec![
-                            ("save_fmt".into(), json::Value::from(fmt.clone())),
-                            ("save_kind".into(), json::Value::from(kind.clone())),
-                        ])
-                        .to_json();
-                        let tx = self.job_mutation_tx.clone();
-                        std::thread::spawn(move || {
-                            let result = http::post_json(
-                                &ep,
-                                &format!("/api/jobs/{job_id}/save-prefs"),
-                                &body,
-                                Duration::from_secs(10),
-                            )
-                            .map_err(|e| format!("请求失败：{e}"))
-                            .and_then(|r| {
-                                if r.is_ok() { Ok(String::new()) } else { Err(jobs::api_error(&r)) }
-                            });
-                            let _ = tx.send(JobMutationResult { kind: "save_prefs", result });
-                        });
-                    }
-                    self.prefs.set("save_fmt", &fmt);
-                    self.prefs.set("save_kind", &kind);
-                    self.prefs.save();
-                }
-                UiAction::ReloadTable => self.reload_table(),
                 UiAction::Toast(msg) => self.toast(msg),
-                UiAction::ToggleStyle => {
-                    self.style_open = !self.style_open;
-                    // 打开面板时顺手对齐一次后端（别的窗口可能改过）
-                    if self.style_open && !self.style_loaded {
-                        self.fetch_style();
-                    }
-                }
                 UiAction::SetSubStyle(s) => {
                     self.sub_style = *s;
                     self.style_edit_at = Some(Instant::now());
                 }
                 UiAction::NudgeCue(row, delta) => self.nudge_cue(row, delta),
-                UiAction::ToggleModels => {
-                    self.models_open = !self.models_open;
-                    // 每次打开都重新拉：可能刚往 models/ 里丢了新权重
-                    if self.models_open {
-                        self.fetch_models();
+                // 时间轴上拖块：绝对时间进来，夹紧在 table 里做
+                UiAction::SetCueSpan { index, start, end } => {
+                    if let Some(t) = self.table.as_mut() {
+                        // 时间轴用的是媒体时间，表里存的是字幕时间
+                        let s = t.subtitle_time(start);
+                        let e = t.subtitle_time(end);
+                        if t.set_span(index, s, e) {
+                            // 没松手也先记一笔：800ms 防抖之后才真落盘
+                            t.note_time_edit();
+                            self.timeline_row = Some(index);
+                        }
                     }
                 }
-                UiAction::PickModel { kind, key } => self.apply_model(kind, key),
+                // 时间轴右键菜单：只记位置和内容，浮层由 ui 侧自绘
+                // 时间轴右键：弹出原生浮窗（不是 egui 画的，见 timeline_menu.rs）
+                UiAction::OpenTimelineMenu { at, time, row } => {
+                    self.open_timeline_menu(at, time, row);
+                }
+                // 右键「新建字幕块」：在指针时间点补一句空字幕，然后直接把光标放进去
+                UiAction::NewCueAt(at) => {
+                    self.timeline_menu_target = None;
+                    let mut added: Option<(usize, f64)> = None;
+                    if let Some(t) = self.table.as_mut() {
+                        if let Some(row) = t.insert_at(t.subtitle_time(at)) {
+                            let start = t.rows.get(row).map(|r| r.start).unwrap_or(at);
+                            added = Some((row, t.media_time(start + 0.05)));
+                        }
+                    }
+                    match added {
+                        Some((row, mt)) => {
+                            // 画面里的字幕带跟着播放位置走：不先把播放位置挪进这一块，
+                            // 画面显示的还是别的那一句，新块就"找不到地方输入"。
+                            if let Some(p) = self.player.as_mut() {
+                                let _ = p.set_pause(true);
+                            }
+                            self.seek_to(mt, false, true);
+                            self.timeline_row = Some(row);
+                            // 直接进编辑态：不用再双击，光标就落在原文框里
+                            self.caption_snapshot = Some((row, String::new(), String::new()));
+                            self.caption_editing = true;
+                            self.toast("新字幕块已建好，直接在画面字幕框里输入；不要就右键删掉");
+                        }
+                        None => self.toast("这里放不下：空档不足 0.05 秒，或者是 ASS 字幕"),
+                    }
+                }
+                // 右键「拆分这一句」：把指针下那块从中间切成两半
+                UiAction::SplitCue(row) => {
+                    self.timeline_menu_target = None;
+                    let mut ok = false;
+                    if let Some(t) = self.table.as_mut() {
+                        ok = t.split(row).is_some();
+                        if ok {
+                            self.timeline_row = Some(row);
+                        }
+                    }
+                    if ok {
+                        self.toast("已拆成两句：两半文本相同，改掉不要的那一半就行");
+                    } else {
+                        self.toast("这句拆不开：太短，或者是 ASS 字幕（请转成 SRT）");
+                    }
+                }
+                // 右键「删除字幕块」：删掉指针下那句，后面的行号整体前移
+                UiAction::DeleteCue(row) => {
+                    self.timeline_menu_target = None;
+                    let mut ok = false;
+                    if let Some(t) = self.table.as_mut() {
+                        ok = t.delete_row(row);
+                    }
+                    if !ok {
+                        self.toast("这句删不掉：只剩一句，或者是 ASS 字幕（请转成 SRT）");
+                        continue;
+                    }
+                    // 正在编辑的那句被删了就退出编辑；删的是前面的句子则行号前移，
+                    // 否则输入框会突然套到下一句的文字上
+                    if let Some((i, a, b)) = self.caption_snapshot.take() {
+                        if i == row {
+                            self.caption_editing = false;
+                        } else {
+                            let j = if i > row { i - 1 } else { i };
+                            self.caption_snapshot = Some((j, a, b));
+                        }
+                    }
+                    self.timeline_row = match self.timeline_row {
+                        Some(i) if i == row => None,
+                        Some(i) if i > row => Some(i - 1),
+                        other => other,
+                    };
+                    self.toast("已删除这一句");
+                }
             }
         }
 
         perf_phase("actions", t, 12);
+
+        // 「添加直播」弹窗：推状态 + 收按钮。放在动作处理之后，
+        // 这样点「＋」的那一帧就能把窗口摆出来，不用等下一次重绘。
+        self.sync_live_add();
+        self.poll_live_add();
+        // 「录制」面板走同一条路子（原生浮窗，状态每帧现推）
+        self.sync_live_rec();
+        self.poll_live_rec();
+        // 全屏的「退出全屏」小条：同样每帧看一眼鼠标
+        self.sync_fullscreen_bar();
+        self.poll_fullscreen_bar();
+
+        // 模型设置窗口：同样放在动作处理之后——点「模型」那一帧就把窗口摆出来
+        #[cfg(windows)]
+        self.sync_model_win();
 
         // 视频区矩形换算成客户区物理像素，挪 mpv 的子窗口（老路子）
         let t = Instant::now();
@@ -3270,8 +6316,13 @@ impl PlayerApp {
                     self.gui.as_mut().unwrap().video_rect = rect;
                 }
                 // 纯音频时这个子窗口里什么都画不出来，但它照样盖着主窗口一块：
-                // 藏起来，让下面 egui 画的字幕舞台露出来
-                host.show(self.has_video);
+                // 藏起来，让下面 egui 画的字幕舞台露出来。
+                // 空窗口（没开任何媒体）更得藏着——否则 mpv 那块黑底会盖住
+                // 中央的 logo 和提示卡，egui 画什么都是白画。
+                let staged = !self.media.as_os_str().is_empty()
+                    || self.workbench.is_some()
+                    || self.live.is_some();
+                host.show(self.has_video && staged);
             }
         }
 
@@ -3299,11 +6350,13 @@ impl PlayerApp {
         }
         perf_phase("swap_buffers", t, 12);
 
-        // 画面右键：系统菜单是唯一能盖住 mpv 子窗口的 UI。
-        // 放在这一帧画完之后——菜单是阻塞调用（自带消息循环），
-        // 在里面被重入重绘最容易出问题，画完再弹就干净了。
+        // 画面单击：播放/暂停；右键弹设置卡片。同一套轮询，先判单击再判右键，
+        // 顺序无所谓——两者互斥。
         #[cfg(windows)]
-        self.poll_video_menu(video_rect_pts, ppp);
+        {
+            self.poll_video_click(video_rect_pts, ppp);
+            self.poll_video_menu(video_rect_pts, ppp);
+        }
     }
 }
 
@@ -3333,8 +6386,134 @@ fn same_media_path(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// 1280×800 是首选尺寸，但不能在 1366×768 或高 DPI 小屏上超出工作区。
+fn clamp_window_size(preferred: (f32, f32), work_area: Option<(f32, f32)>) -> (f32, f32) {
+    let Some((width, height)) = work_area else {
+        return preferred;
+    };
+    (
+        preferred.0.min((width - 32.0).max(720.0)),
+        preferred.1.min((height - 32.0).max(480.0)),
+    )
+}
+
+#[cfg(windows)]
+fn initial_window_size() -> (f32, f32) {
+    #[repr(C)]
+    struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
+    #[link(name = "user32")]
+    extern "system" {
+        fn SystemParametersInfoW(action: u32, param: u32, data: *mut Rect, win_ini: u32) -> i32;
+    }
+    // SPI_GETWORKAREA = 0x0030：主显示器工作区，不含任务栏。
+    let mut work = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+    let ok = unsafe { SystemParametersInfoW(0x0030, 0, &mut work, 0) != 0 };
+    let area = if ok {
+        // winit 的 LogicalSize 会按窗口所在显示器的 scale factor 解释；
+        // 系统工作区是物理像素，主显示器 DPI 可通过下面的 API 换算。
+        let dpi = unsafe { GetDpiForSystem() }.max(96) as f32;
+        Some((
+            (work.right - work.left) as f32 * 96.0 / dpi,
+            (work.bottom - work.top) as f32 * 96.0 / dpi,
+        ))
+    } else {
+        None
+    };
+    clamp_window_size((1280.0, 800.0), area)
+}
+
+#[cfg(windows)]
+#[link(name = "user32")]
+extern "system" {
+    fn GetDpiForSystem() -> u32;
+}
+
+#[cfg(not(windows))]
+fn initial_window_size() -> (f32, f32) {
+    (1280.0, 800.0)
+}
+
 /// 按扩展名判断文件类型。
 /// 音频名单与原生文件选择框、后端 `/api/media` 保持一致。
+/// 窗口四角的圆角（Win11 走 DWM，老系统退到区域裁剪）。
+///
+/// DWM 只有两档：`ROUND`（系统标准，100% DPI 下 8px）和 `ROUNDSMALL`
+/// （4px）。4px 在深色无边框窗口上几乎看不出来，所以用标准档；
+/// 再想更大只能自己拿 `SetWindowRgn` 裁，但 GDI 区域是 1-bit 掩码，
+/// 圆弧会有锯齿，不值得。
+/// 全屏必须清掉——否则整屏播放时四个角会露出桌面。
+#[cfg(windows)]
+fn set_window_corner(hwnd: isize, round: bool) {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetClientRect(hwnd: *mut std::ffi::c_void, rect: *mut Rect) -> bool;
+        fn SetWindowRgn(
+            hwnd: *mut std::ffi::c_void,
+            rgn: *mut std::ffi::c_void,
+            redraw: bool,
+        ) -> i32;
+        fn CreateRoundRectRgn(
+            l: i32,
+            t: i32,
+            r: i32,
+            b: i32,
+            ew: i32,
+            eh: i32,
+        ) -> *mut std::ffi::c_void;
+    }
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut std::ffi::c_void,
+            attr: u32,
+            value: *const std::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+    // DWMWA_WINDOW_CORNER_PREFERENCE = 33
+    const DWMWA_CORNER: u32 = 33;
+    const DO_NOT_ROUND: i32 = 1;
+    const ROUND: i32 = 2;
+    // Win10 兜底：CreateRoundRectRgn 收的是椭圆直径，所以乘 2
+    const FALLBACK_R: i32 = 8;
+
+    let h = hwnd as *mut std::ffi::c_void;
+    if h.is_null() {
+        return;
+    }
+    unsafe {
+        let pref = if round { ROUND } else { DO_NOT_ROUND };
+        let dwm_ok = DwmSetWindowAttribute(h, DWMWA_CORNER, &pref as *const i32 as *const _, 4) >= 0;
+        if dwm_ok {
+            // DWM 接管了；清掉可能残留的区域，别叠两层裁剪
+            SetWindowRgn(h, std::ptr::null_mut(), true);
+            return;
+        }
+        if round {
+            let mut rc = Rect::default();
+            if GetClientRect(h, &mut rc) {
+                let (w, hgt) = (rc.right - rc.left, rc.bottom - rc.top);
+                let rgn =
+                    CreateRoundRectRgn(0, 0, w + 1, hgt + 1, FALLBACK_R * 2, FALLBACK_R * 2);
+                SetWindowRgn(h, rgn, true);
+            }
+        } else {
+            SetWindowRgn(h, std::ptr::null_mut(), true);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn set_window_corner(_hwnd: isize, _round: bool) {}
+
 fn classify_media(path: &Path) -> MediaKind {
     match ext_of(path).as_str() {
         "mp4" | "mkv" | "avi" | "mov" | "flv" | "webm" | "m4v" | "wmv" | "ts" | "mpg" | "mpeg"
@@ -3347,18 +6526,108 @@ fn classify_media(path: &Path) -> MediaKind {
     }
 }
 
+/// 查询串里放 Windows 路径：`\`、`:`、空格都要转义，否则后端收到的路径是断的
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// 调后端 `/api/translate`：本地字幕没有任务，直接把原文送过去翻。
+/// 返回逐条译文；句数由调用方核对，后端保证一一对应。
+fn translate_local_text(ep: &http::Endpoint, body: &str) -> Result<Vec<String>, String> {
+    // 模型在本地推理，慢在算力不在网络：超时给足，别让长片断在半路
+    let resp = http::post_json(ep, "/api/translate", body, Duration::from_secs(1800))
+        .map_err(|e| format!("连接后端失败：{e}"))?;
+    if !resp.is_ok() {
+        return Err(format!("后端返回 HTTP {}", resp.status));
+    }
+    let v =
+        json::Value::parse(&resp.text()).ok_or_else(|| "翻译结果不是有效 JSON".to_string())?;
+    let arr = v
+        .get("translations")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| "翻译结果缺少 translations".to_string())?;
+    Ok(arr
+        .iter()
+        .map(|x| x.as_str().unwrap_or("").to_string())
+        .collect())
+}
+
+/// 挂字幕时要不要顺手建本地编辑表：只有「独立播放、没有任务」才建。
+/// 任务字幕（`from_workbench`）永远只更新画面显示，编辑来源依旧是任务表。
+fn should_install_local_table(from_workbench: bool, has_workbench: bool) -> bool {
+    !from_workbench && !has_workbench
+}
+
 /// 同目录找同名字幕（.ass/.srt）
 fn find_sibling_subtitle(media: &Path) -> Option<PathBuf> {
-    let stem = media.file_stem()?;
+    let stem = media.file_stem()?.to_string_lossy().to_string();
     let dir = media.parent()?;
     // ASS 优先（港片双语样式在那儿）
-    for ext in ["ass", "srt", "ssa", "vtt"] {
-        let p = dir.join(format!("{}.{}", stem.to_string_lossy(), ext));
-        if p.exists() {
+    const EXTS: [&str; 4] = ["ass", "srt", "ssa", "vtt"];
+    // 1) 完全同名：片子.ass
+    for ext in EXTS {
+        let p = dir.join(format!("{stem}.{ext}"));
+        if p.is_file() {
             return Some(p);
         }
     }
-    None
+    // 2) 带语言/来源后缀：片子.chs.srt、片子.zh-CN.ass、片子.简体.ass……
+    //    下载站的字幕几乎都长这样，只认完全同名会一份都配不上。
+    let prefix = format!("{stem}.");
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<(u8, u8, String, PathBuf)> = None;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        // 前缀必须一模一样，且后面还要有「中间段.扩展」
+        let Some(rest) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let Some(ext_rank) = EXTS.iter().position(|e| *e == ext) else {
+            continue;
+        };
+        let mid_len = rest.len().saturating_sub(ext.len() + 1);
+        let mid = rest[..mid_len].to_ascii_lowercase();
+        // 简中优先，繁中次之，其余（eng/jpn 之类）最后
+        let lang_rank = if ["chs", "zh", "chi", "zh-cn", "zh-hans", "sc", "简", "中文"]
+            .iter()
+            .any(|k| mid.contains(k))
+        {
+            0
+        } else if ["cht", "tc", "zh-tw", "zh-hk", "zh-hant", "繁"]
+            .iter()
+            .any(|k| mid.contains(k))
+        {
+            1
+        } else {
+            2
+        };
+        let key = (lang_rank, ext_rank as u8, name.clone(), path);
+        if best
+            .as_ref()
+            .map(|b| (key.0, key.1, &key.2) < (b.0, b.1, &b.2))
+            .unwrap_or(true)
+        {
+            best = Some(key);
+        }
+    }
+    best.map(|b| b.3)
 }
 
 /// 这一刻该显示的那一句（纯音频时画在画面中央）。
@@ -3412,9 +6681,20 @@ impl ApplicationHandler for PlayerApp {
             }
             return;
         }
-        let attrs = Window::default_attributes()
+        let initial_size = initial_window_size();
+        let mut attrs = Window::default_attributes()
             .with_title(self.title.clone())
-            .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 800.0));
+            // 无系统装饰：顶栏就是标题栏，窗口按钮画在顶栏右端
+            // （置顶 / 最小化 / 最大化 / 全屏 / 关闭）。
+            // 拖动由顶层开始拖、改大小由 ui.rs 的 8 条拖边区接管。
+            .with_decorations(false)
+            .with_min_inner_size(winit::dpi::LogicalSize::new(720.0, 480.0))
+            .with_inner_size(winit::dpi::LogicalSize::new(initial_size.0, initial_size.1));
+        // 任务栏 / Alt+Tab 的图标：无边框窗口没有系统标题栏，只能从这里给
+        match winit::window::Icon::from_rgba(ICON_RGBA.to_vec(), 64, 64) {
+            Ok(icon) => attrs = attrs.with_window_icon(Some(icon)),
+            Err(e) => eprintln!("窗口图标没装上：{e}"),
+        }
         // 注：winit 0.30 的文件拖放是默认开启的，没有 with_drag_and_drop 这个选项
         let window = match elwt.create_window(attrs) {
             Ok(w) => w,
@@ -3442,6 +6722,22 @@ impl ApplicationHandler for PlayerApp {
                 return;
             }
         };
+
+        // 顶栏设置按钮的下拉菜单：独立 owner 浮窗，压在 mpv 画面子窗口之上。
+        // 建失败不致命——只是没有那个按钮，设置仍可从任务中心等入口到达。
+        #[cfg(windows)]
+        {
+            self.settings_float = settings_float::FloatSettings::new(hwnd);
+            self.speed_menu = speed_menu::SpeedMenu::new(hwnd);
+            self.timeline_menu = timeline_menu::TimelineMenu::new(hwnd);
+            self.live_add = live_add::LiveAdd::new(hwnd);
+            self.live_rec_win = live_rec_win::LiveRecWin::new(hwnd);
+            self.fs_bar = fullscreen_bar::Bar::new(hwnd);
+            self.model_win = model_win::ModelWin::create(hwnd);
+        }
+
+        // 四角小圆角：Win11 交给 DWM（缩放、DPI、最大化都自动跟）
+        set_window_corner(hwnd as isize, true);
 
         // ---- 建 OpenGL 上下文（egui 用）----
         let gui = match create_gui(elwt, &window) {
@@ -3506,6 +6802,8 @@ impl ApplicationHandler for PlayerApp {
         self.player = Some(player);
         self.window = Some(window);
         self.gui = Some(gui);
+        // 空画面的 logo 纹理：gui 建好之后才有 egui 上下文可挂
+        self.logo = self.gui.as_ref().and_then(|g| g.logo.clone());
 
         if self.load_initial_media().is_err() {
             elwt.exit();
@@ -3519,6 +6817,8 @@ impl ApplicationHandler for PlayerApp {
 
         self.sync_speed_to_engine();
         self.update_frame_pacing();
+        // 上次关掉「字幕显示」的话，开局就别把字幕亮出来
+        self.apply_sub_visible();
 
         if self.mute {
             if let Some(p) = self.player.as_mut() {
@@ -3536,6 +6836,23 @@ impl ApplicationHandler for PlayerApp {
         if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_)) {
             self.update_frame_pacing();
         }
+        // 拖窗口 / 拖边缩放时主循环可能还没到出帧，菜单得马上跟着挪，
+        // 否则它会停在原地、看起来和窗口脱开。
+        #[cfg(windows)]
+        if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_)) {
+            self.nudge_settings_float();
+            // 倍速卡片挂着的是「按钮在哪」这个绝对位置，窗口一动就过时了：
+            // 直接收掉，别留一张飘在原处的卡片。
+            if let Some(m) = self.speed_menu.as_ref() {
+                m.close();
+            }
+            // 时间轴菜单挂在「指针在哪」上，窗口一动就错位，同样直接收掉。
+            if let Some(m) = self.timeline_menu.as_ref() {
+                m.close();
+            }
+            self.timeline_menu_target = None;
+            self.live_menu_target = None;
+        }
         // egui 的输入先吃一遍；它说需要重绘就记下来
         let mut needs_repaint = false;
         if let Some(g) = self.gui.as_mut() {
@@ -3549,6 +6866,13 @@ impl ApplicationHandler for PlayerApp {
             }
         }
         match event {
+            // 鼠标在窗口里按下：设置菜单/模型窗口这类浮层，点别处就收。
+            #[cfg(windows)]
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => self.dismiss_floats_on_press(),
             WindowEvent::CloseRequested => {
                 self.exit_requested = true;
                 if self.prepare_exit() {
@@ -3563,6 +6887,9 @@ impl ApplicationHandler for PlayerApp {
                     let h = std::num::NonZeroU32::new(size.height.max(1)).unwrap();
                     g.surface.resize(&g.context, w, h);
                 }
+                // Win10 的兜底圆角是区域裁剪，尺寸一变就得按新客户区重设；
+                // Win11 走 DWM，这次调用里面直接返回，几乎没有开销。
+                set_window_corner(self.hwnd(), !self.fullscreen);
             }
             WindowEvent::ModifiersChanged(m) => {
                 self.mods = m.state();
@@ -3618,13 +6945,19 @@ impl ApplicationHandler for PlayerApp {
         self.frame_started = Instant::now();
         self.poll_style_results();
         self.poll_models_results();
+        self.tick_model_lib();
         self.poll_live_results();
         self.poll_table_load();
+        self.poll_backend_startup();
+        self.poll_local_translate();
+        self.poll_local_waveform();
         self.poll_offset_save();
         self.poll_exports();
         self.poll_job_mutations();
         self.poll_jobs();
-        if self.jobs.open {
+        if self.jobs.open || self.jobs.status.languages.is_empty() {
+            // 语言清单只有 /api/status 有：任务中心收着的时候也得拉一次，
+            // 否则字幕表里的「翻译成」下拉只能退回内置的三种。
             self.jobs.request_refresh(&self.backend, false);
         }
 
@@ -3675,6 +7008,17 @@ impl ApplicationHandler for PlayerApp {
                 EngineEvent::FileLoaded => {
                     eprintln!("文件已加载，开始播放");
                     self.media_loaded = true;
+                    // 任务中心开着（尤其在「新建转录」表单上）时，拖进来的文件
+                    // 要立刻反映到表单里：路径只读、只跟当前播放走，所以直接刷新。
+                    // 不刷的话表单会一直挂「现在没有在播放的本地文件」，
+                    // 看着就像播放器没认出视频已加载。
+                    if self.jobs.open {
+                        let cur: Vec<String> =
+                            self.current_media_path().into_iter().collect();
+                        if self.jobs.form.paths != cur {
+                            self.jobs.form.paths = cur;
+                        }
+                    }
                     // 某些 mpv 版本/配置会在换文件后重置 speed，重新写一次。
                     self.sync_speed_to_engine();
                     // 这时候 track-list 才可靠：顺便定一下有没有画面
@@ -3683,7 +7027,7 @@ impl ApplicationHandler for PlayerApp {
                     // 字幕和跳转都得等文件真正加载完再做
                     if let Some(sub) = self.pending_subtitle.take() {
                         eprintln!("外挂字幕：{}", sub.display());
-                        self.attach_subtitle(&sub);
+                        self.attach_subtitle(&sub, false);
                         let n = self.subtitles.cues.len();
                         self.toast(format!("已载入字幕（{n} 句）"));
                     }
@@ -3753,6 +7097,9 @@ impl ApplicationHandler for PlayerApp {
         let t = Instant::now();
         self.flush_table_edits();
         if self.exit_requested && !self.no_window && self.prepare_exit() {
+            // 退出前把托管起来的 app-host 带走：否则播放器关掉了，名册上
+            // 还挂着"这个人在线"在慢慢跑心跳。
+            self.yao.stop();
             elwt.exit();
             return;
         }
@@ -3979,12 +7326,18 @@ fn create_gui(elwt: &ActiveEventLoop, window: &Window) -> Result<Gui> {
         Some(p) => eprintln!("界面字体：{p}"),
         None => eprintln!("警告：没找到系统中文字体，界面中文可能显示为方框"),
     }
+    // 空画面中央的 logo：编译期嵌进 exe 的 PNG
+    let logo = logo::install(&ctx);
+    if logo.is_none() {
+        eprintln!("警告：logo 解码失败，空画面只显示提示卡");
+    }
     // 配色 / 圆角 / 间距 / 字阶：默认视觉太像调试工具，见 theme.rs
     theme::apply(&ctx);
 
     Ok(Gui {
         ctx,
         egui_glow,
+        logo,
         _gl: gl,
         surface,
         context: current,
@@ -4039,6 +7392,8 @@ pub fn ext_of(p: &Path) -> String {
 }
 
 fn main() {
+    // GUI 子系统下从终端调用时要自己把控制台接回来（管道调用不受影响）
+    attach_console_if_cli();
     // 双击启动就别带黑窗口了（从终端启动时这里什么都不做）
     hide_own_console();
 
@@ -4120,31 +7475,50 @@ fn run() -> Result<()> {
     let backend_ep = http::Endpoint::parse(&args.workbench_url)
         .map_err(|e| anyhow!("工作台地址不对：{e}"))?;
 
-    // 双击独立播放器时也按需启动本机后端。已有实例会直接复用；AI/无窗口
-    // 入口由宿主管理，不额外拉起服务。启动失败不阻止本地视频播放。
-    let mut backend_notice = None;
-    let owned_backend = if args.control.is_none() && !args.no_window {
-        match backend::ensure(&backend_ep) {
-            Ok(owned) => owned,
-            Err(e) => {
-                eprintln!("本机后端不可用：{e}");
-                backend_notice = Some(format!("本机后端未启动：{e}"));
-                None
-            }
-        }
+    // 后端启动和上次任务探测全部放到后台，首窗不等待健康检查。
+    let (backend_ready_tx, backend_ready_rx) = mpsc::channel();
+    let startup_restore_job = if restore_last_job {
+        last_job.as_ref().and_then(|(id, url)| {
+            (args.workbench_url == *url || args.workbench_url_explicit).then(|| id.clone())
+        })
     } else {
         None
     };
-
-    if let Some((id, url)) = last_job {
-        if args.workbench_url == url || args.workbench_url_explicit {
-            if job_alive(&backend_ep, &id) {
-                eprintln!("接着上次的任务：{id} @ {}", args.workbench_url);
-                args.workbench = Some(id);
-            } else {
-                eprintln!("上次的任务 {id} 不在了（后端没起或任务已删），开空窗口");
-            }
-        }
+    if args.control.is_none() && !args.no_window {
+        let ep = backend_ep.clone();
+        let tx = backend_ready_tx.clone();
+        let restore = startup_restore_job.clone();
+        std::thread::spawn(move || {
+            let mut error = None;
+            let owned = match backend::ensure(&ep) {
+                Ok(owned) => owned,
+                Err(e) => {
+                    eprintln!("本机后端不可用：{e}");
+                    error = Some(format!("本机后端未启动：{e}"));
+                    None
+                }
+            };
+            // 没做完 → 接着做；做完了 → 打开它对应那份片子（字幕只认磁盘上的文件）。
+            let (restore_job, restore_media, restore_subtitle) = match restore {
+                Some(id) => match job_state(&ep, &id) {
+                    Some(p) if p.unfinished => (Some(id), None, None),
+                    Some(p) => {
+                        let sub = p.saved.filter(|s| s.is_file());
+                        let media = p.source.filter(|p| p.is_file()).or_else(last_played_media);
+                        (None, media, sub)
+                    }
+                    None => (None, last_played_media(), None),
+                },
+                None => (None, last_played_media(), None),
+            };
+            let _ = tx.send(BackendStartup {
+                owned,
+                restore_job,
+                restore_media,
+                restore_subtitle,
+                error,
+            });
+        });
     }
 
     let dll = mpv::find_dll()?;
@@ -4204,13 +7578,26 @@ fn run() -> Result<()> {
         save_fmt: table::norm_fmt(prefs.get_or("new_job_save_fmt", "ass")).to_string(),
         drag_creates_job: prefs.get_or("drag_creates_job", "false") == "true",
     };
+    // 上次记下的「只看原文 / 只看译文」接着用：先于第一次轮询设好，
+    // 免得开局先拉一份双语再换一次。
+    let workbench = workbench.map(|mut wb| {
+        wb.set_mode(prefs.get_or("sub_display", "bilingual"));
+        wb
+    });
+    let sub_display = prefs.get_or("sub_display", "bilingual").to_string();
+    // 界面语言：默认跟随系统，用户选过就记住。先设好，第一帧就是对的。
+    let lang_pref = prefs.get_or("ui_lang", "auto").to_string();
+    crate::i18n::set_current(crate::i18n::resolve(&lang_pref));
     let (style_tx, style_rx) = mpsc::channel();
     let (models_tx, models_rx) = mpsc::channel();
     let (live_tx, live_rx) = mpsc::channel();
+    let (live_scan_tx, live_scan_rx) = mpsc::channel();
     let (table_load_tx, table_load_rx) = mpsc::channel();
     let (export_tx, export_rx) = mpsc::channel();
     let (job_mutation_tx, job_mutation_rx) = mpsc::channel();
     let (offset_tx, offset_rx) = mpsc::channel();
+    let (local_translate_tx, local_translate_rx) = mpsc::channel();
+    let (wave_tx, wave_rx) = mpsc::channel();
     let mut app = PlayerApp {
         window: None,
         player: None,
@@ -4222,10 +7609,10 @@ fn run() -> Result<()> {
         speed,
         pause: args.pause,
         title: if args.media.as_os_str().is_empty() {
-            "subtrans 播放器".to_string()
+            "SubPlayer".to_string()
         } else {
             format!(
-                "subtrans 播放器 — {}",
+                "SubPlayer — {}",
                 args.media.file_name().unwrap_or_default().to_string_lossy()
             )
         },
@@ -4236,15 +7623,46 @@ fn run() -> Result<()> {
         playlist: playlist::Playlist::new(),
         gui: None,
         pending_drop: Vec::new(),
-        toast: backend_notice.map(|msg| (msg, Instant::now())),
+        toast: None,
         fullscreen: false,
+        always_on_top: false,
+        settings_open: false,
+        settings_dismissed_at: None,
+        settings_page: SettingsPage::Menu,
+        settings_btn_right: None,
+        playlist_tab: 0,
+        live_list: live_list::LiveList::load_default(),
+        live_menu_target: None,
+        live_rec_open: false,
+        live_rec_target: None,
+        live_rec_fired: None,
+        live_auto_skip: None,
+        fs_bar: None,
+        fs_cursor: None,
+        fs_move_at: None,
+        fs_restore: None,
+        job_menu_target: None,
+        live_scan_tx,
+        live_scan_rx,
+        live_scan_in_flight: false,
+        live_scan_since: Instant::now(),
+        live_scan_due: Instant::now() + LIVE_SCAN_EVERY,
+        live_recs: Vec::new(),
+        live_rec_in_flight: None,
         mods: winit::keyboard::ModifiersState::empty(),
         show_playlist: false,
+        logo: None,
         engine_desc: String::new(),
         pending_subtitle: None,
         workbench,
+        sub_display,
+        lang_pref,
+        sub_visible: prefs.get_or("sub_visible", "true") != "false",
         backend: backend_ep,
-        _owned_backend: owned_backend,
+        _owned_backend: None,
+        backend_ready_rx,
+        backend_ready_tx: backend_ready_tx.clone(),
+        startup_restore_job,
         jobs: {
             let mut center = jobs::Center::new();
             center.apply_prefs(new_job_prefs.clone());
@@ -4258,14 +7676,24 @@ fn run() -> Result<()> {
         table_load_tx,
         table_load_in_flight: None,
         table_load_generation: 0,
-        pending_translate: None,
+        force_table_mode: false,
         pending_after_save: None,
+        pending_switch: None,
         export_rx,
         export_tx,
         job_mutation_rx,
         job_mutation_tx,
         job_mutation_in_flight: false,
-        last_export_path: None,
+        local_translate_rx,
+        local_translate_tx,
+        local_translate_lang: None,
+        wave_tx,
+        wave_rx,
+        local_translate_done: 0,
+        local_translate_total: 0,
+        table_generation: 0,
+        local_translate_request: 0,
+        workbench_generation: 0,
         offset_edit_at: None,
         offset_pending: None,
         offset_in_flight: None,
@@ -4274,6 +7702,11 @@ fn run() -> Result<()> {
         offset_rx,
         edit_mode: SubtitleEditMode::Off,
         timeline_row: None,
+        timeline_view_start: 0.0,
+        timeline_view_span: 0.0,
+        waveform: None,
+        timeline_menu: None,
+        timeline_menu_target: None,
         caption_editing: false,
         caption_snapshot: None,
         #[cfg(windows)]
@@ -4281,7 +7714,10 @@ fn run() -> Result<()> {
         #[cfg(windows)]
         caption_editor: None,
         sub_style: style::SubStyle::default(),
-        style_open: false,
+        settings_float: None,
+        #[cfg(windows)]
+        model_win: None,
+        model_open: false,
         style_edit_at: None,
         style_loaded: false,
         last_style_try: Instant::now() - Duration::from_secs(10),
@@ -4289,24 +7725,37 @@ fn run() -> Result<()> {
         style_tx,
         style_load_in_flight: false,
         style_save_in_flight: false,
-        models_open: false,
         models: None,
+        model_lib: None,
         models_rx,
         models_tx,
         models_load_in_flight: false,
         models_save_in_flight: false,
+        lib_in_flight: false,
+        lib_warned: false,
+        lib_state_sig: String::new(),
+        pending_pick: None,
+        lib_poll_at: Instant::now(),
         last_models_try: Instant::now() - Duration::from_secs(10),
         plan_warned: false,
+        plan_checking: false,
+        plan_fallback: String::new(),
         media_loaded: false,
         live: None,
         live_open: false,
         live_input: String::new(),
         live_busy: false,
         live_msg: String::new(),
-        live_focus: false,
+        live_add: None,
+        live_rec_win: None,
         live_rx,
         live_tx,
         right_down: false,
+        video_click: video_menu::LeftClick::default(),
+        settings_anchor: None,
+            relay_pending: None,
+        speed_menu: None,
+        last_click_at: None,
         positions: Positions::load_default(),
         prefs,
         position_key: String::new(),
@@ -4328,6 +7777,13 @@ fn run() -> Result<()> {
         exit_requested: false,
         exit_save_started: false,
         no_window: args.no_window,
+        // MCP/CLI 服务模式每条命令都会起一次进程，跟着拉起联网宿主既浪费
+        // 也会把"在线的台数"弄脏；有窗口才托管。
+        yao: if args.no_window {
+            yao_apps::YaoApps::idle()
+        } else {
+            yao_apps::YaoApps::start()
+        },
     };
     // 带 --workbench 启动时把字幕表也载进来：
     // 不然「打开播放器就看着一个任务」这条路只能看不能改，得再点一次按钮
@@ -4345,10 +7801,14 @@ impl PlayerApp {
         let (style_tx, style_rx) = mpsc::channel();
         let (models_tx, models_rx) = mpsc::channel();
         let (live_tx, live_rx) = mpsc::channel();
+        let (live_scan_tx, live_scan_rx) = mpsc::channel();
         let (table_load_tx, table_load_rx) = mpsc::channel();
         let (export_tx, export_rx) = mpsc::channel();
         let (job_mutation_tx, job_mutation_rx) = mpsc::channel();
+        let (local_translate_tx, local_translate_rx) = mpsc::channel();
+    let (wave_tx, wave_rx) = mpsc::channel();
         let (offset_tx, offset_rx) = mpsc::channel();
+        let (backend_ready_tx, backend_ready_rx) = mpsc::channel();
         PlayerApp {
             window: None,
             player: None,
@@ -4369,13 +7829,43 @@ impl PlayerApp {
             pending_drop: Vec::new(),
             toast: None,
             fullscreen: false,
+            always_on_top: false,
+            settings_open: false,
+            settings_dismissed_at: None,
+            settings_page: SettingsPage::Menu,
+            playlist_tab: 0,
+            live_list: live_list::LiveList::load_default(),
+            live_menu_target: None,
+            live_rec_open: false,
+            live_rec_target: None,
+            live_rec_fired: None,
+            live_auto_skip: None,
+            fs_bar: None,
+            fs_cursor: None,
+            fs_move_at: None,
+            fs_restore: None,
+            job_menu_target: None,
+            live_scan_tx,
+            live_scan_rx,
+            live_scan_in_flight: false,
+            live_scan_since: Instant::now(),
+            live_scan_due: Instant::now() + LIVE_SCAN_EVERY,
+            live_recs: Vec::new(),
+            live_rec_in_flight: None,
             mods: winit::keyboard::ModifiersState::empty(),
             show_playlist: false,
+            logo: None,
             engine_desc: String::new(),
             pending_subtitle: None,
             workbench: None,
+            sub_display: String::from("bilingual"),
+            lang_pref: String::from("auto"),
+            sub_visible: true,
             backend: http::Endpoint::default(),
             _owned_backend: None,
+            backend_ready_rx,
+            backend_ready_tx,
+            startup_restore_job: None,
             jobs: jobs::Center::new(),
             job_prefs_saved: jobs::NewJobPrefs::default(),
             wb_status: String::new(),
@@ -4385,14 +7875,24 @@ impl PlayerApp {
             table_load_tx,
             table_load_in_flight: None,
             table_load_generation: 0,
-            pending_translate: None,
+            force_table_mode: false,
             pending_after_save: None,
+            pending_switch: None,
             export_rx,
             export_tx,
             job_mutation_rx,
             job_mutation_tx,
             job_mutation_in_flight: false,
-            last_export_path: None,
+            local_translate_rx,
+            local_translate_tx,
+            local_translate_lang: None,
+            wave_tx,
+            wave_rx,
+            local_translate_done: 0,
+            local_translate_total: 0,
+            table_generation: 0,
+            local_translate_request: 0,
+            workbench_generation: 0,
             offset_edit_at: None,
             offset_pending: None,
             offset_in_flight: None,
@@ -4401,6 +7901,11 @@ impl PlayerApp {
             offset_rx,
             edit_mode: SubtitleEditMode::Off,
         timeline_row: None,
+        timeline_view_start: 0.0,
+        timeline_view_span: 0.0,
+        waveform: None,
+        timeline_menu: None,
+        timeline_menu_target: None,
         caption_editing: false,
         caption_snapshot: None,
         #[cfg(windows)]
@@ -4408,7 +7913,10 @@ impl PlayerApp {
         #[cfg(windows)]
         caption_editor: None,
             sub_style: style::SubStyle::default(),
-            style_open: false,
+            settings_float: None,
+            #[cfg(windows)]
+            model_win: None,
+            model_open: false,
             style_edit_at: None,
             style_loaded: false,
             last_style_try: Instant::now() - Duration::from_secs(10),
@@ -4416,24 +7924,38 @@ impl PlayerApp {
             style_tx,
             style_load_in_flight: false,
             style_save_in_flight: false,
-            models_open: false,
             models: None,
+            model_lib: None,
             models_rx,
             models_tx,
             models_load_in_flight: false,
             models_save_in_flight: false,
+            lib_in_flight: false,
+            lib_warned: false,
+            lib_state_sig: String::new(),
+            pending_pick: None,
+            lib_poll_at: Instant::now(),
             last_models_try: Instant::now() - Duration::from_secs(10),
             plan_warned: false,
+            plan_checking: false,
+            plan_fallback: String::new(),
             media_loaded: false,
             live: None,
             live_open: false,
             live_input: String::new(),
             live_busy: false,
             live_msg: String::new(),
-            live_focus: false,
+            live_add: None,
+            live_rec_win: None,
             live_rx,
             live_tx,
             right_down: false,
+        video_click: video_menu::LeftClick::default(),
+        settings_anchor: None,
+            relay_pending: None,
+        settings_btn_right: None,
+        speed_menu: None,
+        last_click_at: None,
             startup_live: None,
             positions: Positions::default(),
             prefs: Prefs::default(),
@@ -4455,6 +7977,7 @@ impl PlayerApp {
             exit_requested: false,
             exit_save_started: false,
             no_window: false,
+            yao: yao_apps::YaoApps::idle(),
         }
     }
 }
@@ -4499,6 +8022,9 @@ mod tests {
             find: Default::default(),
             focus_row: None,
             io: Default::default(),
+            baseline: Vec::new(),
+            undo: Vec::new(),
+            undo_gate: None,
         }
     }
 
@@ -4524,6 +8050,42 @@ mod tests {
         assert_eq!(added, 0);
         assert_eq!(app.playlist.len(), 1);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sibling_subtitle_matches_language_suffix() {
+        let dir = std::env::temp_dir().join(format!(
+            "subtrans_sibling_lang_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let media = dir.join("movie.mkv");
+        std::fs::write(&media, b"x").unwrap();
+
+        // 下载站的常见形态：片子.chs.srt，不是完全同名
+        let chs = dir.join("movie.chs.srt");
+        std::fs::write(&chs, b"1\n").unwrap();
+        let eng = dir.join("movie.eng.srt");
+        std::fs::write(&eng, b"1\n").unwrap();
+        assert_eq!(find_sibling_subtitle(&media).as_deref(), Some(chs.as_path()));
+
+        // 完全同名压过所有带后缀的
+        let exact = dir.join("movie.ass");
+        std::fs::write(&exact, b"[Script Info]\n").unwrap();
+        assert_eq!(find_sibling_subtitle(&media).as_deref(), Some(exact.as_path()));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn job_stream_url_is_not_a_local_media_path() {
+        let mut app = PlayerApp::test_app();
+        app.media = PathBuf::from("http://127.0.0.1:8765/api/jobs/abc/media");
+        // 任务流地址不是本地文件，新建转录不能拿它当源
+        assert!(app.current_media_path().is_none());
+        app.reset_media_after_job_gone();
+        assert!(app.media.as_os_str().is_empty());
     }
 
     #[test]
@@ -4625,6 +8187,17 @@ mod tests {
     }
 
     #[test]
+    fn workbench_subtitle_never_builds_local_table() {
+        // 任务字幕：即使 workbench 被轮询临时 take 出去（第二个参数为 false），
+        // 也不能把任务字幕建成「本地字幕」——那会让表丢掉 job_id、翻译按钮变灰。
+        assert!(!should_install_local_table(true, false));
+        assert!(!should_install_local_table(true, true));
+        // 独立播放、确实没有任务时才建本地表
+        assert!(should_install_local_table(false, false));
+        assert!(!should_install_local_table(false, true));
+    }
+
+    #[test]
     fn exit_save_failure_cancels_exit_and_keeps_edits() {
         let mut app = PlayerApp::test_app();
         app.backend = Endpoint { host: "127.0.0.1".into(), port: 1 };
@@ -4653,11 +8226,11 @@ mod tests {
     }
 
     #[test]
-    fn save_prefs_response_does_not_release_job_mutation_lock() {
+    fn unknown_result_does_not_release_job_mutation_lock() {
         let mut app = PlayerApp::test_app();
         app.job_mutation_in_flight = true;
         app.job_mutation_tx
-            .send(JobMutationResult { kind: "save_prefs", result: Ok(String::new()) })
+            .send(JobMutationResult { kind: "other", result: Ok(String::new()) })
             .unwrap();
         app.poll_job_mutations();
         assert!(app.job_mutation_in_flight);
@@ -4688,7 +8261,12 @@ mod tests {
         assert_eq!(app.pending_after_save.as_ref().map(PendingAfterSave::kind), Some("translate"),
             "不同类型的等待操作不能互相覆盖");
 
-        let other = PendingAfterSave::SaveCopy { job_id: "other".into(), kind: "source".into(), fmt: "srt".into() };
+        let other = PendingAfterSave::ExportAs {
+            job_id: "other".into(),
+            kind: "source".into(),
+            fmt: "srt".into(),
+            path: std::env::temp_dir().join("y.srt"),
+        };
         assert!(!app.ensure_saved_then(other));
         assert_eq!(app.pending_after_save.as_ref().map(PendingAfterSave::job_id), Some("j"),
             "其他任务的操作不能挂到当前保存上");
@@ -4804,6 +8382,150 @@ mod tests {
         assert_eq!(c.sub, "表里的译文");
         // 表里没覆盖到的时候仍然可以回落到外挂字幕
         assert_eq!(caption_at(Some(&tb), &subs, 3.5).unwrap().main, "またね");
+    }
+
+    #[test]
+    fn stale_local_translate_cannot_write_new_table_or_finish_new_request() {
+        let mut app = PlayerApp::test_app();
+        app.replace_table(Some(test_table("old-local")));
+        let old_generation = app.table_generation;
+        app.local_translate_request = 10;
+
+        app.replace_table(Some(test_table("new-local")));
+        app.local_translate_request = 11;
+        app.local_translate_lang = Some("en".into());
+        app.local_translate_tx
+            .send(LocalTranslateResult {
+                request: 10,
+                generation: old_generation,
+                start: 0,
+                done: 1,
+                total: 1,
+                result: Ok(vec!["旧译文".into()]),
+            })
+            .unwrap();
+
+        app.poll_local_translate();
+        let table = app.table.as_ref().unwrap();
+        assert_eq!(table.rows[0].text, "表里的原文");
+        assert_eq!(table.rows[0].translation, "表里的译文");
+        assert_eq!(app.local_translate_lang.as_deref(), Some("en"));
+
+        let generation = app.table_generation;
+        app.local_translate_tx
+            .send(LocalTranslateResult {
+                request: 11,
+                generation,
+                start: 0,
+                done: 1,
+                total: 1,
+                result: Ok(vec!["新译文".into()]),
+            })
+            .unwrap();
+        app.poll_local_translate();
+        assert_eq!(app.table.as_ref().unwrap().rows[0].translation, "新译文");
+        assert!(app.local_translate_lang.is_none());
+    }
+
+    #[test]
+    fn stale_offset_response_cannot_finish_new_binding_request() {
+        let mut app = PlayerApp::test_app();
+        app.workbench = Some(workbench::Workbench::new(app.backend.clone(), "old-job"));
+        let old_generation = app.workbench_generation;
+        app.offset_in_flight = Some(("old-job".into(), 1.5));
+        app.workbench_generation += 1;
+        app.workbench = Some(workbench::Workbench::new(app.backend.clone(), "new-job"));
+        app.offset_in_flight = Some(("new-job".into(), 2.0));
+
+        app.offset_tx
+            .send((old_generation, "old-job".into(), 1.5, Ok(())))
+            .unwrap();
+        app.poll_offset_save();
+        assert_eq!(
+            app.offset_in_flight.as_ref().map(|(_, offset)| *offset),
+            Some(2.0)
+        );
+    }
+
+    #[test]
+    fn initial_window_size_never_exceeds_small_work_area() {
+        assert_eq!(
+            clamp_window_size((1280.0, 800.0), Some((1366.0, 728.0))),
+            (1280.0, 696.0)
+        );
+        let (w, h) = clamp_window_size((1280.0, 800.0), Some((1024.0, 700.0)));
+        assert!(w <= 992.0 && h <= 668.0);
+        assert_eq!(clamp_window_size((1280.0, 800.0), None), (1280.0, 800.0));
+    }
+
+    #[test]
+    fn failed_saved_switch_is_cancelled_without_leaving_wait_state() {
+        let mut app = PlayerApp::test_app();
+        app.backend = Endpoint { host: "127.0.0.1".into(), port: 1 };
+        let original_media = PathBuf::from("original.mp4");
+        app.media = original_media.clone();
+        app.workbench = Some(workbench::Workbench::new(app.backend.clone(), "old-job"));
+        app.table = Some(exit_test_table(true));
+
+        let switch = PendingSwitch::Media {
+            media: PathBuf::from("next.mp4"),
+            subtitle: None,
+            playlist_item: None,
+        };
+        let expected_generation = app.table_generation;
+        assert!(!app.prepare_switch(switch).expect("prepare switch"), "dirty 表应先异步保存");
+        assert_eq!(app.pending_switch.as_ref().map(|(g, _)| *g), Some(expected_generation));
+        assert!(app.pending_switch.is_some());
+        assert!(app.table.as_ref().unwrap().saving);
+
+        // 不经过网络回包，直接验证失败事件的状态迁移：取消排队并保留原任务。
+        app.resume_pending_switch(false);
+        assert!(app.pending_switch.is_none());
+        assert_eq!(app.media, original_media);
+        assert_eq!(app.workbench.as_ref().unwrap().job_id(), "old-job");
+        assert_eq!(app.table.as_ref().unwrap().job_id, "j");
+        assert!(app.table.as_ref().unwrap().dirty);
+
+        // 保存失败后用户仍可重试，不能被上一轮 pending 永久挡住。
+        let retry = PendingSwitch::CloseJob { source: None };
+        assert!(!app.prepare_switch(retry).expect("retry switch"));
+        assert!(app.pending_switch.is_some());
+    }
+
+    #[test]
+    fn removing_table_releases_pending_switch_and_allows_retry() {
+        let mut app = PlayerApp::test_app();
+        app.backend = Endpoint { host: "127.0.0.1".into(), port: 1 };
+        app.table = Some(exit_test_table(true));
+        let switch = PendingSwitch::CloseJob { source: None };
+        assert!(!app.prepare_switch(switch).expect("prepare switch"));
+        assert!(app.pending_switch.is_some());
+
+        // 模拟任务删除路径：解绑会 replace_table(None)，旧保存回包不再有接收者。
+        app.clear_workbench_binding();
+        assert!(app.pending_switch.is_none(), "强制移除 table 必须释放等待队列");
+
+        // 新状态没有脏表，后续切换应立即被接受，而不是报“上一个还在等待”。
+        let retry = PendingSwitch::CloseJob { source: None };
+        assert!(app.prepare_switch(retry).expect("new switch after removal"));
+        assert!(app.pending_switch.is_none());
+    }
+
+    #[test]
+    fn narrow_window_yields_table_mode_to_jobs_only_once() {
+        let mut app = PlayerApp::test_app();
+        app.table = Some(test_table("j"));
+        app.edit_mode = SubtitleEditMode::Table;
+        app.jobs.open = true;
+
+        assert!(app.reconcile_right_panels(1024.0));
+        assert_eq!(app.edit_mode, SubtitleEditMode::Off);
+        assert!(!app.reconcile_right_panels(1024.0));
+        assert!(app.jobs.open, "收起字幕表不能顺便关闭任务中心");
+
+        app.edit_mode = SubtitleEditMode::Table;
+        assert!(!app.reconcile_right_panels(1280.0));
+        assert_eq!(app.edit_mode, SubtitleEditMode::Table);
     }
 
     #[test]

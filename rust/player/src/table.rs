@@ -147,6 +147,11 @@ pub const SAVE_FMT_DEFAULT: &str = "ass";
 /// 默认内容（双语）
 pub const SAVE_KIND_DEFAULT: &str = "bilingual";
 
+/// 撤销栈上限：一步一份整表副本，20 步够退回一次误操作。
+pub const UNDO_LIMIT: usize = 20;
+/// 同一动作的合并窗口：拖动时间轴每帧都会记一次编辑，窗口内的算一步。
+const UNDO_MERGE: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// 值是不是支持的格式
 pub fn valid_fmt(fmt: &str) -> bool {
     SAVE_FMTS.iter().any(|(v, _)| *v == fmt)
@@ -293,6 +298,12 @@ pub struct SegTable {
     pub find: FindState,
     /// 上一帧有输入焦点的行（「只看匹配」时要把它留下）
     pub focus_row: Option<usize>,
+    /// 撤销栈：每一步存「那次动作之前」的整表快照，最多 `UNDO_LIMIT` 步。
+    pub undo: Vec<Vec<SegRow>>,
+    /// 上一次动作结束时的表；下一次动作开始时先把它压进撤销栈。
+    pub baseline: Vec<SegRow>,
+    /// 上一次压栈的时刻：拖动时间轴时每帧都会 note_edit，用时间窗把同一动作合并。
+    pub undo_gate: Option<Instant>,
     /// 后台保存/刷新及其编辑版本（同 crate 的测试构造器需要初始化）。
     pub(crate) io: TableIo,
 }
@@ -337,6 +348,9 @@ pub fn load_detail(ep: &Endpoint, job_id: &str) -> Result<SegTable, String> {
         focus_row: None,
         sel: None,
         io: TableIo::default(),
+        undo: Vec::new(),
+        baseline: Vec::new(),
+        undo_gate: None,
     };
     t.apply(&v);
     Ok(t)
@@ -388,6 +402,8 @@ impl SegTable {
             .count();
         // 整表换过了：查找结果作废（行号可能整个错位）
         self.find.mark_stale();
+        // 撤销历史跟着这张表走：换表就不能再退回旧内容
+        self.reset_undo();
     }
 
     /// 服务端进度和本地这份表对不对得上（要不要重拉整表）。
@@ -458,13 +474,142 @@ impl SegTable {
         self.io.edit_revision
     }
 
+    /// 把一批译文写进表（本地字幕直接翻译用）。
+    ///
+    /// 句数必须一一对应，对不上就整批丢弃——错位写进去比不翻更糟。
+    /// 有译文时把保存类型提到 bilingual，否则写回去只剩原文，翻译就白做了。
+    pub fn apply_translations(&mut self, texts: Vec<String>) -> bool {
+        if texts.len() != self.rows.len() {
+            return false;
+        }
+        let mut changed = false;
+        for (row, text) in self.rows.iter_mut().zip(texts) {
+            let text = text.trim();
+            if !text.is_empty() && row.translation != text {
+                row.translation = text.to_string();
+                changed = true;
+            }
+        }
+        if changed {
+            self.translated = self
+                .rows
+                .iter()
+                .filter(|r| !r.translation.trim().is_empty())
+                .count();
+            if self.save_kind == "source" {
+                self.save_kind = "bilingual".to_string();
+            }
+            self.note_edit();
+        }
+        changed
+    }
+
+    /// 分批写入译文（本地字幕翻译按 8 句一批回来，边翻边能看到）。
+    ///
+    /// 越界就整批丢弃：错位写进去比不翻更糟。批次之间不覆盖已翻好的行。
+    pub fn apply_translations_at(&mut self, start: usize, texts: &[String]) -> bool {
+        if start + texts.len() > self.rows.len() {
+            return false;
+        }
+        let mut changed = false;
+        for (i, text) in texts.iter().enumerate() {
+            let text = text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            let row = &mut self.rows[start + i];
+            if row.translation != text {
+                row.translation = text.to_string();
+                changed = true;
+            }
+        }
+        if changed {
+            self.translated = self
+                .rows
+                .iter()
+                .filter(|r| !r.translation.trim().is_empty())
+                .count();
+            if self.save_kind == "source" {
+                self.save_kind = "bilingual".to_string();
+            }
+            self.note_edit();
+        }
+        changed
+    }
+
     pub fn note_edit(&mut self) {
+        // 一步撤销 = 一个动作。拖动时间轴时每帧都会调到这里，用 `UNDO_MERGE`
+        // 时间窗合并：只在动作的第一下把「动作前的样子」压栈。
+        let fresh = self
+            .undo_gate
+            .map(|t| t.elapsed() >= UNDO_MERGE)
+            .unwrap_or(true);
+        // baseline 还没建起来（表刚构造、还没走过 apply）时不压，免得拿空表当历史
+        let has_baseline = !(self.baseline.is_empty() && !self.rows.is_empty());
+        if fresh && has_baseline {
+            if self.undo.len() >= UNDO_LIMIT {
+                self.undo.remove(0);
+            }
+            self.undo.push(self.baseline.clone());
+        }
+        self.undo_gate = Some(Instant::now());
+        self.baseline = self.rows.clone();
         self.dirty = true;
         self.last_edit = Some(Instant::now());
         self.error = None;
         self.next_revision();
         // 文本变了，查找结果得重算（高亮位置、命中计数都靠它）
         self.find.mark_stale();
+    }
+
+    /// 撤销栈里还有几步可退
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    /// 整表换过（载入 / 后端刷新）：历史作废，基线回到当前内容。
+    fn reset_undo(&mut self) {
+        self.undo.clear();
+        self.baseline = self.rows.clone();
+        self.undo_gate = None;
+    }
+
+    /// 退回上一步；返回是否真的退了。
+    ///
+    /// 撤销本身也是改动：会标 dirty、走同一套防抖保存，所以撤完照样能落盘。
+    /// 这里不能借 `note_edit()`——它会把「撤销前」的表又压回栈里。
+    pub fn undo(&mut self) -> bool {
+        if !self.editable() {
+            return false;
+        }
+        let Some(prev) = self.undo.pop() else {
+            return false;
+        };
+        self.rows = prev;
+        self.baseline = self.rows.clone();
+        // 撤销之后立刻又编辑，应该算新的一步
+        self.undo_gate = Some(Instant::now());
+        let n = self.rows.len();
+        if self.sel.map(|i| i >= n).unwrap_or(false) {
+            self.sel = None;
+        }
+        if self.focus_row.map(|i| i >= n).unwrap_or(false) {
+            self.focus_row = None;
+        }
+        if self.scroll_to.map(|i| i >= n).unwrap_or(false) {
+            self.scroll_to = None;
+        }
+        self.translated = self
+            .rows
+            .iter()
+            .filter(|r| !r.translation.trim().is_empty())
+            .count();
+        self.dirty = true;
+        self.last_edit = Some(Instant::now());
+        self.error = None;
+        self.next_revision();
+        self.find.mark_stale();
+        true
     }
 
     /// 重扫查找结果（条件或内容变了才真扫）
@@ -515,20 +660,6 @@ impl SegTable {
         }
         let rep = self.find.replace.clone();
         let n = find::replace_all(&mut self.rows, &q, &rep);
-        if n > 0 {
-            self.note_edit();
-            self.find.idx = 0;
-            self.ensure_find();
-        }
-        n
-    }
-
-    /// 批量去除标点（不清英文小数点），返回删掉的字符数。
-    pub fn strip_punctuation(&mut self, scope: find::Scope, mode: find::Punctuation) -> usize {
-        if !self.editable() {
-            return 0;
-        }
-        let n = find::strip_punctuation(&mut self.rows, scope, mode);
         if n > 0 {
             self.note_edit();
             self.find.idx = 0;
@@ -647,6 +778,8 @@ impl SegTable {
                         events.push(TableEvent::SavedLocal { path });
                     }
                     self.saved_at = Some(Instant::now());
+                    // 拆句改过行数：基准跟刚写上去的句数对齐（见 `save` 里的说明）
+                    self.total = self.rows.len();
                     if !stale {
                         events.push(TableEvent::Saved { job_id: self.job_id.clone() });
                     }
@@ -673,53 +806,8 @@ impl SegTable {
         events
     }
 
-    /// 退出/切换任务前等待正在进行的保存。只在明确需要确保落盘时调用。
-    /// 返回 Err 时调用方应取消切换，避免把可能还没存上的旧表直接丢掉。
-    pub fn wait_for_save(&mut self) -> Result<(), String> {
-        if !self.saving {
-            return Ok(());
-        }
-        match self.io.save_rx.recv_timeout(TIMEOUT) {
-            Ok(result) => {
-                self.saving = false;
-                self.io.save_revision = None;
-                let stale = result.revision != self.io.edit_revision;
-                if let Some(local) = result.saved_local {
-                    self.local_original = local.original;
-                    self.local_modified = local.modified;
-                }
-                match result.result {
-                    Ok(()) if !stale => {
-                        self.dirty = false;
-                        self.last_edit = None;
-                        self.error = None;
-                        self.saved_at = Some(Instant::now());
-                        Ok(())
-                    }
-                    // 响应之后又有新编辑：旧版本确实存上了，但新版本仍待保存。
-                    Ok(()) => {
-                        self.dirty = true;
-                        Ok(())
-                    }
-                    Err(e) => {
-                        self.dirty = true;
-                        self.error = Some(e.clone());
-                        self.last_edit = Some(Instant::now());
-                        Err(e)
-                    }
-                }
-            }
-            Err(_) => {
-                // 超时或后台线程丢失：保留 dirty，界面/日志仍能提示未保存。
-                self.saving = false;
-                self.io.save_revision = None;
-                self.dirty = true;
-                Err("等待字幕保存超时，请稍后重试".to_string())
-            }
-        }
-    }
-
-    /// 同步保存：仅用于用户明确点击“提交/导出”和测试；自动保存走后台。
+    /// 同步保存：仅用于测试或确需立即拿到结果的入口；界面切换不得调用。
+    #[cfg(test)]
     pub fn save(&mut self, ep: &Endpoint) -> Result<(), String> {
         if self.saving {
             return Err("上一次保存还没完成，请稍候".to_string());
@@ -740,6 +828,7 @@ impl SegTable {
                 Ok((original, modified)) => {
                     self.local_original = original;
                     self.local_modified = modified;
+                    self.total = self.rows.len();
                     self.saved_at = Some(Instant::now());
                     self.error = None;
                     if revision == self.io.edit_revision {
@@ -767,6 +856,9 @@ impl SegTable {
             Ok(resp) if resp.is_ok() => {
                 self.saved_at = Some(Instant::now());
                 self.error = None;
+                // 拆句之后行数和载入时不一样了：把基准同步成刚写上去的句数，
+                // 否则下一次保存会被后端当成「别人改过」直接拒掉。
+                self.total = self.rows.len();
                 if revision == self.io.edit_revision {
                     self.dirty = false;
                     self.last_edit = None;
@@ -806,14 +898,88 @@ impl SegTable {
     }
 
     /// 原始字幕时间 → 媒体时间。
+    ///
+    /// 本地表的时间写在 rows 里、直接落回字幕文件：偏移已经作用在行上，
+    /// 这里不能再叠一次，否则画面位置会翻倍跑偏。任务表才是「行不动、
+    /// 偏移只作用于换算」。
     pub fn media_time(&self, subtitle_time: f64) -> f64 {
+        if self.local {
+            return subtitle_time;
+        }
         subtitle_time + self.sub_offset
     }
 
     /// 媒体播放位置 → 字幕原始时间（二分查找用）。
     pub fn subtitle_time(&self, media_pos: f64) -> f64 {
+        if self.local {
+            return media_pos;
+        }
         media_pos - self.sub_offset
     }
+
+    /// 整表平移时间：本地字幕的「偏移」就是真的把每一句提前/推后，
+    /// 随编辑自动写回字幕文件。返回是否真的动了。
+    ///
+    /// 偏移量按「绝对值」处理：调用方传进来的 `offset` 与已应用的
+    /// `sub_offset` 求差，避免拖动数值框时把平移叠成累加。
+    pub fn shift_all(&mut self, delta: f64) -> bool {
+        if delta.abs() < 0.0001 || !delta.is_finite() {
+            return false;
+        }
+        for r in self.rows.iter_mut() {
+            // 提前到负数没有意义：整行一起夹到 0，句长保持不变
+            let s = (r.start + delta).max(0.0);
+            r.end = (s + (r.end - r.start)).max(s);
+            r.start = s;
+        }
+        true
+    }
+
+    /// 把当前内容按目标扩展名写出一份副本（本地表的「另存为」）。
+    ///
+    /// 不建 .bak、不改原文件、不动 `local_original`：这是导出，不是保存。
+    pub fn export_to(&self, path: &Path) -> Result<(), String> {
+        if self.rows.is_empty() {
+            return Err("字幕表为空，没有可导出的内容".to_string());
+        }
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let original = if !self.local_original.is_empty() {
+            self.local_original.clone()
+        } else {
+            self.local_path
+                .as_ref()
+                .and_then(|p| read_local_source(p).ok())
+                .map(|(o, _)| o)
+                .unwrap_or_default()
+        };
+        let out = match ext.as_str() {
+            "ass" | "ssa" => {
+                if original.is_empty() {
+                    return Err("原字幕内容已丢失，无法导出 ASS".to_string());
+                }
+                let save = LocalSave {
+                    path: path.to_path_buf(),
+                    original,
+                    rows: self.rows.clone(),
+                    source_lines: self.local_source_lines.clone(),
+                };
+                update_ass(&save.original, &save)?
+            }
+            "vtt" => {
+                let bom = original.starts_with('\u{feff}');
+                generate_plain(&self.rows, Format::Vtt, bom)
+            }
+            _ => {
+                let bom = original.starts_with('\u{feff}');
+                generate_plain(&self.rows, Format::Srt, bom)
+            }
+        };
+        std::fs::write(path, out.as_bytes()).map_err(|e| format!("写入字幕失败：{e}"))
+    }
+
 
     /// 第几行是某个播放位置（媒体时间轴，二分）
     pub fn row_at(&self, pos: f64) -> Option<usize> {
@@ -935,6 +1101,165 @@ impl SegTable {
         Some(v)
     }
 
+    /// 把第 row 句从中间切成两句：时间对半分，两半都保留原文和译文。
+    ///
+    /// 不自动切字：拆开之后哪半算哪一句是要人判断的（"我…不知道"到底在哪断），
+    /// 机器按字数切十次有八次是错的，还得改回来。所以拆完就是两个一样的字幕块，
+    /// 等人工把其中一半的文本删掉。
+    ///
+    /// 返回新出现的后半段行号；拆不动（太短 / 本地 ASS）返回 None。
+    /// **不动 `total`**：那是"载入时后端有多少句"，用来发现别人改过；保存成功后
+    /// 由保存路径把它同步成实际句数。
+    pub fn split(&mut self, row: usize) -> Option<usize> {
+        if !self.editable() {
+            return None;
+        }
+        // 本地 ASS 是按「源行号」逐行回写的：多出一句没地方插（insert 会破坏
+        // 样式段和标签），只能让用户先把字幕转成 SRT。
+        if self.local && !self.local_source_lines.is_empty() {
+            return None;
+        }
+        let r = self.rows.get(row)?.clone();
+        let dur = r.end - r.start;
+        // 太短拆完两半都不足 0.1 秒，时间轴上根本拖不到
+        if dur < 0.2 {
+            return None;
+        }
+        let mid = r.start + dur / 2.0;
+        self.rows[row].end = mid;
+        self.rows.insert(
+            row + 1,
+            SegRow {
+                start: mid,
+                end: r.end,
+                text: r.text,
+                translation: r.translation,
+            },
+        );
+        if !self.local_source_lines.is_empty() {
+            self.local_source_lines.insert(row + 1, None);
+        }
+        self.note_edit();
+        Some(row + 1)
+    }
+
+    /// 在时间轴的某个时间点补一个空字幕块（右键「新建字幕块」用）。
+    ///
+    /// 落点落在某一句里面时，从那一句的**终点之后**开始，宁可挪到空档也不
+    /// 让两块时间重叠（重叠的块在时间轴上等于互相盖住，校对时根本分不清）。
+    /// 后面没有下一句就默认 2 秒长。返回新行号；没地方放（空档不足 0.05 秒、
+    /// 或是按源行号回写的本地 ASS）返回 None。
+    pub fn insert_at(&mut self, at: f64) -> Option<usize> {
+        if !self.editable() {
+            return None;
+        }
+        if self.local && !self.local_source_lines.is_empty() {
+            return None;
+        }
+        let mut start = at.max(0.0);
+        for r in self.rows.iter() {
+            if r.start <= start && start < r.end {
+                start = r.end;
+            }
+        }
+        let idx = self.rows.partition_point(|r| r.start < start);
+        let end = match self.rows.get(idx) {
+            Some(next) => next.start.min(start + 2.0),
+            None => start + 2.0,
+        };
+        if end - start < MIN_DUR {
+            return None;
+        }
+        self.rows.insert(
+            idx,
+            SegRow {
+                start,
+                end,
+                text: String::new(),
+                translation: String::new(),
+            },
+        );
+        if !self.local_source_lines.is_empty() {
+            self.local_source_lines.insert(idx, None);
+        }
+        self.note_edit();
+        Some(idx)
+    }
+
+    /// 删掉第 row 句（右键菜单「删除字幕块」用）。
+    ///
+    /// 只删这一句，别的不动：后面句子的行号整体前移一位，调用方负责把
+    /// 选中行/编辑态的行号跟着挪，不然编辑框会突然套到下一句的文字上。
+    /// 只剩一句时拒绝（空表没意义）；按源行号回写的本地 ASS 同样拒绝。
+    pub fn delete_row(&mut self, row: usize) -> bool {
+        if !self.editable() || self.rows.len() <= 1 {
+            return false;
+        }
+        if self.local && !self.local_source_lines.is_empty() {
+            return false;
+        }
+        if row >= self.rows.len() {
+            return false;
+        }
+        self.rows.remove(row);
+        if !self.local_source_lines.is_empty() {
+            self.local_source_lines.remove(row);
+        }
+        self.note_edit();
+        true
+    }
+
+    /// 时间轴上拖块：直接给新的起止（绝对秒，字幕时间）。
+    ///
+    /// 底线和 `drag_edge` 一样：起点不越过上一句、不越过自己的终点；
+    /// 终点不越过下一句的终点。拖动中每帧都会调，只改值不置 dirty，
+    /// 由调用方用 `note_time_edit`。
+    pub fn set_span(&mut self, row: usize, start: f64, end: f64) -> bool {
+        if !self.editable() {
+            return false;
+        }
+        let Some(r) = self.rows.get(row) else {
+            return false;
+        };
+        let (old_s, old_e) = (r.start, r.end);
+        let old_dur = (old_e - old_s).max(MIN_DUR);
+        let prev = row
+            .checked_sub(1)
+            .and_then(|i| self.rows.get(i))
+            .map(|r| r.start)
+            .unwrap_or(0.0);
+        let next = self.rows.get(row + 1).map(|r| (r.start, r.end));
+        let lo = prev.max(0.0);
+        let hi_s = next.map(|n| n.0).unwrap_or(f64::MAX).max(lo);
+        let hi_e = next.map(|n| n.1).unwrap_or(f64::MAX);
+        // 传入的时长和原来一样 = 用户是在「整块平移」（拖动块中间）：
+        // 这时保持时长，撞到边界就整体往回让，而不是被压扁。
+        let moving = ((end - start).max(MIN_DUR) - old_dur).abs() < 1e-6;
+        let mut s = start.max(lo).min(hi_s);
+        let mut e = if moving {
+            (s + old_dur).min(hi_e)
+        } else {
+            end.max(s + MIN_DUR).min(hi_e)
+        };
+        if moving && e - s < old_dur {
+            let back = old_dur - (e - s);
+            s = (s - back).max(lo);
+            e = (s + old_dur).min(hi_e);
+        }
+        // 容差别用 0：4.05 - 4.0 在 f64 里可能算出 0.04999999999999982，
+        // 刚好卡在 MIN_DUR 下面，拖到极限时块会莫名其妙不动
+        if e - s < MIN_DUR - 1e-9 {
+            return false;
+        }
+        if (s - old_s).abs() < 1e-9 && (e - old_e).abs() < 1e-9 {
+            return false;
+        }
+        let r = &mut self.rows[row];
+        r.start = s;
+        r.end = e;
+        true
+    }
+
     /// 播放位置变了：更新高亮行，跟着滚过去（返回要不要滚）
     pub fn set_position(&mut self, pos: f64) {
         let idx = self.row_at(pos);
@@ -1003,16 +1328,70 @@ impl SegTable {
             find: FindState::default(),
             focus_row: None,
             io: TableIo::default(),
+            baseline: rows.clone(),
+            undo: Vec::new(),
+            undo_gate: None,
             rows,
         }
+    }
+
+    /// 本地字幕在磁盘上被改过（最常见：任务刚把成品 ass 写下来，
+    /// 表还停在转录中途那几行）。自己没有任何未保存改动时，直接跟着磁盘走：
+    /// 否则表会一直卡在旧快照上，还弹「字幕已被其他程序修改」。
+    pub fn sync_local_from_disk(&mut self) -> bool {
+        if !self.local || self.dirty || self.saving {
+            return false;
+        }
+        let Some(path) = self.local_path.clone() else {
+            return false;
+        };
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return false;
+        };
+        let modified = meta.modified().ok();
+        if modified == self.local_modified {
+            return false;
+        }
+        let Ok((original, _)) = read_local_source(&path) else {
+            return false;
+        };
+        let cues = crate::subs::Subtitles::load(&path).cues;
+        if cues.is_empty() {
+            return false;
+        }
+        self.rows = cues
+            .iter()
+            .map(|c| SegRow {
+                start: c.start,
+                end: c.end,
+                text: c.text.clone(),
+                translation: c.translation.clone(),
+            })
+            .collect();
+        self.total = self.rows.len();
+        self.translated = self
+            .rows
+            .iter()
+            .filter(|r| !r.translation.trim().is_empty())
+            .count();
+        self.local_source_lines = cues.iter().map(|c| c.source_line).collect();
+        self.local_original = original;
+        self.local_modified = modified;
+        self.error = None;
+        if let Some(sel) = self.sel {
+            if sel >= self.rows.len() {
+                self.sel = self.rows.len().checked_sub(1);
+            }
+        }
+        true
     }
 }
 
 /// 读取本地字幕原文和修改时间。
 pub fn read_local_source(path: &Path) -> Result<(String, Option<SystemTime>), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("读取字幕失败：{e}"))?;
-    let text = String::from_utf8(bytes)
-        .map_err(|_| "字幕不是 UTF-8 文本；请先用编辑器另存为 UTF-8".to_string())?;
+    // GBK/GB18030 字幕按 UTF-8 读会直接失败，用统一解码兜住。
+    let text = crate::subs::decode_text(&bytes);
     let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
     Ok((text, modified))
 }
@@ -1255,6 +1634,7 @@ mod tests {
             width: 480.0,
             total: rows.len(),
             translated: rows.iter().filter(|r| !r.translation.trim().is_empty()).count(),
+            baseline: rows.clone(),
             rows,
             status: "transcribed".into(),
             sub_offset: 0.0,
@@ -1273,6 +1653,8 @@ mod tests {
             focus_row: None,
             sel: None,
             io: TableIo::default(),
+            undo: Vec::new(),
+            undo_gate: None,
         }
     }
 
@@ -1283,6 +1665,37 @@ mod tests {
             text: text.into(),
             translation: String::new(),
         }
+    }
+
+    #[test]
+    fn rapid_edits_within_window_merge_into_one_step() {
+        let mut t = table(vec![row(0.0, 1.0, "a")]);
+        t.rows[0].text = "b".into();
+        t.note_edit();
+        // 同一动作里的第二下（拖动时间轴每帧都会走到这里）不该再压栈
+        t.rows[0].text = "c".into();
+        t.note_edit();
+        assert_eq!(t.undo.len(), 1, "一次动作只占一步撤销");
+        assert!(t.undo());
+        assert_eq!(t.rows[0].text, "a", "合并后撤销应回到动作开始前");
+        assert!(t.undo.is_empty(), "撤销不能把自己再压回栈里");
+        assert!(t.dirty, "撤销后仍要标脏，等自动保存");
+    }
+
+    #[test]
+    fn undo_keeps_limited_history_and_skips_while_running() {
+        let mut t = table(vec![row(0.0, 1.0, "v0")]);
+        for i in 1..=(UNDO_LIMIT + 5) {
+            t.undo_gate = None; // 模拟手速不快的一次次独立编辑
+            t.rows[0].text = format!("v{i}");
+            t.note_edit();
+        }
+        assert_eq!(t.undo.len(), UNDO_LIMIT, "撤销栈超过上限要丢最老的");
+        assert!(t.undo());
+        assert_eq!(t.rows[0].text, format!("v{}", UNDO_LIMIT + 4));
+        // 转录/翻译进行中不给编辑，也不该能撤销
+        t.status = "running".into();
+        assert!(!t.undo(), "运行中不允许撤销");
     }
 
     #[test]
@@ -1452,6 +1865,82 @@ mod tests {
         let t = table(vec![]);
         assert_eq!(t.save_fmt, "ass");
         assert_eq!(t.save_kind, "bilingual");
+    }
+
+    #[test]
+    fn split_cuts_cue_in_half_and_keeps_text() {
+        let mut t = table(vec![row(1.0, 3.0, "a"), row(4.0, 5.0, "b")]);
+        assert_eq!(t.split(0), Some(1));
+        assert_eq!(t.rows.len(), 3);
+        assert_eq!((t.rows[0].start, t.rows[0].end), (1.0, 2.0));
+        assert_eq!((t.rows[1].start, t.rows[1].end), (2.0, 3.0));
+        // 两半文本一模一样：哪半算哪一句由人来定
+        assert_eq!(t.rows[0].text, "a");
+        assert_eq!(t.rows[1].text, "a");
+        // 后面的句子不受影响
+        assert_eq!(t.rows[2].text, "b");
+        assert!(t.dirty);
+    }
+
+    #[test]
+    fn split_refuses_short_and_running() {
+        // 0.1 秒拆完两半都不到 0.05 秒，鼠标抠不到
+        let mut t = table(vec![row(1.0, 1.1, "a")]);
+        assert_eq!(t.split(0), None);
+        assert_eq!(t.rows.len(), 1);
+        let mut t = table(vec![row(1.0, 3.0, "a")]);
+        t.status = "running".into();
+        assert_eq!(t.split(0), None);
+    }
+
+    #[test]
+    fn delete_row_removes_one_and_keeps_the_rest() {
+        let mut t = table(vec![
+            row(1.0, 2.0, "a"),
+            row(3.0, 4.0, "b"),
+            row(5.0, 6.0, "c"),
+        ]);
+        assert!(t.delete_row(1));
+        assert_eq!(t.rows.len(), 2);
+        // 后面的句子整体前移，时间和文本都不动
+        assert_eq!(t.rows[1].text, "c");
+        assert_eq!((t.rows[1].start, t.rows[1].end), (5.0, 6.0));
+        assert!(t.dirty);
+    }
+
+    #[test]
+    fn delete_row_refuses_single_and_running() {
+        // 只剩一句时不让删：空表没有意义，回写也无从谈起
+        let mut t = table(vec![row(1.0, 2.0, "a")]);
+        assert!(!t.delete_row(0));
+        assert_eq!(t.rows.len(), 1);
+        // 识别中（running）不许改表
+        let mut t = table(vec![row(1.0, 2.0, "a"), row(3.0, 4.0, "b")]);
+        t.status = "running".into();
+        assert!(!t.delete_row(0));
+        assert_eq!(t.rows.len(), 2);
+        // 越界行号直接拒绝，别 panic
+        assert!(!t.delete_row(9));
+    }
+
+    #[test]
+    fn set_span_clamps_between_neighbours() {
+        let mut t = table(vec![
+            row(1.0, 2.0, "a"),
+            row(3.0, 4.0, "b"),
+            row(5.0, 6.0, "c"),
+        ]);
+        // 拖右缘：起点钉住，终点被下一句的终点（6.0）挡住
+        assert!(t.set_span(1, 3.0, 5.0));
+        assert_eq!((t.rows[1].start, t.rows[1].end), (3.0, 5.0));
+        // 整块往右挪：起点被下一句的起点挡住（3.0），时长 1.0 保持
+        assert!(t.set_span(0, 9.0, 10.0));
+        assert_eq!((t.rows[0].start, t.rows[0].end), (3.0, 4.0));
+        // 拖得比 MIN_DUR 还窄：撑到 MIN_DUR 为止，不会把句子拖没
+        assert!(t.set_span(2, 4.0, 4.01));
+        assert!(t.rows[2].end - t.rows[2].start >= MIN_DUR - 1e-9);
+        // 原样再设一遍：没动就不算编辑
+        assert!(!t.set_span(0, 3.0, 4.0));
     }
 
     #[test]
@@ -1683,35 +2172,6 @@ mod tests {
     }
 
     #[test]
-    fn strip_punctuation_marks_dirty_and_keeps_decimal_point() {
-        let mut t = table(vec![row(0.0, 1.0, "3.14，你好。")]);
-        t.rows[0].translation = "译文！".into();
-        let n = t.strip_punctuation(
-            crate::find::Scope::Both,
-            crate::find::Punctuation::Common,
-        );
-        assert_eq!(n, 3);
-        assert_eq!(t.rows[0].text, "3.14你好");
-        assert_eq!(t.rows[0].translation, "译文");
-        assert!(t.dirty, "去除标点也必须触发落盘");
-    }
-
-    #[test]
-    fn strip_punctuation_is_refused_while_running() {
-        let mut t = table(vec![row(0.0, 1.0, "你好。")]);
-        t.status = "running".into();
-        assert_eq!(
-            t.strip_punctuation(
-                crate::find::Scope::Source,
-                crate::find::Punctuation::Period,
-            ),
-            0
-        );
-        assert_eq!(t.rows[0].text, "你好。");
-        assert!(!t.dirty);
-    }
-
-    #[test]
     fn replace_is_refused_while_running() {
         let mut t = table(vec![row(0.0, 1.0, "a")]);
         t.status = "running".into();
@@ -1777,6 +2237,63 @@ mod tests {
         assert!(saved.contains("译文改过\\N{\\rSub}原文改过"));
         assert!(!saved.contains("0:00:01.00,0:00:03.50"));
         assert!(path.with_file_name("bilingual.ass.bak").exists());
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn apply_translations_requires_matching_rows_and_keeps_original() {
+        let mut t = SegTable::from_local_cues(
+            std::path::PathBuf::from("x.srt"),
+            String::new(),
+            None,
+            &[
+                crate::subs::Cue { start: 0.0, end: 1.0, text: "a".into(), translation: String::new(), source_line: Some(0) },
+                crate::subs::Cue { start: 1.0, end: 2.0, text: "b".into(), translation: String::new(), source_line: Some(1) },
+            ],
+        );
+        assert_eq!(t.save_kind, "source");
+        // 句数对不上：整批丢弃，表不动
+        assert!(!t.apply_translations(vec!["A".into()]));
+        assert!(t.rows.iter().all(|r| r.translation.is_empty()));
+        // 对得上：写入译文、记脏、保存类型自动提到双语
+        assert!(t.apply_translations(vec!["A".into(), "B".into()]));
+        assert_eq!(t.rows[0].translation, "A");
+        assert_eq!(t.translated, 2);
+        assert!(t.dirty);
+        assert_eq!(t.save_kind, "bilingual");
+        // 原文不能动
+        assert_eq!(t.rows[1].text, "b");
+    }
+
+    #[test]
+    fn local_table_follows_disk_when_file_changes() {
+        let path = temp_subtitle_path("fresh.srt");
+        let first = "1\n00:00:01,000 --> 00:00:02,000\n一\n\n2\n00:00:03,000 --> 00:00:04,000\n二\n";
+        std::fs::write(&path, first).unwrap();
+        let subs = crate::subs::Subtitles::load(&path);
+        let (original, modified) = read_local_source(&path).unwrap();
+        let mut t = SegTable::from_local_cues(path.clone(), original, modified, &subs.cues);
+        assert_eq!(t.rows.len(), 2);
+
+        // 任务把成品写下来：磁盘变 3 句，表没动过，应自动跟过去
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(
+            &path,
+            "1\n00:00:01,000 --> 00:00:02,000\n一\n\n2\n00:00:03,000 --> 00:00:04,000\n二\n\n3\n00:00:05,000 --> 00:00:06,000\n三\n",
+        )
+        .unwrap();
+        assert!(t.sync_local_from_disk());
+        assert_eq!(t.rows.len(), 3);
+        assert_eq!(t.total, 3);
+
+        // 有未保存的改动时不许跟：磁盘那份可能没有用户刚敲的字
+        t.rows[0].text = "我自己改的".to_string();
+        t.dirty = true;
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(&path, "外部又写了一次").unwrap();
+        assert!(!t.sync_local_from_disk());
+        assert_eq!(t.rows[0].text, "我自己改的");
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

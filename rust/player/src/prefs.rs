@@ -75,31 +75,22 @@ impl Prefs {
 
     /// 落盘
     pub fn save(&self) {
-        let Some(dir) = self.path.parent() else {
-            return;
-        };
-        if std::fs::create_dir_all(dir).is_err() {
+        if self.path.as_os_str().is_empty() {
             return;
         }
-        let mut out = String::from("# subtrans 播放器偏好（一行一项，可手工改）\n");
+        let mut out = String::from("# SubPlayer偏好（一行一项，可手工改）\n");
         for (k, v) in &self.map {
             out.push_str(&format!("{k}={v}\n"));
         }
-        // 先写临时文件再改名：写到一半断电也不会留下半个文件
-        let tmp = self.path.with_extension("tmp");
-        if std::fs::write(&tmp, out.as_bytes()).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.path);
-        }
+        let _ = crate::io_util::write_atomic(&self.path, out.as_bytes());
     }
 }
 
-/// 默认位置：`%APPDATA%\subtrans\prefs.txt`（没有 APPDATA 就退回 HOME）
+/// 默认位置：`<程序根>\work\ui\prefs.txt`
+///
+/// 会话态跟着安装目录（卸载即清）；直播列表这类跨版本要留的仍在 `%APPDATA%`。
 pub fn default_path() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("subtrans").join("prefs.txt")
+    crate::appenv::session_dir().join("prefs.txt")
 }
 
 #[cfg(test)]

@@ -57,6 +57,18 @@ impl Playlist {
         }
     }
 
+    /// 异步切换完成后按媒体身份恢复高亮。等待保存期间列表可能已增删或移动，
+    /// 因此不能继续使用排队时的裸下标。目标已删除时清除高亮，不猜测相邻项。
+    pub fn set_current_item(&mut self, target: &Item) -> bool {
+        if let Some(index) = self.items.iter().position(|item| item == target) {
+            self.current = Some(index);
+            true
+        } else {
+            self.current = None;
+            false
+        }
+    }
+
     /// 当前媒体不在队列里（直接打开文件、切到工作台、当前项被移除）。
     pub fn clear_current(&mut self) {
         self.current = None;
@@ -166,6 +178,31 @@ mod tests {
         assert_eq!(p.items()[0].media, PathBuf::from("0.mp4"));
         assert_eq!(p.items()[1].media, PathBuf::from("2.mp4"));
         assert_eq!(p.remove(99), None);
+    }
+
+    #[test]
+    fn async_selection_follows_item_identity_after_reorder_and_removal() {
+        let mut p = list(4);
+        let target = p.items()[2].clone();
+        // 模拟 pending 保存期间把目标前移；旧下标 2 现在指向另一项。
+        p.move_to(2, 0);
+        assert!(p.set_current_item(&target));
+        assert_eq!(p.current(), Some(0));
+        assert_eq!(p.current_item(), Some(&target));
+
+        // 删除目标前面的项后仍按同一项重新定位。
+        p.remove(1);
+        assert!(p.set_current_item(&target));
+        assert_eq!(p.current_item(), Some(&target));
+
+        // 目标在等待期间被删除：不能把高亮落到相邻媒体。
+        p.remove(p.items().iter().position(|i| i == &target).unwrap());
+        assert!(!p.set_current_item(&target));
+        assert_eq!(p.current(), None);
+        assert_eq!(p.current_item(), None);
+        let remaining = p.items()[0].clone();
+        assert!(p.set_current_item(&remaining));
+        assert_eq!(p.current_item(), Some(&remaining));
     }
 
     #[test]

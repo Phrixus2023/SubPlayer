@@ -7,7 +7,7 @@
 //! 文件选择全部由播放器原生完成，不依赖已经移除的网页/Electron 工作台。
 //! 原生调用能把 owner 传进去，对话框是模态的，也不会另起 Python/tkinter 进程。
 
-pub use imp::{pick_media_files, pick_subtitle, save_subtitle_as};
+pub use imp::{pick_folder, pick_media_files, pick_subtitle, save_subtitle_as};
 
 #[cfg(windows)]
 mod imp {
@@ -180,20 +180,44 @@ mod imp {
             .filter(|p| p.is_file())
     }
 
+    /// 另存为对话框的过滤器：全部字幕格式一项一项列出来，最后补「所有文件」。
+    ///
+    /// 返回 `(过滤器串, 当前格式序号)`。序号是 1 基的，喂给
+    /// `OPENFILENAMEW::n_filter_index`：打开时就停在表格里当前用的那一项上。
+    fn save_filter(fmt: &str) -> (String, u32) {
+        let mut text = String::new();
+        let mut index = 1u32;
+        for (i, (code, label)) in crate::table::SAVE_FMTS.iter().enumerate() {
+            let ext = crate::table::fmt_ext(*code);
+            text.push_str(&format!("{label} 字幕 (*.{ext})\0*.{ext}\0"));
+            if *code == fmt {
+                index = i as u32 + 1;
+            }
+        }
+        text.push_str("所有文件 (*.*)\0*.*\0");
+        (text, index)
+    }
+
+    /// 过滤器序号 → 扩展名；越界（比如选了「所有文件」）退回 `fallback`。
+    fn ext_for_filter(index: u32, fallback: &'static str) -> &'static str {
+        crate::table::SAVE_FMTS
+            .get((index as usize).wrapping_sub(1))
+            .map(|(code, _)| crate::table::fmt_ext(*code))
+            .unwrap_or(fallback)
+    }
+
     /// 选择导出目标；`default_name` 不含目录，`fmt` 是后端格式代码。
+    ///
+    /// 过滤器给全格式，用户拦住哪一项、或自己改扩展名，都以最终文件名为准
+    /// （调用方按扩展名再映回格式）。
     pub fn save_subtitle_as(owner: isize, title: &str, default_name: &str, fmt: &str) -> Option<PathBuf> {
-        let ext = match fmt {
-            "srt" => "srt",
-            "vtt" => "vtt",
-            "ttml" => "ttml",
-            "json" => "json",
-            "md" => "md",
-            _ => "ass",
-        };
-        let filter_text = format!("{} 字幕 (*.{})\0*.{}\0所有文件\0*.*\0\0", ext.to_uppercase(), ext, ext);
-        let filter: Vec<u16> = filter_text.encode_utf16().chain(std::iter::once(0)).collect();
+        let fallback_ext = crate::table::fmt_ext(fmt);
+        let (filter_text, filter_index) = save_filter(fmt);
+        let filter: Vec<u16> = filter_text
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         let title_w = wide(title);
-        let def_ext = wide(ext);
         let mut file: Vec<u16> = default_name.encode_utf16().chain(std::iter::repeat(0)).take(32768).collect();
         if file.is_empty() {
             file = vec![0; 32768];
@@ -205,7 +229,7 @@ mod imp {
             lpstr_filter: filter.as_ptr(),
             lpstr_custom_filter: std::ptr::null_mut(),
             n_max_cust_filter: 0,
-            n_filter_index: 1,
+            n_filter_index: filter_index,
             lpstr_file: file.as_mut_ptr(),
             n_max_file: file.len() as u32,
             lpstr_file_title: std::ptr::null_mut(),
@@ -215,7 +239,8 @@ mod imp {
             flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR,
             n_file_offset: 0,
             n_file_extension: 0,
-            lpstr_def_ext: def_ext.as_ptr(),
+            // 不给默认扩展：系统会拿当前过滤器里的扩展名补，切 SRT 就补 .srt
+            lpstr_def_ext: std::ptr::null(),
             l_cust_data: 0,
             lpfn_hook: std::ptr::null_mut(),
             lp_template_name: std::ptr::null(),
@@ -230,7 +255,77 @@ mod imp {
             return None;
         }
         let path = parse_selected_paths(&file, |_| false).into_iter().next()?;
-        Some(if path.extension().is_none() { path.with_extension(ext) } else { path })
+        let ext = ext_for_filter(ofn.n_filter_index, fallback_ext);
+        Some(match path.extension() {
+            None => path.with_extension(ext),
+            // 自己写了扩展名就照原样，别偷偷改回 ASS
+            Some(_) => path,
+        })
+    }
+
+    /// 选一个文件夹（录制保存位置）。
+    ///
+    /// 用 shell32 的 `SHBrowseForFolderW`：系统老式目录树对话框，但它不需要
+    /// COM，和本项目「不引依赖、手写 FFI」的路子一致。`BROWSEINFOW::pidl_root`
+    /// 传空 = 从「桌面」开始。
+    pub fn pick_folder(owner: isize, title: &str) -> Option<PathBuf> {
+        #[repr(C)]
+        struct BrowseInfoW {
+            hwnd_owner: isize,
+            pidl_root: *mut std::ffi::c_void,
+            psz_display_name: *const u16,
+            lpsz_title: *const u16,
+            ul_flags: u32,
+            lpfn: *mut std::ffi::c_void,
+            l_param: isize,
+            i_image: i32,
+        }
+
+        // BIF_RETURNONLYFSDIRS：只列真实文件系统目录，别把「我的电脑」那种虚拟节点选走
+        const BIF_RETURNONLYFSDIRS: u32 = 0x0000_0001;
+        const BIF_NEWDIALOGSTYLE: u32 = 0x0000_0040;
+        const BIF_EDITBOX: u32 = 0x0000_0010;
+        const BIF_USENEWUI: u32 = BIF_NEWDIALOGSTYLE | BIF_EDITBOX;
+
+        #[link(name = "shell32")]
+        extern "system" {
+            fn SHBrowseForFolderW(bi: *mut BrowseInfoW) -> *mut std::ffi::c_void;
+            fn SHGetPathFromIDListW(pidl: *const std::ffi::c_void, path: *mut u16) -> i32;
+        }
+        #[link(name = "ole32")]
+        extern "system" {
+            fn CoTaskMemFree(p: *mut std::ffi::c_void);
+        }
+
+        let title_w = wide(title);
+        let mut bi = BrowseInfoW {
+            hwnd_owner: owner,
+            pidl_root: std::ptr::null_mut(),
+            psz_display_name: std::ptr::null(),
+            lpsz_title: title_w.as_ptr(),
+            ul_flags: BIF_RETURNONLYFSDIRS | BIF_USENEWUI,
+            lpfn: std::ptr::null_mut(),
+            l_param: 0,
+            i_image: 0,
+        };
+        // SAFETY: bi 里的指针指向本函数内的缓冲区，布局与 SDK 的 BROWSEINFOW 一致。
+        let pidl = unsafe { SHBrowseForFolderW(&mut bi) };
+        if pidl.is_null() {
+            return None; // 用户取消
+        }
+        let mut buf = vec![0u16; 1024];
+        let ok = unsafe { SHGetPathFromIDListW(pidl, buf.as_mut_ptr()) };
+        unsafe { CoTaskMemFree(pidl) };
+        if ok == 0 {
+            return None;
+        }
+        let len = buf.iter().position(|c| *c == 0).unwrap_or(0);
+        let s = String::from_utf16_lossy(&buf[..len]);
+        if s.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(s))
+        }
     }
 
     /// 解析 OPENFILENAME 的返回缓冲区。
@@ -300,6 +395,20 @@ mod imp {
         }
 
         #[test]
+        fn save_filter_lists_every_format() {
+            let (text, index) = save_filter("srt");
+            for ext in ["ass", "srt", "vtt", "ttml", "json", "md"] {
+                assert!(text.contains(&format!("*.{ext}")), "过滤器缺 {ext}: {text}");
+            }
+            assert!(text.contains("所有文件"), "少了「所有文件」项：{text}");
+            assert_eq!(index, 2, "SRT 是第二项，打开时应停在那儿");
+            assert_eq!(save_filter("ass").1, 1);
+            assert_eq!(save_filter("weird").1, 1, "未知格式退回第一项 ASS");
+            assert_eq!(ext_for_filter(3, "ass"), "vtt");
+            assert_eq!(ext_for_filter(0, "ass"), "ass", "「所有文件」项退回兜底扩展名");
+        }
+
+        #[test]
         fn empty_selection_buffer_yields_nothing() {
             assert!(parse_selected_paths(&[0, 0], |_| true).is_empty());
             assert!(parse_selected_paths(&[], |_| true).is_empty());
@@ -341,6 +450,10 @@ mod imp {
     }
 
     pub fn save_subtitle_as(_owner: isize, _title: &str, _name: &str, _fmt: &str) -> Option<PathBuf> {
+        None
+    }
+
+    pub fn pick_folder(_owner: isize, _title: &str) -> Option<PathBuf> {
         None
     }
 }

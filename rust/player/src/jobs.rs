@@ -91,12 +91,8 @@ impl JobSummary {
         self.resumable
     }
 
-    pub fn can_translate(&self) -> bool {
-        matches!(self.status.as_str(), "transcribed" | "done" | "cancelled")
-    }
-
     pub fn status_label(&self) -> &str {
-        match self.status.as_str() {
+        let zh = match self.status.as_str() {
             "pending" => "等待中",
             "running" => "转录中",
             "transcribed" => "待翻译",
@@ -105,8 +101,15 @@ impl JobSummary {
             "cancelled" => "已取消",
             "interrupted" => "已中断",
             "error" | "failed" => "失败",
-            _ => if self.status.is_empty() { "未知" } else { self.status.as_str() },
-        }
+            _ => {
+                return if self.status.is_empty() {
+                    crate::i18n::tr("未知")
+                } else {
+                    self.status.as_str()
+                };
+            }
+        };
+        zh
     }
 
     pub fn progress_percent(&self) -> i32 {
@@ -190,14 +193,13 @@ impl StatusInfo {
             .get("languages")
             .and_then(Value::as_object)
             .map(|m| {
-                let mut items: Vec<_> = m
-                    .iter()
+                // 顺序由后端决定（常用语言在前），这里不能再排序，
+                // 否则中文/English/日本語 会被排到字母表的后面去。
+                m.iter()
                     .map(|(code, label)| {
                         (code.clone(), label.as_str().unwrap_or(code).to_string())
                     })
-                    .collect();
-                items.sort_by(|a, b| a.0.cmp(&b.0));
-                items
+                    .collect()
             })
             .unwrap_or_else(|| parse_lang("languages"));
         let engines = v
@@ -305,8 +307,6 @@ pub struct Center {
     pub error: Option<String>,
     pub last_refresh: Option<Instant>,
     pub form: NewJobForm,
-    /// 任务中心发起翻译时使用的目标语言；工具栏可覆盖单个任务的选择。
-    pub target_lang: String,
     pub show_new: bool,
     pub creating: bool,
     create_total: usize,
@@ -369,7 +369,6 @@ impl Center {
             error: None,
             last_refresh: None,
             form: NewJobForm::default(),
-            target_lang: "zh".to_string(),
             show_new: false,
             creating: false,
             create_total: 0,
@@ -477,10 +476,13 @@ impl Center {
         if self.action_job.is_some() {
             return false;
         }
+        // 删除是唯一的 DELETE；显式写出来，免得以后有人照着 POST 分支
+        // 往里加动作时把方法用错。
         let path = match action {
             "cancel" => format!("/api/jobs/{job_id}/cancel"),
             "resume" => format!("/api/jobs/{job_id}/resume"),
             "retry" => format!("/api/jobs/{job_id}/resume"),
+            "delete" => format!("/api/jobs/{job_id}"),
             _ => return false,
         };
         self.action_job = Some(job_id.to_string());
@@ -489,7 +491,12 @@ impl Center {
         let id = job_id.to_string();
         let act = action.to_string();
         std::thread::spawn(move || {
-            let result = http::post_json(&ep, &path, "{}", TIMEOUT)
+            let resp = if act == "delete" {
+                http::delete(&ep, &path, TIMEOUT)
+            } else {
+                http::post_json(&ep, &path, "{}", TIMEOUT)
+            };
+            let result = resp
                 .map_err(|e| format!("请求失败：{e}"))
                 .and_then(|r| {
                     if r.is_ok() {
@@ -713,6 +720,18 @@ pub fn api_error(resp: &http::Response) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn language_order_follows_backend() {
+        // 后端按「常用语言在前」给顺序，客户端不能自作主张排序。
+        let v = Value::parse(
+            r#"{"languages":{"zh":"中文","en":"English","ja":"日本語","ru":"Русский"}}"#,
+        )
+        .unwrap();
+        let st = StatusInfo::from_json(&v);
+        let codes: Vec<&str> = st.languages.iter().map(|(c, _)| c.as_str()).collect();
+        assert_eq!(codes, ["zh", "en", "ja", "ru"]);
+    }
 
     #[test]
     fn parses_full_and_partial_job_summaries() {

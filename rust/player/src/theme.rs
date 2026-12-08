@@ -31,7 +31,7 @@ pub const TEXT: Color32 = Color32::from_rgb(230, 233, 239);
 /// 次要文字（时间码、提示）
 pub const TEXT_DIM: Color32 = Color32::from_rgb(152, 160, 174);
 /// 更淡的（禁用、占位）
-pub const TEXT_FAINT: Color32 = Color32::from_rgb(110, 118, 130);
+pub const TEXT_FAINT: Color32 = Color32::from_rgb(136, 144, 156);
 /// 强调色：进度、当前行、主按钮
 pub const ACCENT: Color32 = Color32::from_rgb(76, 154, 255);
 /// 强调色的暗调（按下态、当前行底色）
@@ -57,6 +57,33 @@ pub const RAIL: Color32 = Color32::from_rgb(38, 43, 52);
 pub const TICK: Color32 = Color32::from_rgb(64, 71, 84);
 /// 未播到的字幕区间块：比轨道亮一档，铺在轨道上才看得见
 pub const RAIL_LIGHT: Color32 = Color32::from_rgb(58, 65, 78);
+/// 时间轴波形带里的峰值柱：比轨道亮、比正文暗，看一眼有形状但不抢字幕块
+pub const WAVE: Color32 = Color32::from_rgb(140, 152, 172);
+/// 时间轴上的字幕块：半透明，底下的波形才透得出来（实心色会把波形整段盖掉）
+/// 注意 egui 用的是预乘 alpha，三个通道已经按 alpha 缩过了。
+pub const BLOCK: Color32 = Color32::from_rgba_premultiplied(46, 52, 62, 150);
+/// 悬停 / 正在拖的块
+pub const BLOCK_HOT: Color32 = Color32::from_rgba_premultiplied(34, 69, 115, 115);
+/// 点选过的块（比悬停淡一档）
+pub const BLOCK_SEL: Color32 = Color32::from_rgba_premultiplied(28, 57, 95, 95);
+
+// ---------------------------------------------------------------- 圆角与间距
+//
+// 圆角以前散在 ui.rs 里，从 1 到 10 共九种取值，观感上就是"卡片、按钮、
+// 胶囊各圆各的"。这里收敛成四档语义：窗口 / 卡片（含胶囊）/ 控件 / 小标记。
+
+/// 窗口、浮层
+pub const R_WIN: u8 = 10;
+/// 卡片、胶囊标签
+pub const R_CARD: u8 = 8;
+/// 按钮、输入框、滑杆
+pub const R_CTRL: u8 = 6;
+/// 小标记、进度块这类几像素的东西
+pub const R_TINY: u8 = 2;
+
+/// 4px 栅格：常用间距只用这两个值，别再散着写 5/7/9/11
+pub const SP2: f32 = 8.0;
+pub const SP3: f32 = 12.0;
 
 // ---------------------------------------------------------------- 安装
 
@@ -84,8 +111,8 @@ fn visuals() -> Visuals {
     v.extreme_bg_color = BG;          // 输入框、滑杆槽的底
     v.faint_bg_color = ROW_ZEBRA;     // 斑马纹 / 表头
     v.window_stroke = Stroke::new(1.0, BORDER);
-    v.window_corner_radius = CornerRadius::same(10);
-    v.menu_corner_radius = CornerRadius::same(8);
+    v.window_corner_radius = CornerRadius::same(R_WIN);
+    v.menu_corner_radius = CornerRadius::same(R_CARD);
     v.selection.bg_fill = ACCENT.gamma_multiply(0.35);
     v.selection.stroke = Stroke::new(1.0, TEXT);
     v.hyperlink_color = ACCENT;
@@ -100,46 +127,51 @@ fn visuals() -> Visuals {
     w.noninteractive.weak_bg_fill = PANEL;
     w.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
     w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_DIM);
-    w.noninteractive.corner_radius = CornerRadius::same(6);
+    w.noninteractive.corner_radius = CornerRadius::same(R_CTRL);
 
     w.inactive.bg_fill = SURFACE;
     w.inactive.weak_bg_fill = SURFACE;
     w.inactive.bg_stroke = Stroke::new(1.0, BORDER);
     w.inactive.fg_stroke = Stroke::new(1.0, TEXT);
-    w.inactive.corner_radius = CornerRadius::same(6);
+    w.inactive.corner_radius = CornerRadius::same(R_CTRL);
 
     w.hovered.bg_fill = SURFACE_HI;
     w.hovered.weak_bg_fill = SURFACE_HI;
     w.hovered.bg_stroke = Stroke::new(1.0, ACCENT.gamma_multiply(0.7));
     w.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-    w.hovered.corner_radius = CornerRadius::same(6);
+    w.hovered.corner_radius = CornerRadius::same(R_CTRL);
 
     w.active.bg_fill = ACCENT_DEEP;
     w.active.weak_bg_fill = ACCENT_DEEP;
     w.active.bg_stroke = Stroke::new(1.0, ACCENT);
     w.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-    w.active.corner_radius = CornerRadius::same(6);
+    w.active.corner_radius = CornerRadius::same(R_CTRL);
 
     w.open.bg_fill = SURFACE_HI;
     w.open.weak_bg_fill = SURFACE_HI;
     w.open.bg_stroke = Stroke::new(1.0, BORDER);
     w.open.fg_stroke = Stroke::new(1.0, TEXT);
-    w.open.corner_radius = CornerRadius::same(6);
+    w.open.corner_radius = CornerRadius::same(R_CTRL);
 
     v
 }
 
 fn spacing() -> egui::Spacing {
     let mut s = egui::Spacing::default();
-    s.item_spacing = egui::vec2(8.0, 6.0);
+    s.item_spacing = egui::vec2(SP2, 6.0);
     s.button_padding = egui::vec2(10.0, 5.0);
     s.interact_size = egui::vec2(28.0, 26.0);
     s.slider_width = 110.0;
     s.combo_width = 72.0;
     s.text_edit_width = 180.0;
-    s.window_margin = egui::Margin::same(12);
+    s.window_margin = egui::Margin::same(SP3 as i8);
     s.menu_margin = egui::Margin::same(6);
     s.indent = 18.0;
+    // 悬停提示的宽度上限。默认 480，长提示会拉成一条横贯屏幕的长条：
+    // 字幕表贴着窗口右缘，提示一旦往左展开就会越出侧栏、落到画面区上
+    // ——那块是 mpv 的原生子窗口，会把提示盖掉半截，看着像"被列表吃掉"。
+    // 收到 220 之后提示自己换行，展开也留在侧栏里。
+    s.tooltip_width = 220.0;
     // 滚动条细一点、悬浮在内容上，不占表格宽度
     s.scroll = egui::style::ScrollStyle {
         bar_width: 8.0,
@@ -176,7 +208,7 @@ pub fn chip(ui: &mut egui::Ui, text: impl Into<String>, fg: Color32, bg: Color32
     let (rect, resp) = ui.allocate_exact_size(galley.size() + pad * 2.0, egui::Sense::hover());
     if ui.is_rect_visible(rect) {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(9), bg);
+            .rect_filled(rect, CornerRadius::same(R_CARD), bg);
         ui.painter()
             .galley(rect.min + pad, galley, fg);
     }
@@ -192,7 +224,7 @@ pub fn ghost_button(text: impl Into<String>) -> egui::Button<'static> {
     )
     .fill(Color32::TRANSPARENT)
     .stroke(Stroke::new(1.0, BORDER))
-    .corner_radius(CornerRadius::same(6))
+    .corner_radius(CornerRadius::same(R_CTRL))
 }
 
 /// 主按钮：强调色实心（播放 / 新建转录）
@@ -205,10 +237,14 @@ pub fn primary_button(text: impl Into<String>) -> egui::Button<'static> {
     )
     .fill(ACCENT_DEEP)
     .stroke(Stroke::new(1.0, ACCENT))
-    .corner_radius(CornerRadius::same(6))
+    .corner_radius(CornerRadius::same(R_CTRL))
 }
 
 /// 选中的顶栏切换项（字幕表 / 列表 / 样式）：亮底 + 强调字色
+///
+/// 顶栏的常驻切换项已经收进设置抽屉，只剩主题测试在用；
+/// 留着是因为抽屉里以后还要类似的开关，删了再抄回来没意义。
+#[allow(dead_code)]
 pub fn toggle_label(ui: &mut egui::Ui, on: bool, text: &str) -> egui::Response {
     let text = RichText::new(text)
         .size(12.0)
@@ -220,7 +256,7 @@ pub fn toggle_label(ui: &mut egui::Ui, on: bool, text: &str) -> egui::Response {
         } else {
             Stroke::new(1.0, Color32::TRANSPARENT)
         })
-        .corner_radius(CornerRadius::same(6));
+        .corner_radius(CornerRadius::same(R_CTRL));
     ui.add(btn)
 }
 
@@ -255,7 +291,7 @@ pub fn card() -> egui::Frame {
     egui::Frame::new()
         .fill(SURFACE)
         .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(R_CARD))
         .inner_margin(egui::Margin::symmetric(10, 8))
 }
 
@@ -276,7 +312,7 @@ mod tests {
         assert_eq!(s.visuals.widgets.inactive.bg_fill, SURFACE);
         assert_eq!(s.visuals.widgets.hovered.bg_fill, SURFACE_HI);
         assert_eq!(s.visuals.widgets.active.bg_fill, ACCENT_DEEP);
-        assert_eq!(s.visuals.window_corner_radius, CornerRadius::same(10));
+        assert_eq!(s.visuals.window_corner_radius, CornerRadius::same(R_WIN));
         assert!(s.visuals.slider_trailing_fill, "滑杆得把已播部分填上色");
         assert_eq!(s.spacing.item_spacing, egui::vec2(8.0, 6.0));
         assert_eq!(s.spacing.button_padding, egui::vec2(10.0, 5.0));

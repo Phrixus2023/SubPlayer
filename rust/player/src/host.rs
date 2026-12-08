@@ -29,6 +29,17 @@ const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
 
 const WM_DESTROY: u32 = 0x0002;
 const WM_NCCREATE: u32 = 0x0081;
+/// 键盘消息：转给主窗口，见 wndproc 里的注释
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_KEYUP: u32 = 0x0101;
+const WM_SYSKEYDOWN: u32 = 0x0104;
+const WM_SYSKEYUP: u32 = 0x0105;
+/// 光标要来了：DefWindowProc 默认会把类光标塞上去
+const WM_SETCURSOR: u32 = 0x0020;
+/// 客户区（WM_SETCURSOR 的 lparam 低 16 位）
+const HTCLIENT: u32 = 1;
+/// 标准箭头光标（MAKEINTRESOURCE(32512)）
+const IDC_ARROW: u32 = 32512;
 
 const SW_HIDE: i32 = 0;
 /// 显示但不激活：别每帧把键盘焦点从 egui 那儿抢回来
@@ -52,6 +63,30 @@ extern "system" fn container_wndproc(
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_DESTROY => {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            // 画面窗口在自己的光标上从来不需要别的形状：鼠标从字幕表那条
+            // 「双箭头」拖边滑进画面时，必须马上恢复箭头。否则 egui 那边还在
+            // 认为指针停在拖边上（子窗口把鼠标消息吞了，它收不到移动事件），
+            // 光标就一直挂着双箭头。这里直接钉死箭头，最省事也最可靠。
+            WM_SETCURSOR => {
+                // lparam 低 16 位是命中测试码
+                if (lparam as u32) & 0xFFFF == HTCLIENT {
+                    SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_ARROW as *const u16));
+                    1
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
+            // 键盘消息原样转给主窗口。画面是个子窗口，焦点落在它上面时
+            // 消息不进主窗口的 wndproc，winit 就收不到——表现就是全屏里
+            // 按 F / Esc 没反应（全屏时界面按钮又都藏起来了，人只能干着急）。
+            // mpv 本身不靠这个窗口收键（快捷键走 input section），转发不会抢它什么。
+            WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
+                let parent = GetParent(hwnd);
+                if !parent.is_null() {
+                    PostMessageW(parent, msg, wparam, lparam);
+                }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -89,6 +124,10 @@ extern "system" {
     fn DestroyWindow(hwnd: HWND) -> bool;
     fn ShowWindow(hwnd: HWND, nCmdShow: i32) -> i32;
     fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
+    fn LoadCursorW(hinstance: HINSTANCE, name: *const u16) -> HCURSOR;
+    fn SetCursor(cursor: HCURSOR) -> HCURSOR;
+    fn GetParent(hwnd: HWND) -> HWND;
+    fn PostMessageW(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool;
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -155,7 +194,7 @@ impl VideoHost {
                 cbWndExtra: 0,
                 hInstance: hinstance,
                 hIcon: std::ptr::null_mut(),
-                hCursor: std::ptr::null_mut(),
+                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW as *const u16),
                 // 背景刷 null = 不擦背景，省一次重绘
                 hbrBackground: std::ptr::null_mut(),
                 lpszMenuName: std::ptr::null(),

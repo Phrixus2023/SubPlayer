@@ -7,12 +7,15 @@
 //!   （`GetAsyncKeyState` + 光标位置），自己判「双击、而且落点在字幕带里」。
 //! - **命中之后**才把无边框小窗口摆到字幕带上：译文在上、原文在下，
 //!   回车完成、Esc 还原、点别处收工。没有标题栏、边框、按钮。
+//!   底板**只包住文字本身**（宽度按 GDI 实测的字宽收紧），不是铺满整条字幕带，
+//!   底色贴到近黑，看起来就是「这句字幕变成可编辑」，不是在字幕上盖了一块板。
 //!
 //! 两条走过的弯路，别再回头：
 //!
-//! 1. 「分层窗口（`WS_EX_LAYERED`）+ alpha=1」的隐形叠层：本机
-//!    `GWL_EXSTYLE` 写了读回 0，分层不成立，窗口就按不透明画，
-//!    正好把画面里的字幕整条糊掉——用户看到的就是「字幕没了」。
+//! 1. 「让编辑层透明」：两种结构都试过，本机都不成立——主窗口的子窗口设不上
+//!    `WS_EX_LAYERED`（EX 写完读回 0）；改成 owner 浮窗后，浮窗本身能设上，
+//!    但里面的 EDIT 子控件照样设不上（实测日志 `before=0 after32=0 after64=0`）。
+//!    所以别再做透明：底板只能收窄到文字 + 用纯黑贴近 ASS 描边（见 `sync`）。
 //! 2. 「在 mpv 的画面窗口上挂窗口过程」判双击：那个过程跑在 **mpv 的线程**上，
 //!    而这里的命令队列、字幕带矩形都是 `thread_local`，在那边全是空的；
 //!    转发时拿不到原过程，只能退到 `DefWindowProcW`，mpv 的窗口消息
@@ -65,10 +68,25 @@ const VK_ESCAPE: usize = 0x1B;
 const VK_LBUTTON: i32 = 0x01;
 
 const GWLP_WNDPROC: i32 = -4;
+/// 「拆分」按钮用：把所属的原文输入框存在按钮自己的那格里
+const GWLP_USERDATA: i32 = -21;
 const GA_ROOT: u32 = 2;
 const SW_HIDE: i32 = 0;
 const SW_SHOWNA: i32 = 8;
 const HWND_TOP: HWND = null_mut();
+
+/// 「拆分」按钮的窗口尺寸。按钮已不再显示（拆句搬到时间轴右键菜单），
+/// 窗口仍创建以保证 `split_proc` 与 `EditorCommand::Split` 这条通道还在。
+const SPLIT_BTN_W: i32 = 56;
+const SPLIT_BTN_H: i32 = 22;
+
+const WM_PAINT: u32 = 0x000F;
+const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONUP: u32 = 0x0202;
+const BTN_BG: (u8, u8, u8) = (33, 38, 48);
+const BTN_BG_HOT: (u8, u8, u8) = (46, 53, 66);
+const BTN_BORDER: (u8, u8, u8) = (60, 68, 82);
+const BTN_TEXT: (u8, u8, u8) = (230, 233, 239);
 
 /// 容器窗口的自留字段（`cbWndExtra` 里那几格）。
 ///
@@ -80,8 +98,10 @@ const SLOT_QUIET: i32 = std::mem::size_of::<isize>() as i32;
 const SLOT_BRUSH: i32 = 2 * std::mem::size_of::<isize>() as i32;
 const WND_EXTRA: usize = 3 * std::mem::size_of::<isize>();
 
-/// 输入框背景：比画面暗一档，白字压得住任何画面
-const FIELD_BG: (u8, u8, u8) = (18, 20, 26);
+/// 底板 / 输入框的底色。
+///
+/// 取纯黑：和 ASS 的白字黑边同色，看着像字幕自带的描边，不像另盖的一块板。
+const FIELD_BG: (u8, u8, u8) = (0, 0, 0);
 
 const ID_TRANSLATION: i32 = 101;
 const ID_SOURCE: i32 = 102;
@@ -102,6 +122,8 @@ pub enum EditorCommand {
     Finish,
     /// Esc：把这一句恢复成进来时的样子
     Cancel,
+    /// 点了「拆分」：把这一句从中间切成两半（两半都保留原文，等人工改）
+    Split,
 }
 
 /// 一次左键按下该怎么解读
@@ -118,6 +140,7 @@ pub enum ClickOutcome {
 type SharedCommands = Rc<RefCell<Vec<EditorCommand>>>;
 
 #[repr(C)]
+#[derive(Default, Clone, Copy)]
 struct RECT {
     left: i32,
     top: i32,
@@ -125,10 +148,30 @@ struct RECT {
     bottom: i32,
 }
 
+/// 「拆分」按钮自己画的缓冲（`BeginPaint` 的输出结构）
+#[repr(C)]
+#[derive(Default)]
+struct PAINTSTRUCT {
+    hdc: HDC,
+    erase: i32,
+    paint: RECT,
+    restore: i32,
+    inc_update: i32,
+    reserved: [u8; 32],
+}
+
 #[repr(C)]
 struct POINT {
     x: i32,
     y: i32,
+}
+
+/// GDI 量文字宽度用（`GetTextExtentPoint32W` 的输出）
+#[repr(C)]
+#[derive(Default)]
+struct SIZE {
+    cx: i32,
+    cy: i32,
 }
 
 /// 只用来量行高，字段名按 GDI 的 TEXTMETRICW 顺序排（大小必须一样，
@@ -230,6 +273,7 @@ extern "system" {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetTickCount() -> u32;
+    fn GetLastError() -> u32;
 }
 
 #[link(name = "gdi32")]
@@ -238,6 +282,7 @@ extern "system" {
     fn DeleteDC(hdc: HDC) -> bool;
     fn SelectObject(hdc: HDC, obj: *mut c_void) -> *mut c_void;
     fn GetTextMetricsW(hdc: HDC, tm: *mut TEXTMETRICW) -> bool;
+    fn GetTextExtentPoint32W(hdc: HDC, s: *const u16, len: i32, size: *mut SIZE) -> bool;
     fn CreateSolidBrush(color: u32) -> HBRUSH;
     fn SetBkMode(hdc: HDC, mode: i32) -> i32;
     fn SetBkColor(hdc: HDC, color: u32) -> u32;
@@ -260,6 +305,27 @@ extern "system" {
     ) -> HFONT;
     fn DeleteObject(obj: *mut c_void) -> bool;
     fn FillRect(hdc: HDC, rect: *const RECT, brush: HBRUSH) -> i32;
+    fn RoundRect(hdc: HDC, l: i32, t: i32, r: i32, b: i32, ew: i32, eh: i32) -> bool;
+    fn CreatePen(style: i32, width: i32, color: u32) -> *mut c_void;
+    fn CreateCompatibleBitmap(hdc: HDC, w: i32, h: i32) -> *mut c_void;
+    fn BitBlt(
+        hdc: HDC,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        src: HDC,
+        sx: i32,
+        sy: i32,
+        rop: u32,
+    ) -> bool;
+    fn BeginPaint(hwnd: HWND, ps: *mut PAINTSTRUCT) -> HDC;
+    fn EndPaint(hwnd: HWND, ps: *const PAINTSTRUCT) -> bool;
+    fn InvalidateRect(hwnd: HWND, rect: *const RECT, erase: bool) -> bool;
+    fn SetCapture(hwnd: HWND) -> HWND;
+    fn ReleaseCapture() -> bool;
+    fn GetCapture() -> HWND;
+    fn TextOutW(hdc: HDC, x: i32, y: i32, s: *const u16, len: i32) -> bool;
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -269,6 +335,8 @@ fn wide(text: &str) -> Vec<u16> {
 fn rgb((r, g, b): (u8, u8, u8)) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
+
+// 真透明的代码已经全部去掉：两种窗口结构都实测失败，结论写在模块文档第 1 条。
 
 // ---- 光标坐标：画面右键菜单也要用 ----
 //
@@ -379,6 +447,99 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
     }
     CallWindowProcW(prev, hwnd, msg, wp, lp)
+}
+
+/// 画「拆分」按钮那张小卡片（双缓冲，免得一按就闪）。
+unsafe fn paint_split_button(hwnd: HWND, hdc: HDC) {
+    let mut rc = RECT::default();
+    if !GetClientRect(hwnd, &mut rc) {
+        return;
+    }
+    let (w, h) = (rc.right, rc.bottom);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let mem = CreateCompatibleDC(hdc);
+    let bmp = CreateCompatibleBitmap(hdc, w, h);
+    let old = SelectObject(mem, bmp);
+
+    // 按着鼠标时底色亮一点，给一点「按下去」的反馈
+    let bg = if GetCapture() == hwnd { BTN_BG_HOT } else { BTN_BG };
+    let br = CreateSolidBrush(rgb(bg));
+    let old_b = SelectObject(mem, br);
+    let pen = CreatePen(0, 1, rgb(BTN_BORDER));
+    let old_p = SelectObject(mem, pen);
+    RoundRect(mem, 0, 0, w, h, 8, 8);
+    SelectObject(mem, old_p);
+    DeleteObject(pen);
+    SelectObject(mem, old_b);
+    DeleteObject(br);
+
+    let face = wide("Microsoft YaHei UI");
+    let font = CreateFontW(-14, 0, 0, 0, FONT_REGULAR, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+    let old_f = SelectObject(mem, font);
+    SetBkMode(mem, 1); // TRANSPARENT
+    SetTextColor(mem, rgb(BTN_TEXT));
+    let label = wide("拆分");
+    let mut size = SIZE::default();
+    GetTextExtentPoint32W(mem, label.as_ptr(), 2, &mut size);
+    TextOutW(
+        mem,
+        (w - size.cx) / 2,
+        (h - size.cy) / 2,
+        label.as_ptr(),
+        2,
+    );
+    SelectObject(mem, old_f);
+    DeleteObject(font);
+
+    BitBlt(hdc, 0, 0, w, h, mem, 0, 0, 0x00CC_0020);
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
+/// 「拆分」按钮的窗口过程：左键抬起就发一条拆分命令。
+///
+/// 特意**不**把按下交给 DefWindowProc：那样按钮会抢走焦点，编辑层一失焦
+/// 就被判成「点了别处」直接收工、按钮也随之消失——点了等于没点。
+/// 这里既不换焦点也不激活，只发命令，然后把焦点送还原文输入框。
+unsafe extern "system" fn split_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            paint_split_button(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_LBUTTONDOWN => {
+            SetCapture(hwnd);
+            let _ = InvalidateRect(hwnd, null(), false);
+            0
+        }
+        WM_LBUTTONUP => {
+            if GetCapture() == hwnd {
+                ReleaseCapture();
+            }
+            let _ = InvalidateRect(hwnd, null(), false);
+            // 按住拖到外面再松手算放弃：只认落点还在按钮里的
+            let x = (lp & 0xffff) as i16 as i32;
+            let y = ((lp >> 16) & 0xffff) as i16 as i32;
+            let mut rc = RECT::default();
+            if GetClientRect(hwnd, &mut rc) && x >= 0 && y >= 0 && x < rc.right && y < rc.bottom {
+                let source = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
+                push_command(EditorCommand::Split);
+                // 拆完接着改前半段：焦点送回原文框
+                if !source.is_null() {
+                    SetFocus(source);
+                }
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
 }
 
 /// 编辑框容器的窗口过程：自己擦背景、转发文字变化，其余交给系统。
@@ -513,6 +674,28 @@ fn line_height(font_px: i32, ratio: f64) -> i32 {
     ((font_px.max(8) as f64) * ratio).round().max(10.0) as i32
 }
 
+/// 一行字有多宽（物理像素，按当前 HFONT 实测）
+unsafe fn text_width(font: HFONT, s: &str) -> i32 {
+    if font.is_null() || s.is_empty() {
+        return 0;
+    }
+    let dc = CreateCompatibleDC(null_mut());
+    if dc.is_null() {
+        return 0;
+    }
+    let old = SelectObject(dc, font as *mut c_void);
+    let w = wide(s);
+    let mut size = SIZE { cx: 0, cy: 0 };
+    let ok = GetTextExtentPoint32W(dc, w.as_ptr(), (w.len() - 1) as i32, &mut size);
+    SelectObject(dc, old);
+    let _ = DeleteDC(dc);
+    if ok {
+        size.cx.max(0)
+    } else {
+        0
+    }
+}
+
 /// 底板比文字块上下各多留一点，用来盖住描边和投影
 const PLATE_PAD: i32 = 6;
 
@@ -561,6 +744,8 @@ pub struct CaptionEditor {
     hwnd: HWND,
     source: HWND,
     translation: HWND,
+    /// 「拆分」按钮（主窗口的子窗口，跟着底板走；编辑时才显示）
+    split_btn: HWND,
     brush: HBRUSH,
     /// 抑制 EN_CHANGE 回环的小旗子。**必须由这里持有**（不然就是悬空指针，
     /// 详见 `new()` 里的说明）。字段本身只在 wndproc 里通过裸指针读写，
@@ -614,6 +799,11 @@ impl CaptionEditor {
             };
             RegisterClassExW(&wc);
             let quiet = Rc::new(Cell::new(false));
+            // 真透明试过两种结构，本机都不成立：① 主窗口的子窗口设不上
+            // `WS_EX_LAYERED`（EX 写完读回 0）；② 改成 owner 浮窗后，浮窗本身能设，
+            // 但里面的 EDIT 子控件照样设不上（EX 读回 0，实测日志见模块文档）。
+            // 所以不做透明，改成把底板收紧到文字本身（见 sync），
+            // 再用纯黑贴近 ASS 描边，视觉上就是「这一句就地可编辑」。
             let hwnd = CreateWindowExW(
                 0,
                 class.as_ptr(),
@@ -629,6 +819,7 @@ impl CaptionEditor {
                 null(),
             );
             if hwnd.is_null() {
+                eprintln!("画面字幕层创建失败：CreateWindowExW 返回空（err={}）", GetLastError());
                 return None;
             }
             SetWindowLongPtrW(hwnd, SLOT_ROW, 0);
@@ -658,6 +849,43 @@ impl CaptionEditor {
                 let _ = DestroyWindow(hwnd);
                 return None;
             }
+            // 「拆分」按钮：主窗口的子窗口，自己画（parent 就是主窗口，
+            // 所以能摆到底板外面——它不能被底板裁掉）。
+            let btn_class = wide("SubtransSplitBtn");
+            let btn_wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: 0,
+                lpfnWndProc: Some(split_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: instance,
+                hIcon: null_mut(),
+                hCursor: null_mut(),
+                hbrBackground: null_mut(),
+                lpszMenuName: null(),
+                lpszClassName: btn_class.as_ptr(),
+                hIconSm: null_mut(),
+            };
+            RegisterClassExW(&btn_wc);
+            let split_btn = CreateWindowExW(
+                0,
+                btn_class.as_ptr(),
+                wide("").as_ptr(),
+                WS_CHILD,
+                0,
+                0,
+                SPLIT_BTN_W,
+                SPLIT_BTN_H,
+                parent,
+                null_mut(),
+                instance,
+                null(),
+            );
+            if !split_btn.is_null() {
+                // 存下原文框：点完拆分要把焦点送回去
+                SetWindowLongPtrW(split_btn, GWLP_USERDATA, source as isize);
+                ShowWindow(split_btn, SW_HIDE);
+            }
             let face = wide("Microsoft YaHei UI");
             let font_main =
                 CreateFontW(-24, 0, 0, 0, FONT_BOLD, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
@@ -674,6 +902,7 @@ impl CaptionEditor {
                 hwnd,
                 source,
                 translation,
+                split_btn,
                 brush,
                 _quiet: quiet,
                 font_main,
@@ -775,10 +1004,11 @@ impl CaptionEditor {
         let text_bottom = video.y + video.h - style.margin_v;
         let block_h = style.height(font);
         let text_top = text_bottom - block_h;
-        let w = (video.w - style.margin_lr * 2).max(160);
-        let plate_x = video.x + (video.w - w) / 2;
+        // 双击命中区按 ASS 的排版宽度算（宽一点好点中），和真正贴上去的底板分开
+        let band_w = (video.w - style.margin_lr * 2).max(160);
+        let band_x = video.x + (video.w - band_w) / 2;
         // 底板只是背景：上下各留 PLATE_PAD 盖住描边，**不改文字位置**
-        self.band = (plate_x, text_top - PLATE_PAD, w, block_h + PLATE_PAD * 2);
+        self.band = (band_x, text_top - PLATE_PAD, band_w, block_h + PLATE_PAD * 2);
         self.editing = editing;
 
         // 双击判定跑在本帧的带子矩形上，所以放在算完之后
@@ -790,6 +1020,9 @@ impl CaptionEditor {
                     ShowWindow(self.source, SW_HIDE);
                     ShowWindow(self.translation, SW_HIDE);
                     ShowWindow(self.hwnd, SW_HIDE);
+                    if !self.split_btn.is_null() {
+                        ShowWindow(self.split_btn, SW_HIDE);
+                    }
                     // 退出编辑：把焦点还给主窗口，别让最后一次输入丢掉
                     SetFocus(self.parent);
                     self.shown_editing = false;
@@ -799,11 +1032,46 @@ impl CaptionEditor {
                 return;
             }
 
-            let plate = self.band;
+            // 字体先就位：下面量文字宽度要用它
+            self.ensure_fonts(font, style.main_px, style.sub_px);
+
+            // 底板只包住文字本身。以前铺满整条字幕带，等于在字幕上盖了一块板；
+            // 现在按实测文字宽度收紧，看着就是「字幕就地变成可编辑」。
+            let pad_x = PLATE_PAD * 2;
+            let text_w = match row {
+                Some((_, r)) => text_width(
+                    if two { self.font_sub } else { self.font_main },
+                    &r.text,
+                )
+                .max(if two {
+                    text_width(self.font_main, &r.translation)
+                } else {
+                    0
+                }),
+                None => 0,
+            };
+            let plate_w = if text_w > 0 {
+                (text_w + pad_x * 2).clamp(160, band_w)
+            } else {
+                band_w
+            };
+            let plate = (
+                video.x + (video.w - plate_w) / 2,
+                text_top - PLATE_PAD,
+                plate_w,
+                block_h + PLATE_PAD * 2,
+            );
             MoveWindow(self.hwnd, plate.0, plate.1, plate.2, plate.3, true);
             // 压在画面窗口之上，但不抢激活
             SetWindowPos(self.hwnd, HWND_TOP, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
             ShowWindow(self.hwnd, SW_SHOWNA);
+
+            // 「拆分」按钮已经取消：拆句改由时间轴上右键「拆分这一句」完成
+            // （拆的是指针所在的那一块，跟画面里正在编辑哪一句无关，更符合
+            // 校对时的操作顺序）。按钮窗口仍保留但永不显示，随编辑器一起销毁。
+            if !self.split_btn.is_null() {
+                ShowWindow(self.split_btn, SW_HIDE);
+            }
 
             // 输入框是**底板自己的子窗口**，坐标必须按底板的客户区算。
             //
@@ -818,8 +1086,7 @@ impl CaptionEditor {
                 MoveWindow(self.translation, 0, PLATE_PAD, plate.2, line_main, true);
             }
 
-            // 只有字号/字体真的变了才重建 HFONT，别每帧刷一遍 GDI 对象
-            self.ensure_fonts(font, style.main_px, style.sub_px);
+            // 字体已经在上面就位过（量宽度需要它）
             SendMessageW(self.translation, 0x0030, self.font_main as WPARAM, 1);
             // 没有译文时原文走的是 Main 样式（见 layout_segment），字也跟着大一号
             let src_font = if two { self.font_sub } else { self.font_main };
@@ -900,12 +1167,14 @@ impl CaptionEditor {
     }
 
     /// 整个都不该出现时（切出方案 2、没有字幕表）调这里。
-    pub fn set_visible(&mut self, visible: bool) {
-        unsafe {
+    pub fn set_visible(&mut self, visible: bool) {        unsafe {
             if !visible {
                 ShowWindow(self.source, SW_HIDE);
                 ShowWindow(self.translation, SW_HIDE);
                 ShowWindow(self.hwnd, SW_HIDE);
+                if !self.split_btn.is_null() {
+                    ShowWindow(self.split_btn, SW_HIDE);
+                }
                 self.shown_editing = false;
                 self.shown_row = None;
                 self.focus_seen = false;
@@ -943,6 +1212,9 @@ impl CaptionEditor {
 impl Drop for CaptionEditor {
     fn drop(&mut self) {
         unsafe {
+            if !self.split_btn.is_null() {
+                let _ = DestroyWindow(self.split_btn);
+            }
             let _ = DestroyWindow(self.hwnd);
             let _ = DeleteObject(self.font_main as *mut c_void);
             let _ = DeleteObject(self.font_sub as *mut c_void);
@@ -981,7 +1253,8 @@ mod tests {
             0,
             wide("STATIC").as_ptr(),
             wide("test").as_ptr(),
-            0,
+            // 带 WS_VISIBLE：分层样式只在可见窗口的子窗口上才认（测试里得模拟真窗口）
+            0x1000_0000,
             0,
             0,
             400,
@@ -1016,6 +1289,32 @@ mod tests {
             end: 3.0,
             text: "测试原文".into(),
             translation: "测试译文".into(),
+        }
+    }
+
+    /// 底板按文字宽度收紧，不铺满整条字幕带——盖住的面积越小越像「就地编辑」。
+    #[test]
+    fn plate_is_narrower_than_the_band() {
+        unsafe {
+            let parent = fake_parent();
+            let commands = Rc::new(RefCell::new(Vec::new()));
+            let mut editor = CaptionEditor::new(parent, commands).expect("画面字幕层创建失败");
+            let (rect, style) = video_and_style();
+            let row = seg_row();
+            editor.sync(rect, style, "Microsoft YaHei UI", Some((0, &row)), true, true);
+
+            let mut pr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            assert!(GetWindowRect(editor.hwnd, &mut pr));
+            let w = pr.right - pr.left;
+            assert!(
+                w < editor.band.2,
+                "底板宽度 {w} 不该等于整条字幕带 {}",
+                editor.band.2
+            );
+            assert!(w >= 160, "底板宽度 {w} 连一行字都装不下");
+
+            editor.sync(rect, style, "Microsoft YaHei UI", Some((0, &row)), true, false);
+            let _ = DestroyWindow(parent);
         }
     }
 

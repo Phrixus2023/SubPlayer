@@ -37,6 +37,15 @@ impl Kind {
         }
     }
 
+    /// 后端模型库里的 `kind` 字段
+    pub fn from_field(s: &str) -> Kind {
+        if s == "mt" {
+            Kind::Mt
+        } else {
+            Kind::Asr
+        }
+    }
+
     /// 提示语里用：这次切换影响的是哪一步
     pub fn stage(self) -> &'static str {
         match self {
@@ -81,6 +90,55 @@ impl Choice {
 /// 播放器**不自己判断硬件**——`/api/models` 和 `/api/status` 里就带着后端算好的
 /// 档位，这里只负责解析和上色。`label`/`reason` 是后端给的中文原文，
 /// 两端（识别、翻译）共用一套话术，不会这边说「装得下」那边说「装不下」。
+/// 本机硬件快照（后端 `probe()` 的原文，只用来显示，不参与推理决策）
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Hw {
+    pub gpu: String,
+    /// 显存 MB；0 = 没有可用 NVIDIA 显卡
+    pub vram_mb: i64,
+    pub ram_mb: i64,
+    pub cores: i64,
+    pub cpu: String,
+}
+
+impl Hw {
+    fn from_json(v: &Value) -> Hw {
+        let num = |k: &str| v.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0) as i64;
+        Hw {
+            gpu: v.get("gpu").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            vram_mb: num("vram_mb"),
+            ram_mb: num("ram_mb"),
+            cores: num("cores"),
+            cpu: v.get("cpu").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        }
+    }
+}
+
+/// 一个侧车实际的启动参数（后端按档位算出来的，界面只显示）
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Stage {
+    /// "cuda" 或 "cpu"
+    pub device: String,
+    /// 上显卡的层数；0 = 全 CPU
+    pub ngl: i64,
+    pub threads: i64,
+}
+
+impl Stage {
+    fn from_json(v: &Value) -> Stage {
+        Stage {
+            device: v.get("device").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            ngl: v.get("ngl").and_then(|x| x.as_f64()).unwrap_or(0.0) as i64,
+            threads: v.get("threads").and_then(|x| x.as_f64()).unwrap_or(0.0) as i64,
+        }
+    }
+
+    /// 在不在显卡上跑（`device` 缺了就按 ngl 判断，老后端两种情况都兼容）
+    pub fn on_gpu(&self) -> bool {
+        self.device == "cuda" || self.ngl > 0
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Plan {
     pub tier: Tier,
@@ -88,6 +146,15 @@ pub struct Plan {
     pub reason: String,
     /// 两个模型能否同时驻留（后端说了算，界面只用来措辞）
     pub concurrent: bool,
+    /// 本机硬件（老后端没有就是全 0）
+    pub hw: Hw,
+    pub asr: Stage,
+    pub mt: Stage,
+    /// 两份权重各需多少 MB（含 KV/计算缓冲开销）
+    pub need_asr_mb: i64,
+    pub need_mt_mb: i64,
+    /// 侧车在显卡上起不来、自动退回 CPU 的说明（空 = 没有回落）
+    pub fallback: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -126,6 +193,9 @@ impl Tier {
     }
 
     /// 最严重的那一档（后端说「不建议」时才成立）
+    ///
+    /// 模型页搬进画面浮窗后暂时没有调用方，但这是档位语义的一部分，留着。
+    #[allow(dead_code)]
     pub fn is_bad(self) -> bool {
         matches!(self, Tier::Insufficient)
     }
@@ -138,6 +208,7 @@ impl Plan {
         if label.is_empty() {
             return None;
         }
+        let need = v.get("need");
         Some(Plan {
             tier: Tier::from_key(v.get("tier").and_then(|x| x.as_str()).unwrap_or("")),
             label,
@@ -147,7 +218,37 @@ impl Plan {
                 .unwrap_or("")
                 .to_string(),
             concurrent: v.get("concurrent").and_then(|x| x.as_bool()).unwrap_or(false),
+            hw: v.get("hw").map(Hw::from_json).unwrap_or_default(),
+            asr: v.get("asr").map(Stage::from_json).unwrap_or_default(),
+            mt: v.get("mt").map(Stage::from_json).unwrap_or_default(),
+            need_asr_mb: need
+                .and_then(|n| n.get("asr_mb"))
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.0) as i64,
+            need_mt_mb: need
+                .and_then(|n| n.get("mt_mb"))
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.0) as i64,
+            fallback: v
+                .get("fallback")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
         })
+    }
+
+    /// 丢掉后端缓存重新探一次硬件（模型页那个「重新检测」按钮）。
+    ///
+    /// 后端平时缓存十分钟，插了显卡/换了驱动/刚释放显存都得靠 `force=1` 才看得见。
+    pub fn recheck(ep: &Endpoint) -> Result<Plan, String> {
+        let resp = http::get(ep, "/api/hardware?force=1", None, TIMEOUT)?;
+        if !resp.is_ok() {
+            return Err(format!("HTTP {}：{}", resp.status, brief(&resp.text())));
+        }
+        let v = Value::parse(&resp.text()).ok_or_else(|| "硬件接口返回的不是合法 JSON".to_string())?;
+        v.get("plan")
+            .and_then(Plan::from_json)
+            .ok_or_else(|| "硬件接口没给出档位".to_string())
     }
 }
 
@@ -182,6 +283,11 @@ impl Catalog {
         }
     }
 
+    /// 侧车当前有没有加载这一栏的权重
+    ///
+    /// 模型页搬进画面浮窗后暂时没有调用方，但它决定 `running_asr/running_mt`
+    /// 这两个字段的语义，留着比删掉再解释更省事。
+    #[allow(dead_code)]
     pub fn running(&self, kind: Kind) -> bool {
         match kind {
             Kind::Asr => self.running_asr,
@@ -255,6 +361,148 @@ impl Catalog {
     }
 }
 
+/// 模型库里的一份权重：本该存在，本地可能没有。
+/// 模型库里的一个**模型**（不是文件）：界面上就一行。
+///
+/// 一个模型可能由多份文件组成（主权重 + mmproj 投影），后端汇总成一条给过来；
+/// 点一次「下载」就把缺的文件全补齐，平台/通路的探测全在后台做，不在这里展开。
+///
+/// 和 `Catalog` 的分工：那个回答「现在能用哪些」，这个回答「本该有哪些」——
+/// 缺失的模型压根不会被扫描清单收进去，光看 Catalog 永远发现不了它缺了。
+#[derive(Debug, Clone, PartialEq)]
+pub struct LibModel {
+    /// 模型名（`qwen3-asr` 这种），下载时就是它
+    pub model: String,
+    pub kind: Kind,
+    pub name: String,
+    /// 人话大小（整个模型，如 `2.4 GB`）
+    pub size: String,
+    pub note: String,
+    /// 模型所在的目录（判断「当前选中的是不是这个模型」用）
+    pub dir: String,
+    /// 所有文件都到齐了
+    pub exists: bool,
+    /// missing / probing / downloading / done / error
+    pub state: String,
+    /// 正在下的源（魔搭 / HF 镜像 / HuggingFace）
+    pub source: String,
+    pub done: u64,
+    pub total: u64,
+    pub error: String,
+}
+
+impl LibModel {
+    pub fn percent(&self) -> u8 {
+        if self.total == 0 {
+            0
+        } else {
+            (self.done.saturating_mul(100) / self.total).min(100) as u8
+        }
+    }
+
+    /// 行右侧那一小段状态字
+    pub fn status(&self) -> String {
+        match self.state.as_str() {
+            "probing" => "探测通路…".to_string(),
+            "downloading" => {
+                if self.source.is_empty() {
+                    format!("下载中 {}%", self.percent())
+                } else {
+                    format!("下载中 {}% · {}", self.percent(), self.source)
+                }
+            }
+            "error" => {
+                if self.error.is_empty() {
+                    "下载失败".to_string()
+                } else {
+                    format!("失败：{}", self.error)
+                }
+            }
+            "done" if self.exists => "已就绪".to_string(),
+            _ => format!("缺失 {}", self.size),
+        }
+    }
+
+    /// 只有缺失且没在下载的才给按钮
+    pub fn can_download(&self) -> bool {
+        !self.exists && self.state != "probing" && self.state != "downloading"
+    }
+}
+
+/// `/api/models/library` 的整份清单
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Library {
+    pub models: Vec<LibModel>,
+}
+
+impl Library {
+    /// 状态签名：`名字:状态` 拼一串。只在「缺 → 有 / 有 → 缺 / 失败」这种台阶上变，
+    /// 下载百分比不进来——不然每 1% 都会触发一次目录重扫。
+    pub fn state_sig(&self) -> String {
+        self.models
+            .iter()
+            .map(|m| format!("{}:{}", m.model, m.state))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    pub fn load(ep: &Endpoint) -> Result<Library, String> {
+        let resp = http::get(ep, "/api/models/library", None, TIMEOUT)?;
+        if !resp.is_ok() {
+            return Err(format!("HTTP {}：{}", resp.status, brief(&resp.text())));
+        }
+        let text = resp.text();
+        let v = Value::parse(&text).ok_or_else(|| "模型库接口返回的不是合法 JSON".to_string())?;
+        let models = v
+            .get("models")
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().filter_map(item_from_json).collect())
+            .unwrap_or_default();
+        Ok(Library { models })
+    }
+
+    /// 下一个模型（body 里的 key 还是这个字段名，值是模型名）
+    pub fn download(ep: &Endpoint, model: &str) -> Result<(), String> {
+        let mut body = Value::object();
+        body.set("key", Value::from(model));
+        let resp = http::post_json(ep, "/api/models/download", &body.to_json(), TIMEOUT)?;
+        if !resp.is_ok() {
+            return Err(format!("HTTP {}：{}", resp.status, brief(&resp.text())));
+        }
+        Ok(())
+    }
+
+    pub fn of_kind(&self, kind: Kind) -> impl Iterator<Item = &LibModel> {
+        self.models.iter().filter(move |i| i.kind == kind)
+    }
+
+    /// 有没有还在动（探测/下载）的 —— 决定要不要继续轮询
+    pub fn busy(&self) -> bool {
+        self.models
+            .iter()
+            .any(|i| i.state == "probing" || i.state == "downloading")
+    }
+}
+
+fn item_from_json(v: &Value) -> Option<LibModel> {
+    let model = v.get("model").and_then(|x| x.as_str())?;
+    let kind = Kind::from_field(v.get("kind").and_then(|x| x.as_str()).unwrap_or("asr"));
+    Some(LibModel {
+        model: model.to_string(),
+        kind,
+        name: v.get("name").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
+        size: v.get("size").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
+        note: v.get("note").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
+        dir: v.get("dir").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
+        exists: v.get("exists").and_then(|x| x.as_bool()).unwrap_or(false),
+        state: v.get("state").and_then(|x| x.as_str()).unwrap_or("missing").to_string(),
+        source: v.get("source").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
+        done: v.get("done").and_then(|x| x.as_f64()).unwrap_or(0.0) as u64,
+        total: v.get("total").and_then(|x| x.as_f64()).unwrap_or(0.0) as u64,
+        error: v.get("error").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
+    })
+}
+
 /// 错误体里挑一句人话（FastAPI 是 `{"detail":"…"}`）
 fn brief(text: &str) -> String {
     if let Some(v) = Value::parse(text) {
@@ -292,7 +540,14 @@ mod tests {
             "stopped": ["翻译"],
             "plan": {"tier":"serial","label":"显存 8.0 GB · 一次跑一个（先识别后翻译）",
                      "reason":"识别约 2.8 GB、翻译约 5.8 GB，合计 8.6 GB，超过显存 8.0 GB。",
-                     "concurrent": false}
+                     "concurrent": false,
+                     "hw":{"gpu":"NVIDIA GeForce RTX 2070 with Max-Q Design",
+                           "vram_mb":8192,"ram_mb":16174,"cores":12,
+                           "cpu":"Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz"},
+                     "asr":{"device":"cuda","ngl":99,"threads":6},
+                     "mt":{"device":"cuda","ngl":99,"threads":4},
+                     "need":{"asr_mb":3203,"mt_mb":5907},
+                     "fallback":""}
         }"#
     }
 
@@ -359,6 +614,45 @@ mod tests {
         assert!(Tier::from_key("cpu").is_warning());
         assert!(Tier::from_key("insufficient").is_bad());
         assert!(!Tier::from_key("cpu").is_bad());
+    }
+
+    #[test]
+    fn parses_hardware_detail_for_model_page() {
+        // 模型页「运行环境」那块全靠这几个字段：缺一个就会显示成 0
+        let p = Catalog::from_json(sample()).unwrap().plan.unwrap();
+        assert_eq!(p.hw.vram_mb, 8192);
+        assert_eq!(p.hw.cores, 12);
+        assert!(p.hw.gpu.contains("RTX 2070"), "{}", p.hw.gpu);
+        assert!(p.hw.cpu.contains("i7-9750H"), "{}", p.hw.cpu);
+        assert_eq!(p.need_asr_mb, 3203);
+        assert_eq!(p.need_mt_mb, 5907);
+        assert_eq!(p.asr.threads, 6);
+        assert_eq!(p.mt.threads, 4);
+        assert_eq!(p.asr.ngl, 99);
+        assert!(p.asr.on_gpu() && p.mt.on_gpu());
+        assert!(p.fallback.is_empty());
+    }
+
+    #[test]
+    fn cpu_stage_is_not_on_gpu() {
+        // 后端 CPU 档给的是 device=cpu / ngl=0；只有一个字段时也得判对
+        let json = r#"{"asr":[],"mt":[],"current":{"asr":"a","mt":"b"},
+                       "plan":{"tier":"cpu","label":"CPU 推理 · 比显卡慢很多","reason":"",
+                               "asr":{"device":"cpu","ngl":0,"threads":6}}}"#;
+        let p = Catalog::from_json(json).unwrap().plan.unwrap();
+        assert!(!p.asr.on_gpu());
+        assert_eq!(p.asr.threads, 6);
+        // 老后端只有 ngl：非 0 就当在显卡上
+        assert!(Stage { device: String::new(), ngl: 1, threads: 4 }.on_gpu());
+    }
+
+    #[test]
+    fn fallback_note_survives() {
+        let json = r#"{"asr":[],"mt":[],"current":{"asr":"a","mt":"b"},
+                       "plan":{"tier":"serial","label":"一次跑一个","reason":"",
+                               "fallback":"翻译服务在显卡上起不来，已自动改用 CPU 推理"}}"#;
+        let p = Catalog::from_json(json).unwrap().plan.unwrap();
+        assert!(p.fallback.contains("自动改用 CPU"), "{}", p.fallback);
     }
 
     #[test]

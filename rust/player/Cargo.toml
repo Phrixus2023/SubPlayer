@@ -1,23 +1,42 @@
 [package]
-name = "subtrans-player"
+name = "subplayer"
 version = "0.1.0"
 edition = "2021"
-description = "subtrans 桌面播放器：libmpv 内核 + 自建界面"
+description = "SubPlayer 播放器：libmpv 内核 + 自建界面"
 
 [[bin]]
-name = "subtrans-player"
+name = "subplayer"
 path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.105"
+arabic_reshaper = "0.4.2"
 egui = "0.38"
 egui-winit = "0.38"
 egui_glow = { version = "0.38", features = ["winit"] }
 glow = "0.17"
 glutin = "0.32"
 libloading = "0.9.1"
+# 只用来解 assets 里的 logo（PNG），不引入整套图像库
+png = "0.17"
+# 只用来读字体度量（顶栏品牌名按墨迹边缘排版）和测试里的字形覆盖检查
+ttf-parser = "0.25"
+unicode-bidi = "0.3.18"
 winit = "0.30.13"
+
+[dev-dependencies]
+
 
 [profile.release]
 opt-level = 2
 lto = "thin"
+
+# 迭代用：关掉 LTO、开增量，改一个文件只重编受影响的部分，比 release 快一半以上。
+# 运行帧率与 release 基本一致（opt-level 一样），只是产物体积大些。
+# 用法：cargo build --profile fast --bin subplayer
+[profile.fast]
+inherits = "release"
+lto = false
+incremental = true
+codegen-units = 16
+debug = false
