@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SubPlayer 使用说明</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { max-width: 860px; margin: 40px auto; padding: 0 22px 60px;
+         font: 15px/1.75 "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif; color: #1d2129; }
+  h1 { font-size: 26px; margin-bottom: 4px; }
+  h2 { font-size: 18px; margin: 32px 0 8px; padding-top: 10px; border-top: 1px solid #e5e7eb; }
+  h3 { font-size: 15px; margin: 20px 0 4px; color: #2563eb; }
+  .sub { color: #6b7280; margin-bottom: 28px; }
+  code { background: #f3f4f6; border-radius: 4px; padding: 1px 5px; font-size: 13px; }
+  ul, ol { margin: 6px 0 6px 22px; }
+  li { margin: 3px 0; }
+  .tip { background: #f8fafc; border-left: 3px solid #cbd5e1; padding: 8px 12px; margin: 10px 0; }
+  table { border-collapse: collapse; margin: 8px 0; }
+  th, td { border: 1px solid #e5e7eb; padding: 5px 12px; text-align: left; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #17181c; color: #e6e9ef; }
+    h2 { border-color: #2c3038; }
+    code { background: #262a31; }
+    .tip { background: #1e2126; border-color: #3a4049; }
+    th, td { border-color: #2c3038; }
+  }
+</style>
+</head>
+<body>
+<h1>SubPlayer 使用说明</h1>
+<p class="sub">本地播放 · 字幕编辑 · 语音转录 · 多语翻译　|　版本 {{VERSION}}</p>
+
+<h2>1. 这是什么</h2>
+<p>SubPlayer 是一个本地运行的字幕播放器：用 libmpv 播放音视频，界面自己画（egui），
+字幕可以逐句校对、切分、翻译，也可以把任意音视频转成字幕。所有处理都在本机完成，
+文件不会上传到任何服务器。</p>
+
+<h2>2. 打开视频</h2>
+<ul>
+  <li>把文件直接拖进播放器窗口即可播放，支持单个文件和多个文件（多个会进播放列表）。</li>
+  <li>左侧边缘有一条推拉把手，点开是播放列表和直播列表。</li>
+  <li>播放列表里每一项都可以单独挂字幕文件；启动后会自动接回上次的播放位置。</li>
+</ul>
+
+<h2>3. 播放控制</h2>
+<ul>
+  <li>单击画面：播放 / 暂停；右键画面：快捷菜单。</li>
+  <li>底部控制栏：进度条（带字幕刻度）、时间码、音量、倍速、全屏。</li>
+  <li>按 <code>F</code> 切换全屏；空格暂停；方向键快进快退。</li>
+</ul>
+
+<h2>4. 字幕</h2>
+
+<h3>4.1 字幕列表编辑</h3>
+<p>右侧面板按句列出字幕。双击某一句即可就地修改文字；每句可以调整起止时间、拆分或合并。
+顶部有查找、存到同目录、另存为、打开所在位置；还能整体调整时间偏移，导出 ASS。</p>
+<div class="tip">单句长度自动控制在 30 字以内：转录时自动切句，译文超过长度也会按标点、空格找位置断行，避免画面折成三四行。</div>
+
+<h3>4.2 时间轴编辑</h3>
+<p>底部时间轴把整片铺成一条，拖动句块两端改时间，右键可以新建、拆分、删除。
+滚轮缩放，最少能看到 1 秒的窗口。</p>
+
+<h3>4.3 画面字幕显示</h3>
+<p>设置 → 字幕 → 「字幕显示」是总开关；关掉后画面上一句都不出，但字幕表和导出照旧。
+打开后可以选 <b>双语 / 原文 / 译文</b> 三种显示方式。文字字号、描边、贴底距离在「字幕样式」里拖滑杆，
+松手后自动保存。</p>
+
+<h3>4.4 翻译</h3>
+<p>字幕表右上角有目标语言下拉，选好后点「翻译成…」即可。译文逐句回填到表里，
+原文和译文各占一列。模型支持的语言都会出现在下拉里，常用的排在前面。</p>
+
+<h2>5. 转录</h2>
+<ol>
+  <li>先把要转录的音视频拖进播放器，让它成为当前播放的文件。</li>
+  <li>设置 → 「新建转录…」，或在任务中心点「＋ 新建」。</li>
+  <li>选源语言（默认自动检测），开始转录。任务中心会显示进度和阶段。</li>
+  <li>完成后自动打开右侧字幕表，可以直接校对、翻译、导出。</li>
+</ol>
+<div class="tip">任务中心里每个任务可以取消、失败后继续、右键删除。列表不会无限堆积。</div>
+
+<h2>6. 界面语言</h2>
+<p>设置 → 界面语言，可选 简体中文 / English / 日本語 / 한국어 / Русский / Français / Deutsch / Español / Português / Italiano，
+默认「跟随系统」。切换立即生效，下次启动沿用。</p>
+
+<h2>7. 帮助与关于</h2>
+<p>设置 → 「帮助」打开本文档；设置 → 「关于」显示版本、使用的内核、界面库、转录与翻译模型、后端。
+模型文件可以在设置 → 「模型」里查看和切换。</p>
+
+<h2>8. 常见问题</h2>
+<h3>导入的字幕显示乱码</h3>
+<p>先确认字幕文件编码（UTF-8 最稳）。GBK 的老字幕可以在字幕表的「载入字幕」里重新导入，
+或先用文本编辑器另存为 UTF-8。</p>
+<h3>字幕表只有几行 / 没有字幕</h3>
+<p>说明当前播放的文件没有绑定字幕。检查左侧播放列表里该文件是否挂了字幕文件，
+或用「新建转录」生成一份。</p>
+<h3>任务中心说「没有在播放的本地文件」</h3>
+<p>转录对象永远是「当前正在播放的文件」。先把文件拖进播放器并确认标题栏显示它的名字，再新建任务。</p>
+
+<p class="sub" style="margin-top:40px">© SubPlayer · 本地处理，不上传任何文件</p>
+</body>
+</html>

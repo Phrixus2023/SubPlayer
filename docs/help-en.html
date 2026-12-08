@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SubPlayer — User Guide</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { max-width: 860px; margin: 40px auto; padding: 0 22px 60px;
+         font: 15px/1.75 "Segoe UI", system-ui, sans-serif; color: #1d2129; }
+  h1 { font-size: 26px; margin-bottom: 4px; }
+  h2 { font-size: 18px; margin: 32px 0 8px; padding-top: 10px; border-top: 1px solid #e5e7eb; }
+  h3 { font-size: 15px; margin: 20px 0 4px; color: #2563eb; }
+  .sub { color: #6b7280; margin-bottom: 28px; }
+  code { background: #f3f4f6; border-radius: 4px; padding: 1px 5px; font-size: 13px; }
+  ul, ol { margin: 6px 0 6px 22px; }
+  li { margin: 3px 0; }
+  .tip { background: #f8fafc; border-left: 3px solid #cbd5e1; padding: 8px 12px; margin: 10px 0; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #17181c; color: #e6e9ef; }
+    h2 { border-color: #2c3038; }
+    code { background: #262a31; }
+    .tip { background: #1e2126; border-color: #3a4049; }
+  }
+</style>
+</head>
+<body>
+<h1>SubPlayer — User Guide</h1>
+<p class="sub">Local playback · subtitle editing · speech transcription · translation　|　Version {{VERSION}}</p>
+
+<h2>1. What it is</h2>
+<p>SubPlayer is a local subtitle player: libmpv plays audio and video, the interface is drawn with egui,
+and subtitles can be proofread line by line, split, translated, or generated from any audio/video.
+Everything runs on your machine — nothing is uploaded.</p>
+
+<h2>2. Opening media</h2>
+<ul>
+  <li>Drop a file into the window to play it. Several files go into the playlist.</li>
+  <li>The pull handle on the left edge opens the playlist and the live list.</li>
+  <li>Each playlist entry can carry its own subtitle file; playback position is restored on start.</li>
+</ul>
+
+<h2>3. Playback</h2>
+<ul>
+  <li>Click the picture to play/pause; right-click for the quick menu.</li>
+  <li>Bottom bar: progress (with subtitle ticks), timecode, volume, speed, fullscreen.</li>
+  <li><code>F</code> toggles fullscreen, space pauses, arrow keys seek.</li>
+</ul>
+
+<h2>4. Subtitles</h2>
+
+<h3>4.1 List editing</h3>
+<p>The right panel lists every line. Double-click a line to edit the text in place; adjust start/end,
+split or merge lines. The toolbar has search, save next to the video, save-as and open-folder;
+the whole timing can be shifted and exported as ASS.</p>
+<div class="tip">Lines are kept within 30 characters: transcription splits long sentences automatically and
+translations are broken at punctuation or spaces, so the picture never shows three or four lines.</div>
+
+<h3>4.2 Timeline editing</h3>
+<p>The timeline lays out the whole film; drag block edges to retime, right-click to create, split or delete.
+Scroll to zoom, at most down to a one-second window.</p>
+
+<h3>4.3 On-screen display</h3>
+<p>Settings → Subtitles → “Show subtitles” is the master switch: off means nothing is drawn,
+while the list and export keep working. When on, choose <b>Bilingual / Original / Translation</b>.
+Font size, outline and bottom margin live under “Subtitle style” and save on release.</p>
+
+<h3>4.4 Translation</h3>
+<p>Pick a target language at the top right of the subtitle list, then press “Translate to …”.
+Translations fill in line by line, one column each for source and target. Every language the model
+supports is listed, most-used first.</p>
+
+<h2>5. Transcription</h2>
+<ol>
+  <li>Drag the audio/video into the player first, so it becomes the current file.</li>
+  <li>Settings → “New transcription…”, or “＋ New” in the task center.</li>
+  <li>Choose the source language (auto-detect by default) and start. Progress shows in the task center.</li>
+  <li>When it finishes, the subtitle list opens automatically for proofreading, translation and export.</li>
+</ol>
+<div class="tip">Each task can be cancelled, resumed after failure, or deleted with a right-click.
+The list does not grow forever.</div>
+
+<h2>6. Interface language</h2>
+<p>Settings → Language: 简体中文 / English / 日本語 / 한국어 / Русский / Français / Deutsch / Español /
+Português / Italiano, “Follow system” by default. Switching applies immediately and is remembered.</p>
+
+<h2>7. Help and About</h2>
+<p>Settings → “Help” opens this document. Settings → “About” shows the version, core, UI libraries,
+transcription and translation models, and backend. Model files are managed under Settings → “Models”.</p>
+
+<h2>8. FAQ</h2>
+<h3>Imported subtitles look garbled</h3>
+<p>Check the encoding (UTF-8 is safest). Re-import with “Load subtitles”, or save the old file as UTF-8
+in a text editor first.</p>
+<h3>The subtitle list has only a few lines</h3>
+<p>That file has no subtitle attached. Check the playlist entry, or create one with “New transcription”.</p>
+<h3>“No local file is playing” in the task center</h3>
+<p>Transcription always targets the file currently playing. Drop it into the player, confirm the title bar
+shows its name, then create the task.</p>
+
+<p class="sub" style="margin-top:40px">© SubPlayer · processed locally, nothing uploaded</p>
+</body>
+</html>
