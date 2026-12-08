@@ -52,6 +52,9 @@ _hw_at = 0.0
 _plan: dict | None = None
 _plan_at = 0.0
 
+# 侧车在显卡上起不来、自动退回 CPU 的记录（进程内，按侧车分开记）
+_fallback: dict[str, str] = {}
+
 
 # ---------- 探测 ----------
 
@@ -207,12 +210,52 @@ def _gb(mb: int) -> str:
     return f"{max(0, mb) / 1024:.1f} GB"
 
 
-def _device(on_gpu: bool, kind: str, cpu_threads: int) -> dict:
+def _cpu_threads(cores: int | None) -> int:
+    """CPU 推理开几个线程。
+
+    物理核心数拿不到，按「逻辑核 = 2 × 物理核」估；留两核给界面和系统。
+    """
+    cores = max(2, int(cores or 4))
+    return max(2, min(8, cores // 2))
+
+
+def _device(on_gpu: bool, kind: str, cores: int | None) -> dict:
     """一个侧车的启动参数：走显卡就全量 offload，走 CPU 就 `-ngl 0`。"""
     if on_gpu:
         # 线程数沿用实测值：识别 6 线程（mmproj 编码仍有 CPU 侧活）、翻译 4
         return {"device": "cuda", "ngl": 99, "threads": 6 if kind == "asr" else 4}
-    return {"device": "cpu", "ngl": 0, "threads": cpu_threads}
+    return {"device": "cpu", "ngl": 0, "threads": _cpu_threads(cores)}
+
+
+def cpu_setup(kind: str = "mt") -> dict:
+    """显卡上起不来时的兜底参数：整份退回 CPU，线程按本机核数给。
+
+    侧车加载失败（驱动太老、CUDA 运行库缺失、显存被别的进程抢走）时用这个
+    重试一次——宁可慢，也别让整个转录/翻译卡在「启动失败」上。
+    """
+    try:
+        cores = int(probe().get("cores") or 0)
+    except Exception:  # noqa: BLE001
+        cores = 0
+    return _device(False, kind, cores)
+
+
+def note_fallback(kind: str, text: str) -> None:
+    """记一条「自动退回 CPU」的说明（`kind` 是 asr / mt）；空串表示这一栏已恢复。
+
+    只给界面看：真起不来的时候不能让整个转录/翻译停在这儿，任务照跑，
+    但用户得知道「为什么突然这么慢」。
+    """
+    if text:
+        _fallback[kind] = text
+        log.warning("自动回落 CPU（%s）：%s", kind, text)
+    else:
+        _fallback.pop(kind, None)
+
+
+def fallback_note() -> str:
+    """一条可以直接显示的话；两栏都回落就并成一句。"""
+    return "；".join(v for v in _fallback.values() if v)
 
 
 def plan(hw: dict, asr_need_mb: int, mt_need_mb: int,
@@ -225,8 +268,6 @@ def plan(hw: dict, asr_need_mb: int, mt_need_mb: int,
     ram = max(0, int(hw.get("ram_mb") or 0))
     cores = max(2, int(hw.get("cores") or 4))
     gpu = str(hw.get("gpu") or "")
-    # 物理核心数拿不到，按「逻辑核 = 2 × 物理核」估；留两核给界面和系统
-    cpu_threads = max(2, min(8, cores // 2))
 
     low_ram = bool(ram) and ram < MIN_RAM_MB
     use_gpu = (not force_cpu) and vram > 0
@@ -239,8 +280,8 @@ def plan(hw: dict, asr_need_mb: int, mt_need_mb: int,
         asr_fits = mt_fits = pair_fits = False
 
     concurrent = pair_fits
-    asr = _device(asr_fits, "asr", cpu_threads)
-    mt = _device(mt_fits, "mt", cpu_threads)
+    asr = _device(asr_fits, "asr", cores)
+    mt = _device(mt_fits, "mt", cores)
 
     if low_ram:
         tier = "insufficient"
@@ -322,6 +363,7 @@ def current(force: bool = False) -> dict:
     global _plan, _plan_at
     now = time.time()
     if not force and _plan is not None and now - _plan_at < PLAN_TTL:
+        _plan["fallback"] = fallback_note()
         return _plan
     try:
         asr_mb, mt_mb = need_mb("asr"), need_mb("mt")
@@ -330,6 +372,8 @@ def current(force: bool = False) -> dict:
         asr_mb, mt_mb = (FALLBACK_ASR_WEIGHTS_MB + ASR_OVERHEAD_MB,
                          FALLBACK_MT_WEIGHTS_MB + MT_OVERHEAD_MB)
     _plan = plan(probe(force=force), asr_mb, mt_mb, force_cpu=forced_cpu())
+    # 回落记录不属于「硬件算出来的档位」，每次回填而不是塞进缓存
+    _plan["fallback"] = fallback_note()
     _plan_at = now
     return _plan
 

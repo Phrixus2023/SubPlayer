@@ -20,7 +20,7 @@ MODELS_DIR = os.path.join(ROOT, "models")
 SETTINGS_FILE = os.path.join(ROOT, "work", "model_settings.json")
 
 # 没设置过时的默认权重（就是之前写死在代码里那两份）
-DEFAULT_ASR = "models/qwen3-asr-ja/Qwen3-ASR-1.7B-JA-Q8_0.gguf"
+DEFAULT_ASR = "models/qwen3-asr/Qwen3-ASR-1.7B-Q8_0.gguf"
 DEFAULT_MT = "models/hy-mt3-7b/Hy-MT3-7B-Q4_K_M.gguf"
 
 

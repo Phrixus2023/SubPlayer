@@ -8,15 +8,17 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PLAYER_DIR = ROOT / "rust" / "player"
-PLAYER_NAME = "subtrans-player.exe"
+# Cargo 的 bin 名叫 subplayer；subtrans-player 是改名前构建留下的旧产物，仍认得。
+PLAYER_NAMES = ("subplayer.exe", "subtrans-player.exe")
 
 
 def find_player() -> Path | None:
-    """优先 release，其次 debug。"""
+    """优先 release，其次 debug；同名优先新名字。"""
     for profile in ("release", "debug"):
-        exe = PLAYER_DIR / "target" / profile / PLAYER_NAME
-        if exe.is_file():
-            return exe
+        for name in PLAYER_NAMES:
+            exe = PLAYER_DIR / "target" / profile / name
+            if exe.is_file():
+                return exe
     return None
 
 
@@ -41,14 +43,14 @@ def main(argv: list[str] | None = None) -> int:
     exe = find_player()
     if exe is None:
         print(
-            "未找到 Rust 播放器 subtrans-player.exe。\n"
+            "未找到 Rust 播放器 subplayer.exe。\n"
             "已检查：\n"
-            f"  {PLAYER_DIR / 'target' / 'release' / PLAYER_NAME}\n"
-            f"  {PLAYER_DIR / 'target' / 'debug' / PLAYER_NAME}\n\n"
+            f"  {PLAYER_DIR / 'target' / 'release' / PLAYER_NAMES[0]}\n"
+            f"  {PLAYER_DIR / 'target' / 'debug' / PLAYER_NAMES[0]}\n\n"
             "请先在 rust/player 目录构建：\n"
             f"  cd {PLAYER_DIR}\n"
-            "  cargo build --release --bin subtrans-player\n\n"
-            "也可以使用调试构建：cargo build --bin subtrans-player。\n"
+            "  cargo build --release --bin subplayer\n\n"
+            "也可以使用调试构建：cargo build --bin subplayer。\n"
             "本启动器不会安装 npm、启动 Electron 或打开浏览器。",
             file=sys.stderr,
         )

@@ -21,6 +21,8 @@ import json
 import os
 import re
 
+from .textclean import strip_sentence_periods
+
 CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
 PUNCT_END = ".!?。！？…"
 
@@ -34,8 +36,12 @@ ASS_SHADOW_MAIN = 0.8
 ASS_SHADOW_SUB = 0.6
 ASS_MARGIN_V = 30         # 距底边，贴近但不顶到边
 ASS_MARGIN_LR = 80
-ASS_WRAP_CJK = 30         # 中文行宽（字），尽量一行说完
-ASS_WRAP_LATIN = 70       # 西文行宽（字符），一行为主，避免凑成三行
+ASS_WRAP_CJK = 40         # 中文行宽（字）：和转录的单行上限对齐，一行说完不折行
+ASS_WRAP_LATIN = 40       # 西文行宽（字符）：同上，40 字符内保持一行
+
+# 旧版默认的折行宽度：升级时见到这两个值就当作「没调过」，换成上面的新默认。
+# 否则 load 出来的老样式还会把 40 字的行折成两行。
+_LEGACY_WRAP = {"wrap_cjk": 30, "wrap_latin": 70}
 
 # ---- 唯一的样式真源 ----
 # 网页播放器从 /api/subtitle-style 拿这一份；ASS 导出和 Rust 播放器
@@ -137,7 +143,13 @@ def load_style_file(path: str) -> bool:
     if not isinstance(data, dict):
         return False
     try:
-        update_style({k: v for k, v in data.items() if k in STYLE_DEFAULTS})
+        patch = {k: v for k, v in data.items() if k in STYLE_DEFAULTS}
+        # 旧默认的折行宽度不算「用户调过」：直接升到当前默认，
+        # 不然升级后 40 字的行还是会被折成两行。
+        for key, old in _LEGACY_WRAP.items():
+            if patch.get(key) == old and STYLE_DEFAULTS[key] != old:
+                patch[key] = STYLE_DEFAULTS[key]
+        update_style(patch)
     except ValueError:
         return False
     return True
@@ -217,6 +229,12 @@ def layout_segment(seg: dict, mode: str = "bilingual", brace_escape: bool = True
     """
     src = (seg.get("text") or "").strip()
     tgt = (seg.get("translation") or "").strip()
+    # 展示层兜底：数据和译文里残留的句号（老任务、模型漏带的）在这里统一抹掉，
+    # 保证「画面上的字」和「字幕表里的字」是同一套标点纪律。
+    if src:
+        src = strip_sentence_periods(src)
+    if tgt:
+        tgt = strip_sentence_periods(tgt)
     if brace_escape:
         src = src.replace("{", "(").replace("}", ")")
         tgt = tgt.replace("{", "(").replace("}", ")")

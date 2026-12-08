@@ -16,6 +16,8 @@ import time
 import urllib.error
 import urllib.request
 
+from .errors import JobCancelled
+
 log = logging.getLogger("subtrans.mt")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -29,41 +31,144 @@ HOST = "127.0.0.1"
 PORT = int(os.environ.get("SUBT_MT_PORT", "8090"))
 BASE = f"http://{HOST}:{PORT}"
 
-# 界面展示用语言名
-LANG_NAMES = {
-    "zh": "简体中文",
-    "zh-tw": "繁體中文",
-    "en": "English",
-    "ja": "日本語",
-    "ko": "한국어",
-    "fr": "Français",
-    "de": "Deutsch",
-    "es": "Español",
-    "ru": "Русский",
-    "pt": "Português",
-    "it": "Italiano",
-    "ar": "العربية",
-    "th": "ไทย",
-    "vi": "Tiếng Việt",
-    "id": "Bahasa Indonesia",
-    "tr": "Türkçe",
-    "nl": "Nederlands",
-    "pl": "Polski",
-    "uk": "Українська",
-}
+# 界面上一律用语言自己的写法（中文写中文、English 写 English、日本語写日本語），
+# 不翻译成中文名；只有本机没有对应字体、画出来是方块的文字（天城文、泰米尔文、
+# 孟加拉文、僧伽罗文、高棉文、阿姆哈拉文等）才退回官方英文名。
+# 常用语言排最前，其余保持官方顺序。
+_POPULAR = [
+    "zh", "en", "ja", "ko", "ru", "es", "fr", "de", "pt", "it",
+    "ar", "th", "vi", "id", "ms", "hi", "tr", "pl", "nl", "uk",
+    "zh-tw", "yue", "tl", "cs",
+]
 
-# Hy-MT3 提示词里的语言名要求全称（官方模板），且不区分简繁时用 Simplified/Traditional
-TARGET_NAMES = {
-    "zh": "Simplified Chinese", "zh-tw": "Traditional Chinese", "en": "English",
-    "ja": "Japanese", "ko": "Korean", "fr": "French", "de": "German",
-    "es": "Spanish", "ru": "Russian", "pt": "Portuguese", "it": "Italian",
-    "ar": "Arabic", "th": "Thai", "vi": "Vietnamese", "id": "Indonesian",
-    "tr": "Turkish", "nl": "Dutch", "pl": "Polish", "uk": "Ukrainian",
-}
+_LANG_TABLE = [
+    # ---- Hy-MT2 起就支持的 33 种 ----
+    ("zh", "中文", "Simplified Chinese"),
+    ("zh-tw", "繁體中文", "Traditional Chinese"),  # 官方写作 zh-TR
+    ("en", "English", "English"),
+    ("fr", "Français", "French"),
+    ("pt", "Português", "Portuguese"),
+    ("es", "Español", "Spanish"),
+    ("ja", "日本語", "Japanese"),
+    ("tr", "Türkçe", "Turkish"),
+    ("ru", "Русский", "Russian"),
+    ("ar", "العربية", "Arabic"),
+    ("ko", "한국어", "Korean"),
+    ("th", "ไทย", "Thai"),
+    ("it", "Italiano", "Italian"),
+    ("de", "Deutsch", "German"),
+    ("vi", "Tiếng Việt", "Vietnamese"),
+    ("ms", "Bahasa Melayu", "Malay"),
+    ("id", "Bahasa Indonesia", "Indonesian"),
+    ("tl", "Filipino", "Filipino"),
+    ("hi", "Hindi", "Hindi"),  # 天城文缺字体，先给英文名
+    ("pl", "Polski", "Polish"),
+    ("cs", "Čeština", "Czech"),
+    ("nl", "Nederlands", "Dutch"),
+    ("km", "Khmer", "Khmer"),  # 高棉文缺字体
+    ("my", "မြန်မာ", "Burmese"),
+    ("fa", "فارسی", "Persian"),
+    ("gu", "Gujarati", "Gujarati"),
+    ("ur", "اردو", "Urdu"),
+    ("te", "Telugu", "Telugu"),
+    ("mr", "Marathi", "Marathi"),
+    ("he", "עברית", "Hebrew"),
+    ("bn", "Bengali", "Bengali"),
+    ("ta", "Tamil", "Tamil"),
+    ("uk", "Українська", "Ukrainian"),
+    # ---- 民汉 / 方言 5 种 ----
+    ("bo", "བོད་སྐད", "Tibetan"),
+    ("mn", "Монгол", "Traditional Mongolian"),
+    ("yue", "粵語", "Cantonese"),
+    ("kk", "Қазақша", "Arabic Kazakh"),
+    ("ug", "ئۇيغۇرچە", "Uyghur"),
+    # ---- Hy-MT3 新增的 64 种 ----
+    ("el", "Ελληνικά", "Greek"),
+    ("cy", "Cymraeg", "Welsh"),
+    ("si", "Sinhala", "Sinhala"),  # 僧伽罗文缺字体
+    ("ro", "Română", "Romanian"),
+    ("ca", "Català", "Catalan"),
+    ("pa", "Punjabi", "Punjabi"),
+    ("hu", "Magyar", "Hungarian"),
+    ("gl", "Galego", "Galician"),
+    ("sd", "سنڌي", "Sindhi"),
+    ("bg", "Български", "Bulgarian"),
+    ("eu", "Euskara", "Basque"),
+    ("as", "Assamese", "Assamese"),
+    ("sr", "Српски", "Serbian"),
+    ("af", "Afrikaans", "Afrikaans"),
+    ("or", "Odia", "Odia"),
+    ("hr", "Hrvatski", "Croatian"),
+    ("lb", "Lëtzebuergesch", "Luxembourgish"),
+    ("kn", "Kannada", "Kannada"),
+    ("sk", "Slovenčina", "Slovak"),
+    ("mt", "Malti", "Maltese"),
+    ("ml", "Malayalam", "Malayalam"),
+    ("sl", "Slovenščina", "Slovenian"),
+    ("eo", "Esperanto", "Esperanto"),
+    ("sa", "Sanskrit", "Sanskrit"),
+    ("sq", "Shqip", "Albanian"),
+    ("yi", "ייִדיש", "Yiddish"),
+    ("lo", "ລາວ", "Lao"),
+    ("mk", "Македонски", "Macedonian"),
+    ("hy", "Հայերեն", "Armenian"),
+    ("jv", "Basa Jawa", "Javanese"),
+    ("be", "Беларуская", "Belarusian"),
+    ("ka", "ქართული", "Georgian"),
+    ("su", "Basa Sunda", "Sundanese"),
+    ("lt", "Lietuvių", "Lithuanian"),
+    ("az", "Azərbaycanca", "Azerbaijani"),
+    ("ceb", "Cebuano", "Cebuano"),
+    ("lv", "Latviešu", "Latvian"),
+    ("uz", "Oʻzbekcha", "Uzbek"),
+    ("war", "Winaray", "Waray"),
+    ("et", "Eesti", "Estonian"),
+    ("ky", "Кыргызча", "Kyrgyz"),
+    ("sw", "Kiswahili", "Swahili"),
+    ("fi", "Suomi", "Finnish"),
+    ("tk", "Türkmençe", "Turkmen"),
+    ("am", "Amharic", "Amharic"),  # 埃塞俄比亚文缺字体
+    ("sv", "Svenska", "Swedish"),
+    ("tg", "Тоҷикӣ", "Tajik"),
+    ("so", "Soomaali", "Somali"),
+    ("da", "Dansk", "Danish"),
+    ("tt", "Татарча", "Tatar"),
+    ("mg", "Malagasy", "Malagasy"),
+    ("nb", "Norsk", "Norwegian"),
+    ("ba", "Башҡортса", "Bashkir"),
+    ("ht", "Kreyòl Ayisyen", "Haitian Creole"),
+    ("nn", "Norsk (nynorsk)", "Norwegian Nynorsk"),
+    ("ku", "Kurdî", "Kurdish"),
+    ("kk-Cyrl", "Қазақша (Кирилл)", "Cyrillic Kazakh"),
+    ("is", "Íslenska", "Icelandic"),
+    ("ckb", "کوردیی ناوەندی", "Central Kurdish"),
+    ("mn-Cyrl", "Монгол (Кирилл)", "Cyrillic Mongolian"),
+    ("ga", "Gaeilge", "Irish"),
+    ("ps", "پښتو", "Pashto"),
+    ("gd", "Gàidhlig", "Scottish Gaelic"),
+    ("ne", "Nepali", "Nepali"),  # 天城文缺字体
+]
+
+
+def _ordered_lang_table():
+    """常用语言在前，其余按官方顺序；返回 (code, 界面名, 英文全名) 三元组列表。"""
+    by_code = {row[0]: row for row in _LANG_TABLE}
+    head = [by_code[c] for c in _POPULAR if c in by_code]
+    tail = [row for row in _LANG_TABLE if row[0] not in _POPULAR]
+    return head + tail
+
+
+LANG_NAMES = {code: label for code, label, _en in _ordered_lang_table()}
+TARGET_NAMES = {code: en for code, _label, en in _ordered_lang_table()}
+# 官方把繁体中文写作 zh-TR；老任务/偏好里存的是 zh-tw，两种代码都认。
+TARGET_NAMES["zh-TR"] = "Traditional Chinese"
+
 
 PROMPT_TMPL = ("Translate the following text into {target}. "
                "Note that you should only output the translated result "
-               "without any additional explanation")
+               "without any additional explanation. "
+               "Keep every numbered line within 40 characters, "
+               "about as short as the source line.")
 
 # 官方推荐生成参数
 GEN_PARAMS = {"temperature": 0.7, "top_p": 0.6, "top_k": 20, "repeat_penalty": 1.05}
@@ -157,8 +262,49 @@ def _pid_listening_on(port: int) -> int | None:
 class LlamaServer:
     def __init__(self):
         self._proc: subprocess.Popen | None = None
+        self._log = None
         self._lock = threading.Lock()
         self._neg_until = 0.0   # 健康检查失败的短缓存截止时间
+
+    @staticmethod
+    def _close_log_file(log_file) -> None:
+        if log_file is None:
+            return
+        try:
+            log_file.flush()
+            log_file.close()
+        except (OSError, ValueError):
+            pass
+
+    def _wait_and_close_log(self, proc: subprocess.Popen, log_file) -> None:
+        """后台等旧进程退出后再关旧句柄，不阻塞停止接口。"""
+        while proc.poll() is None:
+            try:
+                proc.wait(timeout=1.0)
+            except Exception:  # noqa: BLE001
+                # wait 自身出错不能成为提前 close 的理由；确认仍存活就继续等。
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.5)
+        self._close_log_file(log_file)
+
+    def _close_log_after_exit(self, proc: subprocess.Popen | None) -> None:
+        """摘出当前日志句柄；已退出立即关，仍存活则等退出后由后台线程关。
+
+        不能在进程仍写 stdout 时提前 close，否则可能丢日志或让子进程写失败。
+        句柄先从 self._log 摘下，重开日志时不会误关新一轮的文件。
+        """
+        log_file = self._log
+        if log_file is None:
+            return
+        self._log = None
+        if proc is not None and proc.poll() is None:
+            threading.Thread(
+                target=self._wait_and_close_log, args=(proc, log_file),
+                name="mt-log-close", daemon=True,
+            ).start()
+            return
+        self._close_log_file(log_file)
 
     def healthy(self) -> bool:
         # 本机拒连一次要 ~2 秒，服务没起时 /api/status 要干等 6 秒，
@@ -179,6 +325,15 @@ class LlamaServer:
             return True
         return self.healthy()
 
+    @staticmethod
+    def _kill(pid: int) -> None:
+        flags = 0x08000000 if os.name == "nt" else 0
+        try:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           capture_output=True, creationflags=flags, timeout=10)
+        except Exception as e:  # noqa: BLE001
+            log.warning("taskkill pid %s failed: %s", pid, e)
+
     def stop(self, wait: bool = False, timeout: float = 15.0):
         """停掉翻译服务并确保显存/内存归还。
 
@@ -186,24 +341,16 @@ class LlamaServer:
         绝不按映像名杀——llama-server.exe 同时也是 Qwen3-ASR 的服务进程，
         按名字杀会把识别侧车一起干掉。
         """
-        flags = 0x08000000 if os.name == "nt" else 0
         self._neg_until = 0.0   # 生命周期决策要看真实状态，别用缓存
-
-        def _kill(pid: int) -> None:
-            try:
-                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                               capture_output=True, creationflags=flags, timeout=10)
-            except Exception as e:  # noqa: BLE001
-                log.warning("taskkill pid %s failed: %s", pid, e)
 
         proc = self._proc
         if proc and proc.poll() is None:
-            _kill(proc.pid)
+            self._kill(proc.pid)
         elif self.healthy():
             pid = _pid_listening_on(PORT)
             if pid:
                 log.info("stopping external llama-server on port %d (pid %s)", PORT, pid)
-                _kill(pid)
+                self._kill(pid)
             else:
                 log.info("llama-server 在运行但不在端口 %d，不动它", PORT)
         if wait:
@@ -218,27 +365,25 @@ class LlamaServer:
                         pass
                 time.sleep(0.5)
         self._proc = None
+        self._close_log_after_exit(proc)
         log.info("llama-server stopped")
 
-    def start(self, wait_seconds: int = 180) -> bool:
-        with self._lock:
-            self._neg_until = 0.0   # 同上：起服务是生命周期决策，弃用缓存
-            if self.healthy():
-                return True
-            if not os.path.exists(LLAMA_BIN):
-                raise RuntimeError(f"找不到推理引擎: {LLAMA_BIN}")
-            path = model_path()
-            if not path or not os.path.exists(path):
-                raise RuntimeError(f"找不到翻译模型: {path or '（未设置）'}")
-            from . import hardware
+    def _launch(self, path: str, setup: dict, wait_seconds: int) -> bool:
+        """按给定参数起一次服务，等到健康为止；起不来抛 RuntimeError。
 
-            # 显卡装不下就整份退回 CPU（-ngl 0）；线程数也按档位给
-            setup = hardware.setup("mt")
-            log.info("starting llama-server (%s, ngl=%s) ...", setup["device"], setup["ngl"])
-            flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
-            log_dir = os.path.join(ROOT, "logs")
-            os.makedirs(log_dir, exist_ok=True)
-            self._log = open(os.path.join(log_dir, "llama-server.log"), "a", encoding="utf-8")
+        单独抽出来是为了「显卡起不来 → 换 CPU 再来一次」能复用同一条路，
+        不用把 Popen 参数写两遍（写两遍迟早改一处漏一处）。
+        """
+        log.info("starting llama-server (%s, ngl=%s, t=%s) ...",
+                 setup["device"], setup["ngl"], setup["threads"])
+        flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+        log_dir = os.path.join(ROOT, "logs")
+        os.makedirs(log_dir, exist_ok=True)
+        # 重开前先收掉上一轮残留句柄；正常 stop/discard 已摘下时这里是空操作。
+        self._close_log_after_exit(self._proc)
+        log_file = open(os.path.join(log_dir, "llama-server.log"), "a", encoding="utf-8")
+        self._log = log_file
+        try:
             self._proc = subprocess.Popen(
                 [
                     LLAMA_BIN,
@@ -254,20 +399,69 @@ class LlamaServer:
                     "--port", str(PORT),
                     "--no-webui",
                 ],
-                stdout=self._log,
+                stdout=log_file,
                 stderr=subprocess.STDOUT,
                 creationflags=flags,
             )
-            set_low_priority(self._proc)
-            deadline = time.time() + wait_seconds
-            while time.time() < deadline:
-                if self.healthy():
-                    log.info("llama-server ready")
-                    return True
-                if self._proc.poll() is not None:
-                    raise RuntimeError("llama-server 启动失败，请看 logs/llama-server.log")
-                time.sleep(2)
-            raise RuntimeError("llama-server 启动超时")
+        except Exception:
+            self._close_log_file(log_file)
+            if self._log is log_file:
+                self._log = None
+            raise
+        set_low_priority(self._proc)
+        deadline = time.time() + wait_seconds
+        while time.time() < deadline:
+            if self.healthy():
+                log.info("llama-server ready")
+                return True
+            if self._proc.poll() is not None:
+                raise RuntimeError("llama-server 启动失败，请看 logs/llama-server.log")
+            time.sleep(2)
+        raise RuntimeError("llama-server 启动超时")
+
+    def _discard(self) -> None:
+        """清掉上一次起失败的进程（已退出就只清引用）。"""
+        proc = self._proc
+        if proc and proc.poll() is None:
+            self._kill(proc.pid)
+        self._proc = None
+        # 启动失败的进程通常已退出；若 taskkill 尚未收敛，后台等它退出再关。
+        self._close_log_after_exit(proc)
+
+    def start(self, wait_seconds: int = 180) -> bool:
+        with self._lock:
+            self._neg_until = 0.0   # 同上：起服务是生命周期决策，弃用缓存
+            if self.healthy():
+                return True
+            if not os.path.exists(LLAMA_BIN):
+                raise RuntimeError(f"找不到推理引擎: {LLAMA_BIN}")
+            path = model_path()
+            if not path or not os.path.exists(path):
+                raise RuntimeError(f"找不到翻译模型: {path or '（未设置）'}")
+            from . import hardware
+
+            # 显卡装不下就整份退回 CPU（-ngl 0）；线程数也按档位给
+            setup = hardware.setup("mt")
+            try:
+                ok = self._launch(path, setup, wait_seconds)
+                if int(setup.get("ngl") or 0):
+                    # 这次显卡起来了：清掉上次「已回落 CPU」的记录，别一直挂着
+                    hardware.note_fallback("mt", "")
+                return ok
+            except RuntimeError as e:
+                cpu = hardware.cpu_setup("mt")
+                if int(setup.get("ngl") or 0) == 0:
+                    # 本来就是 CPU 档：再退也没得退，直接报给调用方
+                    raise
+                # 显卡档起不来（驱动太老 / CUDA 运行库缺 / 显存被别的进程抢走）：
+                # 整份退回 CPU 重试一次。宁可慢，也别让翻译停在「启动失败」上。
+                log.warning("llama-server 在显卡上起不来（%s），改用 CPU 重试", e)
+                self._discard()
+                ok = self._launch(path, cpu, min(wait_seconds, 300))
+                if ok:
+                    hardware.note_fallback(
+                        "mt", "翻译服务在显卡上起不来，已自动改用 CPU 推理（明显更慢）")
+                return ok
 
 
 _server = LlamaServer()
@@ -333,7 +527,7 @@ def _translate_once(lines: list[str], tgt: str, timeout: int = 180,
     on_line(idx0based, text)：生成过程中每当一条编号译文完整出现就回调，
     供流式上屏；只是展示层的尽力而为，最终以 _parse_numbered 的结果为准。
     """
-    # Hy-MT3 单轮格式：无 system，固定指令在前，编号条目随后。
+    # 单轮格式：无 system，固定指令在前，编号条目随后。
     # 实测（scripts/_mt_probe.py）：编号批量 1:1 保留，带上文前缀也不破坏对齐。
     user = PROMPT_TMPL.format(target=TARGET_NAMES.get(tgt, "Simplified Chinese"))
     if context:
@@ -398,6 +592,8 @@ def translate_lines(lines: list[str], tgt: str = "zh", progress=None) -> list[st
     progress(done, total, partial)：每**条**译文生成就回调（SSE 流式收割），
     partial 是到目前为止的译文列表（未完成位置为空串），调用方用它做流式上屏。
     """
+    from .textclean import strip_sentence_periods
+
     _server.start()
     result: list[str] = [""] * len(lines)
     total = len(lines)
@@ -416,7 +612,8 @@ def translate_lines(lines: list[str], tgt: str = "zh", progress=None) -> list[st
             if 0 <= gi < total:
                 if not result[gi]:
                     filled += 1
-                result[gi] = text
+                # 译文和原文同一套标点纪律：句号不进字幕（问号感叹号留着）
+                result[gi] = strip_sentence_periods(text)
                 _filled_progress()
 
         if not any(x.strip() for x in batch):
@@ -431,16 +628,25 @@ def translate_lines(lines: list[str], tgt: str = "zh", progress=None) -> list[st
         for attempt in range(3):
             try:
                 out = _translate_once(batch, tgt, context=context, on_line=_on_line)
+                # 非流式路径同样清一遍句号，和 _on_line 的结果保持一致
+                out = [strip_sentence_periods(x) for x in out]
                 result[start: start + len(batch)] = out
                 ok = True
                 break
+            except JobCancelled:
+                # 用户停止任务不是翻译失败：不能继续重试整批或逐行，
+                # 否则取消信号可能被普通异常处理吞掉数分钟。
+                raise
             except Exception as e:
                 log.warning("batch %d failed (%d): %s", start, attempt + 1, e)
                 time.sleep(1)
         if not ok:
             for i, line in enumerate(batch):
                 try:
-                    result[start + i] = _translate_once([line], tgt)[0]
+                    one = _translate_once([line], tgt)[0]
+                    result[start + i] = strip_sentence_periods(one)
+                except JobCancelled:
+                    raise
                 except Exception as e:
                     log.warning("single line %d failed: %s", start + i, e)
                     result[start + i] = line

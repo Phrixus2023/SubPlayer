@@ -1,4 +1,4 @@
-"""FastAPI 入口：两步式字幕工具（① 转录 → 人工确认 → ② 翻译 → 导出）。"""
+"""HTTP 入口：两步式字幕工具（① 转录 → 人工确认 → ② 翻译 → 导出）。"""
 from __future__ import annotations
 
 import logging
@@ -6,13 +6,15 @@ import os
 import time
 from logging.handlers import RotatingFileHandler
 from typing import Literal
+from urllib.parse import quote
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, Response, StreamingResponse
-from pydantic import BaseModel, ConfigDict
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import FileResponse, Response, StreamingResponse
 
 from . import jobs as jobs_mod
 from . import hardware
+from .httpapi import App, Schema
 from .jobs import cue_index_at, near_index_at
 from .subtitles import (
     FORMAT_META, apply_offset, build_ass, build_subtitle, get_style,
@@ -45,58 +47,60 @@ logging.basicConfig(
 )
 log = logging.getLogger("subtrans")
 
-app = FastAPI(title="subtrans", version="2.0")
+app = App(title="subtrans", version="2.0")
 
 
 # 识别语言（Whisper 常用语种，value 为 Whisper 语言代码）
+# 名字用语言自己的写法，和翻译下拉保持一致；只有本机缺字体的文字（印地语等）
+# 才写英文名。
 ASR_LANGS = [
     {"code": "auto", "label": "自动检测"},
-    {"code": "en", "label": "英语 English"},
-    {"code": "zh", "label": "中文 普通话"},
-    {"code": "yue", "label": "粤语"},
-    {"code": "ja", "label": "日语 日本語"},
-    {"code": "ko", "label": "韩语 한국어"},
-    {"code": "de", "label": "德语 Deutsch"},
-    {"code": "fr", "label": "法语 Français"},
-    {"code": "es", "label": "西语 Español"},
-    {"code": "ru", "label": "俄语 Русский"},
-    {"code": "pt", "label": "葡语 Português"},
-    {"code": "it", "label": "意语 Italiano"},
-    {"code": "nl", "label": "荷兰语"},
-    {"code": "pl", "label": "波兰语"},
-    {"code": "tr", "label": "土耳其语"},
-    {"code": "ar", "label": "阿拉伯语"},
-    {"code": "hi", "label": "印地语"},
-    {"code": "th", "label": "泰语"},
-    {"code": "vi", "label": "越南语"},
-    {"code": "id", "label": "印尼语"},
-    {"code": "uk", "label": "乌克兰语"},
-    {"code": "sv", "label": "瑞典语"},
-    {"code": "cs", "label": "捷克语"},
-    {"code": "el", "label": "希腊语"},
-    {"code": "he", "label": "希伯来语"},
-    {"code": "hu", "label": "匈牙利语"},
-    {"code": "fi", "label": "芬兰语"},
-    {"code": "da", "label": "丹麦语"},
-    {"code": "no", "label": "挪威语"},
+    {"code": "zh", "label": "中文"},
+    {"code": "yue", "label": "粵語"},
+    {"code": "en", "label": "English"},
+    {"code": "ja", "label": "日本語"},
+    {"code": "ko", "label": "한국어"},
+    {"code": "ru", "label": "Русский"},
+    {"code": "de", "label": "Deutsch"},
+    {"code": "fr", "label": "Français"},
+    {"code": "es", "label": "Español"},
+    {"code": "pt", "label": "Português"},
+    {"code": "it", "label": "Italiano"},
+    {"code": "nl", "label": "Nederlands"},
+    {"code": "pl", "label": "Polski"},
+    {"code": "tr", "label": "Türkçe"},
+    {"code": "ar", "label": "العربية"},
+    {"code": "hi", "label": "Hindi"},
+    {"code": "th", "label": "ไทย"},
+    {"code": "vi", "label": "Tiếng Việt"},
+    {"code": "id", "label": "Bahasa Indonesia"},
+    {"code": "uk", "label": "Українська"},
+    {"code": "sv", "label": "Svenska"},
+    {"code": "cs", "label": "Čeština"},
+    {"code": "el", "label": "Ελληνικά"},
+    {"code": "he", "label": "עברית"},
+    {"code": "hu", "label": "Magyar"},
+    {"code": "fi", "label": "Suomi"},
+    {"code": "da", "label": "Dansk"},
+    {"code": "no", "label": "Norsk"},
 ]
 
 
-class SegmentIn(BaseModel):
+class SegmentIn(Schema):
     start: float
     end: float
     text: str = ""
     translation: str = ""
 
 
-class SegmentsReq(BaseModel):
+class SegmentsReq(Schema):
     segments: list[SegmentIn]
     # 客户端载入时的句数：这是乐观锁，不是「新表有多长」。
     # 必填——少了它一次整体替换就能把整表冲掉（踩过一次）
     total: int
 
 
-class LocalReq(BaseModel):
+class LocalReq(Schema):
     path: str
     language: str = "auto"
     asr_engine: str = "qwen3"
@@ -105,7 +109,7 @@ class LocalReq(BaseModel):
     save_fmt: Literal["ass", "srt", "vtt", "ttml", "json", "md"] = "ass"
 
 
-class TranslateReq(BaseModel):
+class TranslateReq(Schema):
     target_lang: str = "zh"
     segments: list[SegmentIn] | None = None   # 人工改过的字幕；不给就用服务端现存的
     auto_save: bool = True
@@ -113,7 +117,7 @@ class TranslateReq(BaseModel):
     save_fmt: str = "ass"
 
 
-class SubtitleReq(BaseModel):
+class SubtitleReq(Schema):
     kind: str = "bilingual"        # source | target | bilingual
     # 可选值见 subtitles.FORMAT_META（ass/srt/vtt/ttml/json/md）。
     # 用 Literal 而不是自由字符串：写错格式给 422，比静默回落成 ASS 好排查
@@ -121,7 +125,7 @@ class SubtitleReq(BaseModel):
     segments: list[SegmentIn] | None = None
 
 
-class OffsetReq(BaseModel):
+class OffsetReq(Schema):
     offset: float = 0.0
 
 
@@ -166,10 +170,21 @@ def _subtitle_response(job, segments: list[dict], kind: str, fmt: str) -> Respon
     stem = os.path.splitext(job.source_name)[0]
     suffix = {"source": ".src", "target": ".tgt", "bilingual": ".zh"}[kind]
     filename = f"{stem}{suffix}.{ext}"
+    # RFC 6266/5987：filename* 必须百分号编码，裸中文会让部分客户端截断或乱码；
+    # 同时给纯 ASCII fallback，老客户端仍能拿到可识别的扩展名。
+    fallback = "".join(
+        c if 32 <= ord(c) < 127 and c not in '"\\' else "_" for c in filename
+    ).strip()
+    if not fallback or fallback.startswith("."):
+        fallback = f"subtitle.{ext}"
+    disposition = (
+        f'attachment; filename="{fallback}"; '
+        f"filename*=UTF-8''{quote(filename, safe='')}"
+    )
     return Response(
         content=content.encode("utf-8-sig" if bom else "utf-8"),
         media_type=media,
-        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
+        headers={"Content-Disposition": disposition},
     )
 
 
@@ -210,8 +225,11 @@ def job_list():
 
 @app.get("/api/jobs/{job_id}")
 def job_detail(job_id: str):
-    job = _get_job_or_404(job_id)
-    return job.to_dict()
+    _get_job_or_404(job_id)
+    try:
+        return jobs_mod.job_snapshot(job_id)
+    except KeyError as e:
+        raise HTTPException(404, "任务不存在") from e
 
 
 @app.post("/api/jobs/{job_id}/segments")
@@ -221,10 +239,8 @@ def job_segments_save(job_id: str, req: SegmentsReq):
     网页端把编辑内容塞在翻译/导出请求里带走，刷新即失；原生界面要真存，
     就得有这个入口。守卫逻辑在 jobs 层（执行中拒绝、句数对不上拒绝）。
     """
-    job = _get_job_or_404(job_id)
+    _get_job_or_404(job_id)
     segs = _seg_dicts(req.segments)
-    if not segs and job.segments:
-        raise HTTPException(409, "不能把字幕清空")
     try:
         jobs_mod.update_segments(job_id, segs, total=req.total)
     except ValueError as e:
@@ -232,7 +248,7 @@ def job_segments_save(job_id: str, req: SegmentsReq):
     return {"ok": True, "segments": len(segs)}
 
 
-class SavePrefsReq(BaseModel):
+class SavePrefsReq(Schema):
     save_kind: Literal["source", "target", "bilingual"]
     save_fmt: Literal["ass", "srt", "vtt", "ttml", "json", "md"]
 
@@ -241,32 +257,63 @@ class SavePrefsReq(BaseModel):
 def job_save_prefs(job_id: str, req: SavePrefsReq):
     """只记住该任务的导出/自动保存选择，不改字幕、不启动任务。"""
     job = _get_job_or_404(job_id)
-    job.save_kind = req.save_kind
-    job.save_fmt = req.save_fmt
-    jobs_mod.persist_meta(job)
+    try:
+        job = jobs_mod.update_meta(
+            job_id, save_kind=req.save_kind, save_fmt=req.save_fmt)
+    except KeyError as e:
+        raise HTTPException(404, "任务不存在") from e
     return {"ok": True, "save_kind": job.save_kind, "save_fmt": job.save_fmt}
 
 
 @app.post("/api/jobs/{job_id}/translate")
 def job_translate(job_id: str, req: TranslateReq):
     """② 把字幕（可含人工修改）提交回翻译阶段。"""
-    job = _get_job_or_404(job_id)
-    if job.status not in ("transcribed", "done", "cancelled"):
-        raise HTTPException(409, f"当前状态（{job.stage}）不能提交翻译，请先完成转录")
+    _get_job_or_404(job_id)  # 仅把不存在映射为 404；状态由服务层在锁内复核。
     segments = _seg_dicts(req.segments) if req.segments is not None else None
-    jobs_mod.submit_translate(job_id, segments=segments, target_lang=req.target_lang,
-                              auto_save=req.auto_save, save_kind=req.save_kind,
-                              save_fmt=req.save_fmt)
+    try:
+        jobs_mod.submit_translate(job_id, segments=segments, target_lang=req.target_lang,
+                                  auto_save=req.auto_save, save_kind=req.save_kind,
+                                  save_fmt=req.save_fmt)
+    except KeyError as e:
+        raise HTTPException(404, "任务不存在") from e
+    except ValueError as e:
+        raise HTTPException(409, str(e)) from e
     return {"ok": True}
+
+
+class TranslateTextReq(Schema):
+    """没有转录任务的本地字幕：直接把原文送进来翻。"""
+    lines: list[str]
+    target_lang: str = "zh"
+
+
+@app.post("/api/translate")
+def translate_text(req: TranslateTextReq):
+    """本地字幕翻译（播放器里的「本地字幕」没有 job，走不了 /api/jobs/{id}/translate）。
+
+    同步返回逐条译文，句数一条不差；长片靠 HTTP 长超时顶着，客户端放后台线程里等。
+    """
+    from .translator import translate_lines
+
+    lines = [str(x) for x in req.lines]
+    if not lines:
+        return {"translations": []}
+    out = translate_lines(lines, tgt=req.target_lang or "zh")
+    return {"translations": out}
 
 
 @app.post("/api/jobs/{job_id}/cancel")
 def job_cancel(job_id: str):
     """请求取消正在执行的任务；真正的退出点在识别/翻译循环的检查点上。"""
     job = _get_job_or_404(job_id)
-    if job.status not in ("pending", "running", "translating"):
-        raise HTTPException(409, "任务不在执行中")
-    jobs_mod.request_cancel(job_id)
+    try:
+        # run_id 不进 API，因此这里用读取到的对象身份+当前代际由服务层复核；
+        # 若读取后发生重提，请求只能作用于它最初看到的那一轮（已结束则 409）。
+        jobs_mod.request_cancel(job_id, expected_run_id=job.run_id)
+    except KeyError as e:
+        raise HTTPException(404, "任务不存在") from e
+    except ValueError as e:
+        raise HTTPException(409, str(e)) from e
     return {"ok": True}
 
 
@@ -274,9 +321,28 @@ def job_cancel(job_id: str):
 def job_resume(job_id: str):
     """从断点继续转录（上次被取消/中断的任务）。"""
     job = _get_job_or_404(job_id)
-    if job.phase != "transcribe" or job.status not in ("interrupted", "cancelled"):
+    if job.status in jobs_mod.ACTIVE_STATUSES:
+        raise HTTPException(409, "任务正在执行，不能重复继续")
+    if job.phase != "transcribe" or job.status not in ("interrupted", "cancelled", "error"):
         raise HTTPException(409, "该任务不需要继续转录")
-    jobs_mod.resume_job(job_id)
+    try:
+        jobs_mod.resume_job(job_id)
+    except KeyError as e:
+        raise HTTPException(404, "任务不存在") from e
+    except ValueError as e:
+        raise HTTPException(409, str(e)) from e
+    return {"ok": True}
+
+
+@app.delete("/api/jobs/{job_id}")
+def job_delete(job_id: str):
+    """删除任务：内存里移掉，work 目录一起删。运行中的先取消再删。"""
+    try:
+        ok = jobs_mod.delete_job(job_id)
+    except ValueError as e:
+        raise HTTPException(409, str(e)) from e
+    if not ok:
+        raise HTTPException(404, "没有这个任务")
     return {"ok": True}
 
 
@@ -284,9 +350,12 @@ def job_resume(job_id: str):
 def job_export(job_id: str, req: SubtitleReq):
     """按（可含人工修改的）字幕生成下载文件，命名规则只在后端这一处。"""
     job = _get_job_or_404(job_id)
-    segments = _seg_dicts(req.segments) if req.segments is not None else job.segments
-    if not segments:
-        raise HTTPException(409, "还没有字幕内容")
+    try:
+        segments = jobs_mod.export_segments(job_id, req.segments)
+    except KeyError as e:
+        raise HTTPException(404, "任务不存在") from e
+    except ValueError as e:
+        raise HTTPException(409, str(e)) from e
     return _subtitle_response(job, segments, req.kind, req.fmt)
 
 
@@ -294,11 +363,23 @@ def job_export(job_id: str, req: SubtitleReq):
 def job_save(job_id: str, req: SubtitleReq):
     """存到源文件同目录（同名、带 .bak 备份，播放器能自动加载）。"""
     job = _get_job_or_404(job_id)
-    if req.segments is not None:
-        job.segments = _seg_dicts(req.segments)
-    if not job.segments:
-        raise HTTPException(409, "还没有字幕内容")
-    path = jobs_mod.save_subtitle(job, kind=req.kind, fmt=req.fmt)
+    requested = _seg_dicts(req.segments) if req.segments is not None else None
+    try:
+        if requested is not None:
+            # 与校对写回相同的活动状态/句数检查；失败时绝不先改 job.segments。
+            jobs_mod.update_segments(job_id, requested, total=None)
+            segments = jobs_mod.export_segments(job_id)
+        else:
+            segments = jobs_mod.export_segments(job_id)
+    except KeyError as e:
+        raise HTTPException(404, "任务不存在") from e
+    except ValueError as e:
+        raise HTTPException(409, str(e)) from e
+    # 保存只使用独立快照，避免文件 I/O 期间 worker 原地改共享 segments。
+    import copy
+    save_job = copy.copy(job)
+    save_job.segments = segments
+    path = jobs_mod.save_subtitle(save_job, kind=req.kind, fmt=req.fmt)
     return {"path": path}
 
 
@@ -319,12 +400,55 @@ def media(job_id: str):
                         headers={"Accept-Ranges": "bytes", "Cache-Control": "no-store"})
 
 
-class StyleReq(BaseModel):
+@app.get("/api/jobs/{job_id}/waveform")
+def job_waveform(job_id: str):
+    """时间轴用的音频峰值（二进制，格式见 waveform.py）。
+
+    第一次请求现算并缓存到任务目录，第二次直接读文件；
+    没有音轨 / 解码失败回 404，界面据此把波形带整条收掉，
+    而不是画一条看起来像"静音"的平线。
+    """
+    from . import waveform as waveform_mod
+
+    job = _get_job_or_404(job_id)
+    data = waveform_mod.peek(job_id)
+    if data is None:
+        data = waveform_mod.build(job_id, jobs_mod.media_file(job))
+    if not data:
+        raise HTTPException(404, "没有音频波形")
+    return Response(data, media_type="application/octet-stream",
+                    headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/waveform")
+def local_waveform(path: str = ""):
+    """按媒体路径出波形：本地文件播放没有任务 id 时走这里。
+
+    缓存键是路径哈希（waveform.py::path_key），落在 work/local-<hash>/，
+    第二次打开直接读文件。没有音轨 / 解码失败同样回 404，界面收掉波形带。
+    """
+    from . import waveform as waveform_mod
+
+    if not path:
+        raise HTTPException(400, "缺少 path")
+    if not os.path.isfile(path):
+        raise HTTPException(404, "媒体文件不存在")
+    key = waveform_mod.path_key(path)
+    data = waveform_mod.peek(key)
+    if data is None:
+        data = waveform_mod.build(key, path)
+    if not data:
+        raise HTTPException(404, "没有音频波形")
+    return Response(data, media_type="application/octet-stream",
+                    headers={"Cache-Control": "no-store"})
+
+
+class StyleReq(Schema):
     """PUT /api/subtitle-style：只传要改的项，数值会被钳到合法范围。
 
     未知字段直接 422：样式项写错了要当场知道，不能被悄悄丢掉。
     """
-    model_config = ConfigDict(extra="forbid")
+    extra = "forbid"
 
     font: str | None = None
     fs_main: float | None = None
@@ -340,19 +464,27 @@ class StyleReq(BaseModel):
     reset: bool = False
 
 
-class ModelsReq(BaseModel):
+class ModelsReq(Schema):
     """切模型：只给要改的那一栏，另一栏不动。"""
 
-    model_config = ConfigDict(extra="forbid")
+    extra = "forbid"
 
     asr: str | None = None
     mt: str | None = None
 
 
-class LiveReq(BaseModel):
+class ModelDownloadReq(Schema):
+    """下一份缺失的权重：只给模型库里那份的 key。"""
+
+    extra = "forbid"
+
+    key: str
+
+
+class LiveReq(Schema):
     """看直播：给一个抖音直播间地址或房间号。"""
 
-    model_config = ConfigDict(extra="forbid")
+    extra = "forbid"
 
     url: str = ""
 
@@ -393,38 +525,76 @@ def set_models(req: ModelsReq):
     实际推理的是 B，出了问题根本查不出来。停掉不影响已有任务数据，下次转录/翻译自动重启。
     """
     from . import models as models_mod
+    from .asr_engine import get_engine
 
-    before = models_mod.current(settings_file=MODEL_FILE)
+    # 必须先于任何设置写入/侧车停止检查；闸门持有任务锁直到切换结束，
+    # 与 submit/resume 的状态迁移互斥，避免检查后刚好挤进新任务。
     try:
-        after = models_mod.set_settings(asr=req.asr, mt=req.mt, settings_file=MODEL_FILE)
-    except ValueError as e:
-        raise HTTPException(422, str(e)) from e
+        with jobs_mod.model_switch_guard():
+            before = models_mod.current(settings_file=MODEL_FILE)
+            try:
+                after = models_mod.set_settings(asr=req.asr, mt=req.mt, settings_file=MODEL_FILE)
+            except ValueError as e:
+                raise HTTPException(422, str(e)) from e
 
-    stopped = []
-    if after["asr"] != before["asr"]:
-        eng = get_engine()
-        if eng.ready:
-            eng.unload()
-            stopped.append("识别")
-        log.info("识别模型切到 %s", after["asr"])
-    if after["mt"] != before["mt"]:
-        srv = get_server()
-        if srv.healthy():
-            srv.stop(wait=True)
-            stopped.append("翻译")
-        log.info("翻译模型切到 %s", after["mt"])
-    # 换权重 = 显存占用变了：档位（能不能并行、要不要退回 CPU）必须重算
-    hardware.reset_cache()
+            stopped = []
+            if after["asr"] != before["asr"]:
+                eng = get_engine()
+                if eng.ready:
+                    eng.unload()
+                    stopped.append("识别")
+                log.info("识别模型切到 %s", after["asr"])
+            if after["mt"] != before["mt"]:
+                srv = get_server()
+                if srv.healthy():
+                    srv.stop(wait=True)
+                    stopped.append("翻译")
+                log.info("翻译模型切到 %s", after["mt"])
+            # 换权重 = 显存占用变了：档位（能不能并行、要不要退回 CPU）必须重算
+            hardware.reset_cache()
+    except jobs_mod.ActiveJobsError as e:
+        raise HTTPException(409, str(e)) from e
     return {**_models_payload(), "stopped": stopped}
 
 
+@app.get("/api/models/library")
+def models_library():
+    """模型库：**一个模型一个条目**（主权重 + 投影等文件在 `files` 里），
+    本地在不在、缺的在下到哪一步了。
+
+    和 `/api/models` 分开：那个回答「现在能用哪些」，这个回答「本该有哪些」——
+    缺失的模型根本不会出现在扫描清单里，界面就永远看不见它们缺了。
+    """
+    from . import model_lib
+
+    return {"models": model_lib.inventory()}
+
+
+@app.post("/api/models/download")
+def models_download(req: ModelDownloadReq):
+    """给一个模型名（`qwen3-asr` 这种，不是文件路径），把它缺的文件全下回来。
+
+    按 魔搭 → HF 镜像 → HF 官方 的顺序探测通路，第一个通的源开始下载。
+    立刻返回（下载在后台线程），进度靠再查 `/api/models/library`。
+    """
+    from . import model_lib
+
+    try:
+        job = model_lib.start(req.key)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"job": job}
+
+
 @app.get("/api/hardware")
-def hardware_info():
+def hardware_info(force: bool = False):
     """这台机器该怎么跑：内存/显存、每份权重吃多少、落在哪一档。
 
     纯诊断接口，界面上不必轮询（`/api/status` 和 `/api/models` 里都带着同一份）。
+    `force=1` 丢掉缓存重新探一次——模型页那个「重新检测」按钮走的就是这条，
+    否则十分钟内拿到的还是上次的快照（插了显卡 / 换了驱动都看不出变化）。
     """
-    return {"hw": hardware.probe(), "plan": hardware.current(),
+    return {"hw": hardware.probe(force=force), "plan": hardware.current(force=force),
             "need": {"asr_mb": hardware.need_mb("asr"),
                      "mt_mb": hardware.need_mb("mt")}}
 
@@ -551,6 +721,65 @@ def live_hls_resource(token_with_suffix: str, request: Request):
     )
 
 
+class LiveStatusReq(Schema):
+    """批量探测：给直播列表画「在播/没播」状态点用。"""
+
+    urls: list[str] | None = None
+
+
+class LiveRecordReq(Schema):
+    """录制：`start` 前会先校验是否在播，没播直接 400 给原因。
+
+    `dir` 空 = 默认 `work/recordings`；`fmt` 是 flv / mp4 / mkv / ts，
+    非 flv 的话收尾时用 ffmpeg 转封装（不重编码）。
+    """
+
+    extra = "forbid"
+
+    url: str = ""
+    action: Literal["start", "stop"] = "start"
+    name: str = ""
+    dir: str = ""
+    fmt: str = "flv"
+
+
+@app.post("/api/live/status")
+def live_status(req: LiveStatusReq):
+    """一次问一批直播间在不在播。
+
+    并行探测，单条失败只影响自己；`live.resolve` 的 20 秒缓存让「列表每 30 秒
+    轮询一次」不会把抖音页面刷崩。
+    """
+    from . import live_rec
+
+    return {"items": live_rec.status_many(req.urls or [])}
+
+
+@app.post("/api/live/record")
+def live_record(req: LiveRecordReq):
+    """开始 / 停止后台录制。
+
+    录的是 CDN 原始 FLV，不转码；`fmt` 非 flv 时收尾自动换壳。
+    默认落在 `work/recordings/主播名_时间.扩展名`，`dir` 可以改。
+    """
+    from . import live, live_rec
+
+    try:
+        if req.action == "start":
+            return live_rec.record_start(req.url, req.name, req.dir, req.fmt)
+        return live_rec.record_stop(req.url)
+    except live.LiveError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.get("/api/live/records")
+def live_records():
+    """当前所有录制任务（在录的和录完的），列表上「录制中」就靠它。"""
+    from . import live_rec
+
+    return {"items": live_rec.list_jobs()}
+
+
 @app.get("/api/subtitle-style")
 def subtitle_style():
     """当前字幕样式。网页播放器和任何外部界面都用这一份。"""
@@ -580,7 +809,10 @@ def job_subtitles_ass(job_id: str, request: Request, mode: str = "bilingual"):
     """
     job = _get_job_or_404(job_id)
     mode = mode if mode in ("source", "target", "bilingual") else "bilingual"
-    segs = job.display_segments()
+    try:
+        _job_snapshot, segs = jobs_mod.playback_snapshot(job_id)
+    except KeyError as e:
+        raise HTTPException(404, "任务不存在") from e
     if not segs:
         raise HTTPException(409, "还没有字幕内容")
     # 外部播放器不知道「偏移」这回事，时间轴在这里就校正好
@@ -589,7 +821,7 @@ def job_subtitles_ass(job_id: str, request: Request, mode: str = "bilingual"):
     # 最后一项不能省：改一个错字、把某句挪 0.1 秒，前面几项都不变，
     # 只有签名会让播放器重新拉一次（否则它一直收到 304，改了也看不见）。
     etag = (f'W/"{job_id}-{len(segs)}-{job.status}-{job.sub_offset:.3f}'
-            f'-s{style_rev()}-h{segments_sig(segs):08x}"')
+            f'-s{style_rev()}-m{mode}-h{segments_sig(segs):08x}"')
     if request.headers.get("if-none-match") == etag:
         return Response(status_code=304, headers={"ETag": etag})
     return Response(
@@ -606,7 +838,10 @@ def job_subtitles_ass(job_id: str, request: Request, mode: str = "bilingual"):
 def job_state(job_id: str):
     """外部播放器轮询用的轻量状态（比拉整个 job 详情小得多）。"""
     job = _get_job_or_404(job_id)
-    segs = job.display_segments()
+    try:
+        job, segs = jobs_mod.playback_snapshot(job_id)
+    except KeyError as e:
+        raise HTTPException(404, "任务不存在") from e
     return {
         "id": job.id,
         "status": job.status,
@@ -635,7 +870,7 @@ def job_state(job_id: str):
 PLAYBACK_TIMEOUT = 10.0
 
 
-class PlaybackReq(BaseModel):
+class PlaybackReq(Schema):
     position: float = 0.0       # 媒体时间轴上的秒数
     paused: bool = False
     duration: float = 0.0
@@ -686,6 +921,9 @@ def job_playback(job_id: str):
 def job_offset(job_id: str, req: OffsetReq):
     """保存字幕整体偏移（秒）——ASR 时间轴的系统性早晚在这里校正。"""
     job = _get_job_or_404(job_id)
-    job.sub_offset = max(-10.0, min(10.0, float(req.offset or 0.0)))
-    jobs_mod.persist_meta(job)
+    try:
+        job = jobs_mod.update_meta(
+            job_id, sub_offset=max(-10.0, min(10.0, float(req.offset or 0.0))))
+    except KeyError as e:
+        raise HTTPException(404, "任务不存在") from e
     return {"offset": job.sub_offset}

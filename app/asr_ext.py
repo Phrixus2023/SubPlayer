@@ -18,9 +18,14 @@ import urllib.error
 import urllib.request
 import wave
 
-import numpy as np
-
 log = logging.getLogger("subtrans.asr_ext")
+
+
+def _np():
+    """numpy 惰性导入：只有真正跑转录时才加载，纯播放/浏览态的后端不必背着它。"""
+    import numpy
+
+    return numpy
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VENDOR_LLAMA = os.path.join(ROOT, "vendor", "llama", "llama-server.exe")
@@ -78,6 +83,7 @@ def available() -> dict[str, bool]:
 
 def speech_segments(wav_path: str, sr: int = 16000, progress=None) -> list[tuple[float, float]]:
     """返回 [(start, end)]，按 60 秒块跑 silero VAD，块边界处断开的两段合并。"""
+    np = _np()
     import soundfile as sf
     from faster_whisper.vad import VadOptions, get_speech_timestamps
 
@@ -114,6 +120,7 @@ def speech_segments(wav_path: str, sr: int = 16000, progress=None) -> list[tuple
 
 
 def read_slice(wav_path: str, start: float, end: float, sr: int = 16000) -> np.ndarray:
+    np = _np()
     import soundfile as sf
     with sf.SoundFile(wav_path) as f:
         f.seek(int(start * sr))
@@ -124,6 +131,7 @@ def read_slice(wav_path: str, start: float, end: float, sr: int = 16000) -> np.n
 
 
 def to_wav_bytes(samples: np.ndarray, sr: int = 16000) -> bytes:
+    np = _np()
     pcm = (np.clip(samples, -1.0, 1.0) * 32767).astype("<i2").tobytes()
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
@@ -214,7 +222,13 @@ def distribute_on_speech(parts: list[str], segs: list[tuple[float, float]]) -> l
 def _run_common(backend, wav_path: str, duration: float | None, progress,
                 on_segment=None, should_cancel=None, start_offset: float = 0.0,
                 language: str | None = None) -> list[dict]:
-    from .textclean import collapse_repeats, is_filler_noise, split_long_line
+    from .textclean import (
+        SUBTITLE_MAX_LINE,
+        collapse_repeats,
+        is_filler_noise,
+        split_long_line,
+        strip_sentence_periods,
+    )
 
     wins = speech_windows(wav_path)
     dur = duration or (wins[-1][1] if wins else 0.0)
@@ -243,10 +257,14 @@ def _run_common(backend, wav_path: str, duration: float | None, progress,
                 progress(min(1.0, we / dur))
             continue
         # 循环幻觉（呼吸声被复读成几百字）先折叠，再按句读切，超长的再硬切，
-        # 否则一条 500 字的行能把翻译的 max_tokens 撑爆
+        # 否则一条 500 字的行能把翻译的 max_tokens 撑爆。
+        # 切完再统一去掉句号（。．.）——断句靠句号做完了，字幕里不必显示它。
         parts: list[str] = []
         for p in split_text(collapse_repeats(text)):
-            parts.extend(split_long_line(p, 100))
+            for q in split_long_line(p, SUBTITLE_MAX_LINE):
+                q = strip_sentence_periods(q)
+                if q:
+                    parts.append(q)
         for seg in distribute_on_speech(parts, inner):
             if is_filler_noise(seg["text"]):
                 # 纯拟声行（呻吟/喘息的"嗯嗯啊啊"）对字幕是噪音，直接丢弃
@@ -306,6 +324,53 @@ class Qwen3Asr:
             self._neg_until = time.time() + 5.0
             return False
 
+    def _launch(self, gguf: str, proj: str, setup: dict, timeout: int = 240) -> bool:
+        """按给定参数起一次 ASR 侧车，等到健康为止；起不来抛 RuntimeError。"""
+        log.info("starting qwen3-asr server (%s, ngl=%s, t=%s) ...",
+                 setup["device"], setup["ngl"], setup["threads"])
+        log_dir = os.path.join(ROOT, "logs")
+        os.makedirs(log_dir, exist_ok=True)
+        if self._log is None or self._log.closed:
+            self._log = open(os.path.join(log_dir, "asr-server.log"), "a", encoding="utf-8")
+        flags = 0x08000000 if os.name == "nt" else 0
+        args = [VENDOR_LLAMA, "-m", gguf, "--mmproj", proj]
+        if setup["ngl"]:
+            # 投影上显卡只在真有显卡时加：CPU 档把这条也传过去，
+            # 少数构建会因为它去找 CUDA 设备而直接起不来
+            args.append("--mmproj-offload")
+        args += ["--jinja", "-ngl", str(setup["ngl"]), "-c", "4096",
+                 "-t", str(setup["threads"]),
+                 "--host", "127.0.0.1", "--port", str(QWEN_PORT), "--no-webui"]
+        self._proc = subprocess.Popen(
+            args, stdout=self._log, stderr=subprocess.STDOUT, creationflags=flags,
+        )
+        # 侧车会把核心吃满，压一压优先级别跟界面抢；导入放这里，纯播放态
+        # 的后端不必为此拖着 translator 那一串依赖。
+        from .translator import set_low_priority
+
+        set_low_priority(self._proc)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self._healthy():
+                log.info("qwen3-asr ready")
+                return True
+            if self._proc.poll() is not None:
+                raise RuntimeError("Qwen3-ASR 启动失败，详见 logs/asr-server.log")
+            time.sleep(2)
+        raise RuntimeError("Qwen3-ASR 启动超时")
+
+    def _discard(self) -> None:
+        """清掉上一次起失败的进程（已退出就只清引用）。"""
+        proc = self._proc
+        if proc and proc.poll() is None:
+            flags = 0x08000000 if os.name == "nt" else 0
+            try:
+                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                               capture_output=True, creationflags=flags, timeout=10)
+            except Exception:  # noqa: BLE001
+                proc.terminate()
+        self._proc = None
+
     def load(self, on_stage=None) -> None:
         self._neg_until = 0.0   # 生命周期决策弃用缓存
         if self._healthy():
@@ -333,34 +398,26 @@ class Qwen3Asr:
         if not plan["concurrent"]:
             release_for_vram()
 
-        log.info("starting qwen3-asr server (%s, ngl=%s) ...",
-                 setup["device"], setup["ngl"])
-        log_dir = os.path.join(ROOT, "logs")
-        os.makedirs(log_dir, exist_ok=True)
-        if self._log is None or self._log.closed:
-            self._log = open(os.path.join(log_dir, "asr-server.log"), "a", encoding="utf-8")
-        flags = 0x08000000 if os.name == "nt" else 0
-        args = [VENDOR_LLAMA, "-m", gguf, "--mmproj", proj]
-        if setup["ngl"]:
-            # 投影上显卡只在真有显卡时加：CPU 档把这条也传过去，
-            # 少数构建会因为它去找 CUDA 设备而直接起不来
-            args.append("--mmproj-offload")
-        args += ["--jinja", "-ngl", str(setup["ngl"]), "-c", "4096",
-                 "-t", str(setup["threads"]),
-                 "--host", "127.0.0.1", "--port", str(QWEN_PORT), "--no-webui"]
-        self._proc = subprocess.Popen(
-            args, stdout=self._log, stderr=subprocess.STDOUT, creationflags=flags,
-        )
-        set_low_priority(self._proc)
-        deadline = time.time() + 240
-        while time.time() < deadline:
-            if self._healthy():
-                log.info("qwen3-asr ready")
+        try:
+            ok = self._launch(gguf, proj, setup)
+            if setup["ngl"]:
+                hardware.note_fallback("asr", "")   # 这次显卡起来了，清掉旧记录
+            if not ok:
                 return
-            if self._proc.poll() is not None:
-                raise RuntimeError("Qwen3-ASR 启动失败，详见 logs/asr-server.log")
-            time.sleep(2)
-        raise RuntimeError("Qwen3-ASR 启动超时")
+        except RuntimeError as e:
+            if not int(setup.get("ngl") or 0):
+                raise   # 本来就是 CPU 档，没得退
+            # 显卡档起不来：去掉 --mmproj-offload、整份退回 CPU 再试一次。
+            # 这条路走通时用户只会觉得「慢」，而不是「一按开始就报错」。
+            cpu = hardware.cpu_setup("asr")
+            log.warning("Qwen3-ASR 在显卡上起不来（%s），改用 CPU 重试", e)
+            self._discard()
+            if on_stage:
+                on_stage("显卡上加载失败，改用 CPU 加载识别模型（会明显更慢）")
+            ok = self._launch(gguf, proj, cpu)
+            if ok:
+                hardware.note_fallback(
+                    "asr", "识别服务在显卡上起不来，已自动改用 CPU 推理（明显更慢）")
 
     def unload(self) -> None:
         proc = self._proc

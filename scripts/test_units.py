@@ -20,7 +20,12 @@ from app.subtitles import (  # noqa: E402
 reset_style()
 from app.translator import _parse_numbered  # noqa: E402
 from app.asr_ext import distribute_on_speech, split_text  # noqa: E402
-from app.textclean import collapse_repeats, is_filler_noise, split_long_line  # noqa: E402
+from app.textclean import (  # noqa: E402
+    SUBTITLE_MAX_LINE,
+    collapse_repeats,
+    is_filler_noise,
+    split_long_line,
+)
 
 PASS = 0
 
@@ -76,6 +81,11 @@ ok("SRT 长行按语种折行(最多两行/条)",
 ass = build_ass([{"start": 1.0, "end": 2.0, "text": "{x}Hi", "translation": "你好"}], mode="bilingual")
 ok("ASS 译文在上", "Dialogue: 0,0:00:01.00,0:00:02.00,Main,,0,0,0,,你好\\N{\\rSub}(x)Hi" in ass, ass)
 ok("ASS 花括号消毒", "{x}" not in ass and "(x)" in ass)
+# 一行 40 字（转录的硬上限）必须原样落在一条字幕的两行里，不许再折
+ok("折行宽默认 40", get_style()["wrap_cjk"] == 40 and get_style()["wrap_latin"] == 40, str(get_style()))
+ass40 = build_ass([{"start": 1.0, "end": 2.0, "text": "字" * 40, "translation": "字" * 40}], mode="bilingual")
+last = [ln for ln in ass40.splitlines() if ln.startswith("Dialogue:")][-1]
+ok("双语 40 字各一行", last.count("\\N") == 1, last)
 ok("ASS 港片字号", "Style: Main,Microsoft YaHei,36," in ass and "Style: Sub,Microsoft YaHei,30," in ass)
 
 # ---- VTT：浏览器 <track> 直读，时间用点号 ----
@@ -141,6 +151,22 @@ for _fmt in EXPORT_FORMATS:
     ok(f"下载 {_fmt}：MIME", _r.media_type == _mime, _r.media_type)
     ok(f"下载 {_fmt}：BOM {'有' if _bom else '无'}",
        (_r.body[:3] == b"\xef\xbb\xbf") == _bom)
+
+# 中文文件名不能以裸 UTF-8 放进 filename*；必须百分号编码并保留 ASCII fallback。
+_cn_job = _FakeJob()
+_cn_job.source_name = "我的 视频.mp4"
+_cn_cd = _main._subtitle_response(_cn_job, segs, "bilingual", "srt").headers["content-disposition"]
+from urllib.parse import unquote as _unquote  # noqa: E402
+
+ok("下载中文文件名带 ASCII fallback", 'filename="__ __.zh.srt"' in _cn_cd
+   and "filename*=UTF-8''" in _cn_cd, _cn_cd)
+# Starlette 响应头必须能按 ASGI 的 latin-1 编码进原始字节。
+_cn_cd.encode("latin-1")
+ok("下载中文文件名 RFC5987 编码", "filename*=UTF-8''" in _cn_cd
+   and "%E6%88%91%E7%9A%84%20%E8%A7%86%E9%A2%91.zh.srt" in _cn_cd
+   and "我的" not in _cn_cd, _cn_cd)
+_ok_filename = _cn_cd.split("filename*=UTF-8''", 1)[1]
+ok("下载中文文件名解码正确", _unquote(_ok_filename) == "我的 视频.zh.srt", _ok_filename)
 
 # ---- 字幕样式：唯一真源，改了导出和播放器一起变 ----
 ok("样式默认值", get_style() == STYLE_DEFAULTS, get_style())
@@ -536,11 +562,24 @@ ok("折叠单字循环", collapse_repeats("嗯" * 50) == "嗯嗯…", collapse_r
 ok("折叠带标点循环", collapse_repeats("ああ、" * 155) == "ああ、ああ、…", collapse_repeats("ああ、" * 155))
 ok("正常对话不动", collapse_repeats("今天天气真好。") == "今天天气真好。")
 ok("笑声适度折叠", collapse_repeats("哈" * 15) == "哈哈…", collapse_repeats("哈" * 15))
-parts = split_long_line("呃" + "，好" * 120, 100)
-ok("无句读长行硬切", len(parts) >= 3 and all(len(p) <= 100 for p in parts), str([len(p) for p in parts]))
-parts = split_long_line("第一句。第二句。" * 40, 100)
-ok("带句读长行沿标点切", len(parts) >= 3 and all(len(p) <= 110 for p in parts), str([len(p) for p in parts]))
-ok("短行不切", split_long_line("你好", 100) == ["你好"])
+parts = split_long_line("呃" + "，好" * 120)
+ok("无句读长行硬切", len(parts) >= 6 and all(len(p) <= SUBTITLE_MAX_LINE for p in parts), str([len(p) for p in parts]))
+parts = split_long_line("第一句。第二句。" * 40)
+ok("带句读长行沿标点切", len(parts) >= 3 and all(len(p) <= SUBTITLE_MAX_LINE for p in parts), str([len(p) for p in parts]))
+ok("短行不切", split_long_line("你好") == ["你好"])
+# 一行 30 字是硬上限：正好 30 不动，31 就切
+ok("正好 30 字不切", split_long_line("字" * 30) == ["字" * 30])
+parts = split_long_line("字" * 31)
+ok("31 字切成两行", len(parts) == 2 and all(len(p) <= 30 for p in parts) and min(len(p) for p in parts) >= 12, str([len(p) for p in parts]))
+# 超长句按段数均分：不能切出只剩「了」这种一两个字的尾巴
+parts = split_long_line("字" * 88)
+ok("88 字均匀三段", len(parts) == 3 and all(len(p) <= 30 for p in parts) and min(len(p) for p in parts) >= 20, str([len(p) for p in parts]))
+# 拉丁文优先落在空格上，别把单词拦腰切断
+parts = split_long_line("the quick brown fox jumps over the lazy dog and keeps running")
+ok("英文沿空格切", all(len(p) <= SUBTITLE_MAX_LINE for p in parts) and all(not p.startswith(" ") for p in parts), str(parts))
+# 标点优先：断点范围内若有逗号，就切在逗号后面
+parts = split_long_line("一" * 24 + "，" + "二" * 56)
+ok("优先断在标点上", parts[0].endswith("，") and len(parts[0]) <= SUBTITLE_MAX_LINE, str([len(p) for p in parts]))
 
 # ---- 流式翻译回调（打桩，不起真服务） ----
 from app import translator as _mt  # noqa: E402
@@ -687,8 +726,8 @@ _ass_off = build_ass(apply_offset(_off, 1.5), mode="bilingual")
 ok("偏移后的 ASS 时间对得上", "Dialogue: 0,0:00:11.50,0:00:13.50," in _ass_off, _ass_off)
 
 # ---- 外部播放器用的两个端点 ----
-from fastapi.testclient import TestClient  # noqa: E402
-from app.main import app as _fastapi_app  # noqa: E402
+from starlette.testclient import TestClient  # noqa: E402
+from app.main import app as _http_app  # noqa: E402
 import app.jobs as _jm  # noqa: E402
 
 _wb = Job(id="wbtest", source_name="demo.mp4", source_path=os.path.join(_d, "demo.mp4"),
@@ -700,7 +739,7 @@ _jm._jobs["wbtest"] = _wb          # 塞一个假任务进内存
 _real_workdir = _jm.WORK_DIR
 _jm.WORK_DIR = _d
 try:
-    with TestClient(_fastapi_app) as _c:
+    with TestClient(_http_app) as _c:
         _st = _c.get("/api/status")
         ok("状态端点返回 200", _st.status_code == 200, _st.status_code)
         ok("状态端点带语言与引擎", "languages" in _st.json() and "engines" in _st.json())
@@ -892,6 +931,10 @@ _job_dir(_r, "itp", status="interrupted", phase="transcribe", progress=0.55,
 # 老格式：final 落盘只有 segments、没有 offset（续跑点得从最后一条的 end 推回来）
 _job_dir(_r, "old", status="cancelled", phase="transcribe", progress=0.3,
          stage="转录已取消", segments=_seg)
+_job_dir(_r, "tre", status="error", phase="transcribe", progress=0.4,
+         stage="转录失败", segments=_seg, offset=33.0, error="asr boom")
+_job_dir(_r, "mte", status="error", phase="translate", progress=0.6,
+         stage="翻译失败", segments=_seg, error="mt boom")
 _workdir = jobs_mod.WORK_DIR
 jobs_mod.WORK_DIR = _r
 jobs_mod._jobs.clear()
@@ -899,6 +942,7 @@ try:
     jobs_mod.load_persisted_jobs()
     _cxl, _cxt, _itp = (jobs_mod._jobs[k] for k in ("cxl", "cxt", "itp"))
     _oldfmt = jobs_mod._jobs["old"]
+    _tre, _mte = jobs_mod._jobs["tre"], jobs_mod._jobs["mte"]
 finally:
     jobs_mod.WORK_DIR = _workdir
 
@@ -910,6 +954,12 @@ ok("取消(翻译)保留完整字幕", len(_cxt.segments) == 2, len(_cxt.segment
 ok("取消(翻译)不误标可续跑", _cxt.to_dict(False)["resumable"] is False)
 ok("中断任务恢复进度", abs(_itp.progress - 0.55) < 1e-6, _itp.progress)
 ok("老格式无 offset 时从字幕末条推算", abs(_oldfmt.ckpt_offset - 2.0) < 1e-6, _oldfmt.ckpt_offset)
+ok("转录失败恢复 segments/ckpt", len(_tre.segments) == 2 and len(_tre.ckpt_segments) == 2
+   and abs(_tre.ckpt_offset - 33.0) < 1e-6 and _tre.error == "asr boom")
+ok("转录失败可续跑但不可翻译", _tre.to_dict(False)["resumable"] is True)
+ok("翻译失败保留完整 segments 且不可转录续跑", len(_mte.segments) == 2
+   and not _mte.ckpt_segments and _mte.to_dict(False)["resumable"] is False
+   and _mte.error == "mt boom")
 
 # 取消收尾走的是 final 分支：续跑点必须照样落盘，否则重启后从 0 重跑 + 字幕重复
 _pj = Job(id="cxl2", source_name="x.mp4", source_path="x.mp4",
@@ -937,6 +987,20 @@ os.utime(os.path.join(_keep, "job.json"), (_now_t, _now_t))
 os.utime(_keep, (_old_t, _old_t))      # 目录很老，但 job.json 刚刚改过（改偏移/翻译完成）
 os.utime(os.path.join(_drop, "job.json"), (_old_t, _old_t))
 os.utime(_drop, (_old_t, _old_t))
+# recordings 是共享录制目录；其他无法识别的旧目录也不能按“过期目录”整棵删掉。
+_rec_dir = os.path.join(_sw, "recordings")
+os.makedirs(_rec_dir)
+_rec_file = os.path.join(_rec_dir, "old.flv")
+open(_rec_file, "wb").write(b"keep")
+_unknown_dir = os.path.join(_sw, "shared-cache")
+os.makedirs(_unknown_dir)
+_unknown_file = os.path.join(_unknown_dir, "keep.bin")
+open(_unknown_file, "wb").write(b"keep")
+for _p in (_rec_file, _rec_dir, _unknown_file, _unknown_dir):
+    os.utime(_p, (_old_t, _old_t))
+_hex_dir = os.path.join(_sw, "abcd1234ef56")
+os.makedirs(_hex_dir)
+os.utime(_hex_dir, (_old_t, _old_t))
 jobs_mod.WORK_DIR = _sw
 try:
     jobs_mod._sweep_work_dir()
@@ -944,6 +1008,9 @@ finally:
     jobs_mod.WORK_DIR = _workdir
 ok("仍在使用的老任务不被清理", os.path.isdir(_keep))
 ok("真正过期的任务被清理", not os.path.isdir(_drop))
+ok("无 job.json 的合法任务 id 仍可清理", not os.path.isdir(_hex_dir))
+ok("work/recordings 永不被任务清理删除", os.path.isfile(_rec_file))
+ok("无法识别的旧共享目录不被清理", os.path.isfile(_unknown_file))
 
 # ---- 字幕写回：原生编辑器的落盘入口 ----
 # 两条守卫是这里的重点：执行中不许写（会被检查点覆盖）、
@@ -1004,6 +1071,643 @@ try:
 finally:
     jobs_mod._jobs = _jobs_before
     jobs_mod.WORK_DIR = _workdir
+
+# ---- 重提/续跑：清取消标志、拒绝活动任务、error 按阶段重试 ----
+class _CaptureExecutor:
+    def __init__(self):
+        self.calls = []
+
+    def submit(self, fn, *args):
+        self.calls.append((fn, args))
+
+
+_retry_dir = tempfile.mkdtemp()
+_retry_jobs = {
+    "mtok": Job(id="mtok", source_name="x.mp4", source_path="x.mp4",
+                status="cancelled", phase="translate", cancel_requested=True,
+                segments=list(_seg)),
+    "ctrans": Job(id="ctrans", source_name="x.mp4", source_path="x.mp4",
+                  status="cancelled", phase="transcribe", segments=list(_seg)),
+    "itrans": Job(id="itrans", source_name="x.mp4", source_path="x.mp4",
+                  status="interrupted", phase="transcribe", segments=list(_seg)),
+    "asrerr": Job(id="asrerr", source_name="x.mp4", source_path="x.mp4",
+                  status="error", phase="transcribe", segments=list(_seg)),
+    "mterr": Job(id="mterr", source_name="x.mp4", source_path="x.mp4",
+                 status="error", phase="translate", segments=list(_seg)),
+    "rsume": Job(id="rsume", source_name="x.mp4", source_path="x.mp4",
+                 status="error", phase="transcribe", cancel_requested=True,
+                 segments=list(_seg), ckpt_segments=list(_seg), ckpt_offset=12.0),
+    "fresh": Job(id="fresh", source_name="x.mp4", source_path="x.mp4",
+                 status="error", phase="transcribe"),
+}
+_saved_jobs, jobs_mod._jobs = jobs_mod._jobs, _retry_jobs
+_saved_exec, jobs_mod._executor = jobs_mod._executor, _CaptureExecutor()
+_saved_workdir = jobs_mod.WORK_DIR
+jobs_mod.WORK_DIR = _retry_dir
+try:
+    _mtj = jobs_mod.submit_translate("mtok")
+    ok("重提翻译清除取消标志", _mtj.cancel_requested is False
+       and _mtj.status == "translating" and _mtj.run_id == 1)
+    ok("翻译重提进入单 worker 队列", len(jobs_mod._executor.calls) == 1
+       and jobs_mod._executor.calls[0][1][1] == 1, jobs_mod._executor.calls)
+    ok("活动任务禁止重复翻译", _raises(lambda: jobs_mod.submit_translate("mtok"))
+       and len(jobs_mod._executor.calls) == 1)
+    ok("has_active_jobs 识别翻译排队", jobs_mod.has_active_jobs() is True)
+    try:
+        _main.job_translate("asrerr", _main.TranslateReq())
+        _asr_api_status = 0
+    except _main.HTTPException as _e:
+        _asr_api_status = _e.status_code
+    ok("API 拒绝转录失败直接翻译", _asr_api_status == 409, _asr_api_status)
+    for _partial_id, _label in (("ctrans", "取消"), ("itrans", "中断")):
+        try:
+            jobs_mod.submit_translate(_partial_id)
+            _partial_ok = True
+        except ValueError:
+            _partial_ok = False
+        ok(f"{_label}的转录半成品不能直接翻译", not _partial_ok)
+        ok(f"{_label}拒绝翻译后仍保持原阶段",
+           _retry_jobs[_partial_id].status == "cancelled" if _partial_id == "ctrans"
+           else _retry_jobs[_partial_id].status == "interrupted")
+    _main.job_translate("mterr", _main.TranslateReq())
+    _mte2 = jobs_mod._jobs["mterr"]
+    ok("API 接受翻译失败重试", _mte2.status == "translating" and _mte2.error is None
+       and _mte2.cancel_requested is False)
+    _main.job_resume("rsume")
+    _rs = jobs_mod._jobs["rsume"]
+    ok("API 接受 error 转录续跑并清取消", _rs.status == "running"
+       and _rs.cancel_requested is False and _rs.run_id == 1)
+    ok("续跑传递已有断点", jobs_mod._executor.calls[-1][1][1] is True)
+    ok("活动任务禁止重复续跑", _raises(lambda: jobs_mod.resume_job("rsume")))
+    _fresh = jobs_mod.resume_job("fresh")
+    ok("无 ckpt 的转录失败允许从头跑", _fresh.status == "running"
+       and jobs_mod._executor.calls[-1][1][1] is False)
+    for _j in _retry_jobs.values():
+        if _j.status in jobs_mod.ACTIVE_STATUSES:
+            _j.status = "done"
+    ok("无活动任务时模型闸门放行", jobs_mod.has_active_jobs() is False)
+
+    # 旧 worker 在探测时长时被新一轮取代：随后的异常/finally 都不得覆盖新状态。
+    _stale = Job(id="stale", source_name="x.mp4", source_path="x.mp4",
+                 status="running", phase="transcribe", duration=0.0, run_id=1)
+    _retry_jobs["stale"] = _stale
+    _writes = []
+    _orig_probe = jobs_mod._probe_duration
+    _orig_write = jobs_mod._write_job_json
+
+    def _probe_then_replace(path):
+        _stale.run_id += 1
+        _stale.status = "translating"
+        _stale.stage = "新任务"
+        _stale.elapsed = 99.0
+        raise RuntimeError("stale failure")
+
+    def _record_write(job, data):
+        _writes.append((job.run_id, dict(data)))
+
+    jobs_mod._probe_duration = _probe_then_replace
+    jobs_mod._write_job_json = _record_write
+    try:
+        jobs_mod._run_transcribe(_stale, False, 1)
+    finally:
+        jobs_mod._probe_duration = _orig_probe
+        jobs_mod._write_job_json = _orig_write
+    ok("旧 worker 异常不覆盖新状态", _stale.status == "translating"
+       and _stale.stage == "新任务" and _stale.elapsed == 99.0)
+    ok("旧 worker finally 不落盘", _writes == [], _writes)
+finally:
+    jobs_mod._jobs = _saved_jobs
+    jobs_mod._executor = _saved_exec
+    jobs_mod.WORK_DIR = _saved_workdir
+
+# 写回与续跑的竞态：旧实现可在状态检查后被 resume_job 插入，导致正式字幕
+# 已更新但 ckpt_segments 仍是旧前缀，随后续跑覆盖用户校对。
+import threading as _threading  # noqa: E402
+from concurrent.futures import ThreadPoolExecutor as _TPE  # noqa: E402
+
+_race_dir = tempfile.mkdtemp()
+_race_job = Job(id="race1", source_name="x.mp4", source_path="x.mp4",
+                status="cancelled", phase="transcribe",
+                segments=[{"start": 0.0, "end": 1.0, "text": "old"}],
+                ckpt_segments=[{"start": 0.0, "end": 1.0, "text": "old"}],
+                ckpt_offset=1.0)
+_saved_race_jobs, jobs_mod._jobs = jobs_mod._jobs, {"race1": _race_job}
+_saved_race_exec, jobs_mod._executor = jobs_mod._executor, _CaptureExecutor()
+_saved_race_workdir = jobs_mod.WORK_DIR
+_saved_write_json = jobs_mod._write_job_json
+jobs_mod.WORK_DIR = _race_dir
+_race_started = _threading.Event()
+_race_release = _threading.Event()
+_race_original_write = jobs_mod._write_job_json
+_race_state = {"entered": False}
+
+
+def _block_snapshot(job, data):
+    # update_segments 在锁内生成快照后才调用；若锁错误地在写盘前释放，
+    # 这里会给 resume_job 一个明确的插入窗口。
+    if job.id == "race1" and data.get("segments", [{}])[0].get("text") == "user edit" \
+            and not _race_state["entered"]:
+        _race_state["entered"] = True
+        _race_started.set()
+        _race_release.wait(timeout=5)
+    _race_original_write(job, data)
+
+
+jobs_mod._write_job_json = _block_snapshot
+try:
+    _edit = [{"start": 0.0, "end": 1.0, "text": "user edit"}]
+    with _TPE(max_workers=2) as _pool:
+        _write_future = _pool.submit(jobs_mod.update_segments, "race1", _edit, 1)
+        assert _race_started.wait(timeout=5), "写回没有进入预期快照点"
+        _resume_future = _pool.submit(jobs_mod.resume_job, "race1")
+        time.sleep(0.1)
+        ok("写回临界区阻止续跑插入", not _resume_future.done(),
+           "resume_job 在写回快照完成前修改了任务")
+        _race_release.set()
+        _written_job = _write_future.result(timeout=5)
+        _resume_future.result(timeout=5)
+    # 写回先完成且仍为 cancelled，随后续跑才合法进入 running；它拿到的必须是
+    # 已同步的新 checkpoint，而不是旧前缀。
+    ok("写回与续跑顺序完成", _written_job.segments[0]["text"] == "user edit")
+    ok("续跑拿到校对后的 checkpoint",
+       _race_job.ckpt_segments[0]["text"] == "user edit"
+       and _race_job.ckpt_offset == 1.0, _race_job.ckpt_segments)
+    with open(os.path.join(_race_dir, "race1", "job.json"), encoding="utf-8") as _f:
+        _race_disk = json.load(_f)
+    ok("竞态后的持久化字幕与断点一致",
+       _race_disk["segments"][0]["text"] == "user edit"
+       and _race_disk["offset"] == 1.0, _race_disk.get("segments"))
+finally:
+    _race_release.set()
+    jobs_mod._write_job_json = _saved_write_json
+    jobs_mod._jobs = _saved_race_jobs
+    jobs_mod._executor = _saved_race_exec
+    jobs_mod.WORK_DIR = _saved_race_workdir
+
+# 模型切换：有活动任务时必须在任何设置写入/侧车停止前返回 409。
+_switch_jobs = {"busy-model": Job(
+    id="busymodel", source_name="x.mp4", source_path="x.mp4", status="running")}
+_saved_switch_jobs, jobs_mod._jobs = jobs_mod._jobs, _switch_jobs
+_saved_current = _models.current
+_saved_set = _models.set_settings
+_switch_calls = {"current": 0, "set": 0}
+
+
+def _unexpected_current(**kw):
+    _switch_calls["current"] += 1
+    return {"asr": _JA, "mt": _MT}
+
+
+def _unexpected_set(**kw):
+    _switch_calls["set"] += 1
+    raise AssertionError("active job must block settings write")
+
+
+_models.current = _unexpected_current
+_models.set_settings = _unexpected_set
+try:
+    try:
+        _main.set_models(_main.ModelsReq(asr=_OLD, mt=None))
+        _switch_status = 0
+    except _main.HTTPException as _e:
+        _switch_status = _e.status_code
+finally:
+    _models.current = _saved_current
+    _models.set_settings = _saved_set
+    jobs_mod._jobs = _saved_switch_jobs
+ok("活动任务时模型切换回 409", _switch_status == 409, _switch_status)
+ok("409 不改模型设置", _switch_calls == {"current": 0, "set": 0}, _switch_calls)
+
+# 显式空列表不是“没有传 segments”：必须拒绝并保留已有字幕。
+_empty_job = Job(id="emptyseg", source_name="x.mp4", source_path="x.mp4",
+                 status="cancelled", phase="translate",
+                 segments=[{"start": 0.0, "end": 1.0, "text": "keep"}])
+_saved_empty_jobs, jobs_mod._jobs = jobs_mod._jobs, {"emptyseg": _empty_job}
+try:
+    try:
+        jobs_mod.submit_translate("emptyseg", segments=[])
+        _empty_rejected = False
+    except ValueError:
+        _empty_rejected = True
+    ok("空 segments 不能清空已有字幕并提交翻译", _empty_rejected)
+    ok("空 segments 拒绝后原字幕保留",
+       len(_empty_job.segments) == 1 and _empty_job.status == "cancelled")
+finally:
+    jobs_mod._jobs = _saved_empty_jobs
+
+# 旧翻译 worker 的终态发布/落盘与重提竞态。屏障模拟“检查 run_id 后、旧快照
+# 写完前”的窗口；新实现的原子提交持锁经过屏障，因此重提不能插入。
+_term_dir = tempfile.mkdtemp()
+_term_job = Job(id="termrace", source_name="x.mp4", source_path="x.mp4",
+                status="translating", phase="translate",
+                segments=[{"start": 0.0, "end": 1.0, "text": "old"}])
+_saved_term_jobs, jobs_mod._jobs = jobs_mod._jobs, {"termrace": _term_job}
+_saved_term_exec, jobs_mod._executor = jobs_mod._executor, _CaptureExecutor()
+_saved_term_workdir = jobs_mod.WORK_DIR
+_saved_term_write = jobs_mod._write_job_json
+_saved_term_hw = None
+jobs_mod.WORK_DIR = _term_dir
+_term_started = _threading.Event()
+_term_release = _threading.Event()
+_term_entered = False
+_term_original_write = jobs_mod._write_job_json
+_term_resubmit_started = _threading.Event()
+_term_resubmit_original = jobs_mod.submit_translate
+
+
+def _observed_resubmit(*args, **kwargs):
+    _term_resubmit_started.set()
+    return _term_resubmit_original(*args, **kwargs)
+
+
+jobs_mod.submit_translate = _observed_resubmit
+
+
+def _block_terminal_snapshot(job, data):
+    global _term_entered
+    if job.id == "termrace" and data.get("status") == "cancelled" and not _term_entered:
+        _term_entered = True
+        _term_started.set()
+        assert _term_release.wait(timeout=5)
+    _term_original_write(job, data)
+
+
+jobs_mod._write_job_json = _block_terminal_snapshot
+# 避免真实 llama-server / 硬件探测。
+import app.hardware as _hw_mod  # noqa: E402
+_saved_hw_current = _hw_mod.current
+_hw_mod.current = lambda: {"keep_warm": True}
+import app.translator as _translator_mod  # noqa: E402
+_saved_translate_lines = _translator_mod.translate_lines
+
+
+def _cancel_translate(*args, **kwargs):
+    raise jobs_mod.JobCancelled()
+
+
+_translator_mod.translate_lines = _cancel_translate
+try:
+    _term_job.run_id = 1
+    with _TPE(max_workers=2) as _pool:
+        _old_future = _pool.submit(jobs_mod._run_translate, _term_job, 1)
+        assert _term_started.wait(timeout=5), "旧 worker 未进入终态快照"
+        # 旧实现此时 status 已是 cancelled 且锁已释放，submit 会成功并写新快照。
+        # 新实现仍持锁，因此这里应等待，直到旧终态快照完成。
+        _resubmit_future = _pool.submit(
+            jobs_mod.submit_translate, "termrace",
+            [{"start": 0.0, "end": 1.0, "text": "user-new"}],
+        )
+        assert _term_resubmit_started.wait(timeout=5), "重提线程没有开始执行"
+        # 等待者已启动且屏障仍未放行；此时若旧实现已释放锁，它必然能完成。
+        time.sleep(0.05)
+        ok("旧 worker 终态提交阻止重提插入", not _resubmit_future.done(),
+           "重提在旧终态快照完成前插入")
+        _term_release.set()
+        _old_future.result(timeout=5)
+        _new_job = _resubmit_future.result(timeout=5)
+    ok("重提递增 run_id", _new_job.run_id == 2 and _new_job.status == "translating")
+    with open(os.path.join(_term_dir, "termrace", "job.json"), encoding="utf-8") as _f:
+        _term_disk = json.load(_f)
+    ok("旧 worker 快照未覆盖重提",
+       _term_disk["status"] == "translating"
+       and _term_disk["segments"][0]["text"] == "user-new",
+       (_term_disk.get("status"), _term_disk.get("segments")))
+finally:
+    _term_release.set()
+    _translator_mod.translate_lines = _saved_translate_lines
+    _hw_mod.current = _saved_hw_current
+    jobs_mod._write_job_json = _saved_term_write
+    jobs_mod.submit_translate = _term_resubmit_original
+    jobs_mod._jobs = _saved_term_jobs
+    jobs_mod._executor = _saved_term_exec
+    jobs_mod.WORK_DIR = _saved_term_workdir
+
+# ---- R3：导出/保存、元数据删除、取消代际与翻译取消异常 ----
+_r3_dir = tempfile.mkdtemp()
+_r3_job = Job(id="r3save", source_name="x.mp4", source_path="x.mp4",
+              status="translating", phase="translate",
+              segments=[{"start": 0.0, "end": 1.0, "text": "old", "translation": "旧"}])
+_saved_r3_jobs, jobs_mod._jobs = jobs_mod._jobs, {"r3save": _r3_job}
+_saved_r3_workdir = jobs_mod.WORK_DIR
+jobs_mod.WORK_DIR = _r3_dir
+try:
+    _save_empty = _c.post("/api/jobs/r3save/save", json={"segments": []})
+    ok("/save 空列表返回 409 且不清空", _save_empty.status_code == 409
+       and len(_r3_job.segments) == 1 and _r3_job.segments[0]["text"] == "old",
+       _save_empty.text[:200])
+    _save_running = _c.post("/api/jobs/r3save/save", json={"segments": [
+        {"start": 0.0, "end": 1.0, "text": "replacement"}]})
+    ok("/save 不能在翻译中替换任务字幕", _save_running.status_code == 409
+       and len(_r3_job.segments) == 1 and _r3_job.segments[0]["text"] == "old",
+       _save_running.text[:200])
+
+    # 非活动任务同样不能借 /save 或 /segments 把已有字幕清空（R4 finding）。
+    _idle_job = Job(id="r3idle", source_name="y.mp4", source_path="y.mp4",
+                    status="transcribed", phase="transcribe",
+                    segments=[{"start": 0.0, "end": 1.0, "text": "keep"}])
+    jobs_mod._jobs["r3idle"] = _idle_job
+    _idle_save = _c.post("/api/jobs/r3idle/save", json={"segments": []})
+    ok("非活动任务 /save 空列表不清空字幕",
+       _idle_save.status_code == 409 and len(_idle_job.segments) == 1
+       and _idle_job.segments[0]["text"] == "keep", _idle_save.text[:200])
+    _idle_segs = _c.post("/api/jobs/r3idle/segments", json={
+        "segments": [], "total": 1})
+    ok("/segments 空列表不清空字幕",
+       _idle_segs.status_code == 409 and len(_idle_job.segments) == 1
+       and _idle_job.segments[0]["text"] == "keep", _idle_segs.text[:200])
+
+    _cancel_old_run = jobs_mod.request_cancel
+    _r3_job.status = "cancelled"
+    _r3_job.run_id = 7
+    try:
+        _cancel_old_run("r3save", expected_run_id=6)
+        _stale_cancel_ok = True
+    except ValueError:
+        _stale_cancel_ok = False
+    ok("迟到的取消不能作用于新 run", not _stale_cancel_ok and not _r3_job.cancel_requested)
+finally:
+    jobs_mod._jobs = _saved_r3_jobs
+    jobs_mod.WORK_DIR = _saved_r3_workdir
+
+# 元数据旧快照不得在写回后落盘，也不得在删除后重建目录。
+_meta_dir = tempfile.mkdtemp()
+_meta_job = Job(id="meta1", source_name="x.mp4", source_path="x.mp4",
+                status="cancelled", phase="translate",
+                segments=[{"start": 0.0, "end": 1.0, "text": "old"}])
+_saved_meta_jobs, jobs_mod._jobs = jobs_mod._jobs, {"meta1": _meta_job}
+_saved_meta_workdir = jobs_mod.WORK_DIR
+_saved_meta_write = jobs_mod._write_job_json
+jobs_mod.WORK_DIR = _meta_dir
+try:
+    jobs_mod.persist_meta(_meta_job)
+    _meta_started = _threading.Event()
+    _meta_release = _threading.Event()
+    _meta_entered = False
+
+    def _block_meta_snapshot(job, data):
+        global _meta_entered
+        if job.id == "meta1" and data.get("sub_offset") == -0.25 and not _meta_entered:
+            _meta_entered = True
+            _meta_started.set()
+            assert _meta_release.wait(timeout=5)
+        _saved_meta_write(job, data)
+
+    jobs_mod._write_job_json = _block_meta_snapshot
+    _meta_job.sub_offset = -0.25
+    with _TPE(max_workers=2) as _pool:
+        _meta_future = _pool.submit(jobs_mod.persist_meta, _meta_job)
+        assert _meta_started.wait(timeout=5)
+        _edit_future = _pool.submit(jobs_mod.update_segments, "meta1", [
+            {"start": 0.0, "end": 1.0, "text": "user-new"}], 1)
+        time.sleep(0.05)
+        ok("元数据写盘期间写回不能插入", not _edit_future.done())
+        _meta_release.set()
+        _meta_future.result(timeout=5)
+        _edit_future.result(timeout=5)
+    with open(os.path.join(_meta_dir, "meta1", "job.json"), encoding="utf-8") as _f:
+        _meta_disk = json.load(_f)
+    ok("元数据快照不会回退写回字幕",
+       _meta_disk["segments"][0]["text"] == "user-new", _meta_disk.get("segments"))
+
+    # 删除后的旧对象即使被再次 persist，也不能重建 job.json。
+    jobs_mod.delete_job("meta1")
+    jobs_mod.persist_meta(_meta_job)
+    ok("已删除任务的迟到元数据写盘不复活目录",
+       not os.path.exists(os.path.join(_meta_dir, "meta1", "job.json")))
+finally:
+    _meta_release.set()
+    jobs_mod._write_job_json = _saved_meta_write
+    jobs_mod._jobs = _saved_meta_jobs
+    jobs_mod.WORK_DIR = _saved_meta_workdir
+
+# JobCancelled 必须穿透批翻译与逐行兜底，不能被当成普通模型错误重试。
+_saved_once = _translator_mod._translate_once
+_cancel_calls = {"n": 0}
+
+
+def _cancel_once(*args, **kwargs):
+    _cancel_calls["n"] += 1
+    raise jobs_mod.JobCancelled()
+
+
+_translator_mod._translate_once = _cancel_once
+try:
+    try:
+        _translator_mod.translate_lines(["hello"], tgt="zh")
+        _cancel_propagated = False
+    except jobs_mod.JobCancelled:
+        _cancel_propagated = True
+    ok("翻译取消异常立即穿透重试", _cancel_propagated and _cancel_calls["n"] == 1,
+       _cancel_calls)
+finally:
+    _translator_mod._translate_once = _saved_once
+
+# ---- 直播录制：同 URL 并发启动只建一个 job；停止超时不能谎报成功 ----
+from app import live_rec as _lr  # noqa: E402
+
+_lr_jobs_saved = _lr._jobs
+_lr_starting_saved = _lr._starting
+_lr._jobs = {}
+_lr._starting = {}
+_lr_resolve_saved = _live.resolve
+_lr_out_saved = _lr.OUT_DIR
+_lr.OUT_DIR = tempfile.mkdtemp()
+_resolve_gate = _threading.Event()
+_resolve_entered = _threading.Event()
+_resolve_count = [0]
+_lr_loop_saved = _lr._loop
+_rec_stop = _threading.Event()
+_started_threads = []
+
+
+def _slow_resolve(url):
+    _resolve_count[0] += 1
+    _resolve_entered.set()
+    _resolve_gate.wait(timeout=5)
+    return {"room_id": "room1", "title": "并发房间"}
+
+
+def _controlled_loop(job):
+    _started_threads.append(job)
+    while not _rec_stop.wait(0.02):
+        pass
+    job["ended"] = time.time()
+
+
+class _FakeThread:
+    def __init__(self, alive=True):
+        self._alive = alive
+
+    def is_alive(self):
+        return self._alive
+
+    def join(self, timeout=None):
+        return None
+
+
+try:
+    _live.resolve = _slow_resolve
+    _lr._loop = _controlled_loop
+    with _TPE(max_workers=2) as _pool:
+        _f1 = _pool.submit(_lr.record_start, "https://live.test/room")
+        _resolve_entered.wait(timeout=5)
+        _f2 = _pool.submit(_lr.record_start, "https://live.test/room")
+        time.sleep(0.05)  # 让第二个调用进入启动等待，而不是重复 resolve
+        _resolve_gate.set()
+        _s1, _s2 = _f1.result(timeout=5), _f2.result(timeout=5)
+    ok("同 URL 并发 start 只解析/启动一次", _resolve_count[0] == 1
+       and _s1["path"] == _s2["path"] and len(_lr._jobs) == 1,
+       (_resolve_count, _s1, _s2))
+
+    _rec_stop.set()
+    if _started_threads:
+        _started_threads[0]["thread"].join(timeout=2)
+    _still = {
+        "url": "u", "path": "x.flv", "title": "t", "bytes": 1, "started": 0,
+        "hint": "", "stop": _threading.Event(), "resp": None, "ended": None,
+        "finalizing": False, "thread": _FakeThread(alive=True),
+    }
+    _lr._jobs["busy-stop"] = _still
+    _join_saved = _FakeThread.join
+    _FakeThread.join = lambda self, timeout=None: ok(
+        "停止最多等待 20 秒", timeout == 20.0, timeout)
+    try:
+        _stop_snap = _lr.record_stop("busy-stop")
+    finally:
+        _FakeThread.join = _join_saved
+    ok("join 超时仍存活时 stopped=false", _stop_snap["stopped"] is False
+       and _stop_snap["recording"] is True and _stop_snap["finalizing"] is False
+       and _stop_snap["stopping"] is True, _stop_snap)
+    _still["finalizing"] = True
+    _fin_snap = _lr._snapshot(_still)
+    ok("收尾阶段真实标记 finalizing 且不再算录制中",
+       _fin_snap["finalizing"] is True and _fin_snap["recording"] is False, _fin_snap)
+finally:
+    _rec_stop.set()
+    for _job in _started_threads:
+        _job["stop"].set()
+        _job["thread"].join(timeout=2)
+    _live.resolve = _lr_resolve_saved
+    _lr._loop = _lr_loop_saved
+    _lr.OUT_DIR = _lr_out_saved
+    _lr._jobs = _lr_jobs_saved
+    _lr._starting = _lr_starting_saved
+
+# ---- 翻译服务日志：重开先关旧句柄，进程存活时不得提前关闭 ----
+from app.translator import LlamaServer as _LlamaServer  # noqa: E402
+
+
+class _LogFile:
+    def __init__(self):
+        self.closed = 0
+        self.flushed = 0
+
+    def flush(self):
+        self.flushed += 1
+
+    def close(self):
+        self.closed += 1
+
+
+class _Proc:
+    def __init__(self, alive):
+        self.alive = alive
+        self.waited = 0
+        self.exited = _threading.Event()
+
+    def poll(self):
+        return None if self.alive else 0
+
+    def wait(self, timeout=None):
+        self.waited += 1
+        if self.alive:
+            self.exited.wait(timeout if timeout is not None else 1.0)
+        if self.alive:
+            raise TimeoutError("still running")
+        return 0
+
+    def finish(self):
+        self.alive = False
+        self.exited.set()
+
+
+_srv = _LlamaServer()
+_old_log = _LogFile()
+_srv._log = _old_log
+_srv._proc = _Proc(alive=False)
+_srv.healthy = lambda: False
+_srv.stop()
+ok("stop 关闭已退出进程的旧日志", _old_log.closed == 1 and _srv._log is None)
+
+_srv2 = _LlamaServer()
+_live_log = _LogFile()
+_live_proc = _Proc(alive=True)
+_srv2._log = _live_log
+_srv2._proc = _live_proc
+_srv2._close_log_after_exit(_live_proc)
+ok("进程仍活着时不关闭日志", _live_log.closed == 0 and _srv2._log is None)
+_live_proc.finish()
+for _ in range(100):
+    if _live_log.closed:
+        break
+    time.sleep(0.02)
+ok("旧进程退出后后台关闭旧日志", _live_log.closed == 1)
+
+# ---- 本机 HTTP：Host 防 DNS rebinding，写请求校验同源 Origin ----
+from app.httpapi import _host_allowed, _origin_allowed  # noqa: E402
+
+ok("本机 Host 与当前端口可用", _host_allowed("127.0.0.1:8765", 8765)
+   and _host_allowed("localhost:8765", 8765)
+   and _host_allowed("[::1]:8765", 8765))
+ok("默认 80 端口可省略", _host_allowed("127.0.0.1", 80))
+for _bad_host in (
+    "evil.example:8765", "127.0.0.1:8766", "127.0.0.1",
+    "localhost", "user@127.0.0.1:8765", "127.0.0.1:bad",
+):
+    ok(f"非法 Host 被拒绝：{_bad_host}", not _host_allowed(_bad_host, 8765))
+ok("无 Origin 的本机客户端不受影响", _origin_allowed(None, "127.0.0.1:8765"))
+ok("同源 Origin 写请求可用", _origin_allowed(
+    "http://127.0.0.1:8765", "127.0.0.1:8765"))
+for _bad_origin in (
+    "https://127.0.0.1:8765", "http://localhost:8765",
+    "http://127.0.0.1:8766", "https://evil.example", "null",
+):
+    ok(f"跨源写请求被拒绝：{_bad_origin}", not _origin_allowed(
+        _bad_origin, "127.0.0.1:8765"))
+
+# 直接调用 ASGI，验证中间件确实拦截，而不只是辅助函数正确。
+import asyncio as _asyncio  # noqa: E402
+
+
+def _asgi_status(method: str, host: str, origin: str | None = None) -> int:
+    headers = [(b"host", host.encode("latin-1"))]
+    if origin is not None:
+        headers.append((b"origin", origin.encode("latin-1")))
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+        "method": method, "scheme": "http", "path": "/api/status",
+        "raw_path": b"/api/status", "query_string": b"", "headers": headers,
+        "server": ("127.0.0.1", 8765), "client": ("127.0.0.1", 54321),
+    }
+    seen = []
+
+    async def _receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def _send(message):
+        if message["type"] == "http.response.start":
+            seen.append(message["status"])
+
+    _asyncio.run(_http_app(scope, _receive, _send))
+    return seen[0] if seen else 0
+
+
+ok("ASGI 拒绝非法 Host", _asgi_status("GET", "evil.example:8765") == 403)
+ok("ASGI 接受本机 Host", _asgi_status("GET", "127.0.0.1:8765") == 200)
+ok("ASGI 拒绝跨源 POST", _asgi_status("POST", "127.0.0.1:8765",
+                                       "http://evil.example") == 403)
+ok("ASGI 接受同源 POST 的校验并进入路由", _asgi_status(
+    "POST", "127.0.0.1:8765", "http://127.0.0.1:8765") in {404, 405, 422})
 
 # ---- 后端守护：后台进程必须真无窗口（否则关掉黑窗→后端死→又冒一个） ----
 import importlib.util as _ilu  # noqa: E402

@@ -1,0 +1,8 @@
+# HTTP 服务与字幕音频处理；识别/翻译推理走 vendor 侧车。
+# faster-whisper 提供 Silero VAD（asr_ext.speech_segments），即使主识别走
+# 其他引擎也需要它，因此不是可选的推理依赖。
+starlette==1.10.0
+uvicorn==0.54.0
+faster-whisper==1.2.1
+numpy>=2.0
+soundfile>=0.13
