@@ -9,6 +9,12 @@ __pycache__/
 rust/player/target/
 **/*.rs.bk
 
+# ---- 构建产物 / 打包产物（走 GitHub Release 上传，不入库）----
+# 安装包 140MB、绿色目录 600MB+，放进 git 历史里永远剔不掉
+dist/
+# 构建工具缓存：Inno Setup 便携版、llama.cpp 的 CUDA/Vulkan 构建包与备份
+.tools/
+
 # ---- 模型（体积巨大，另有 scripts/dl_gguf.py 下载）----
 models/
 
@@ -31,6 +37,17 @@ vendor/mpv/*.dll.a
 # ---- 界面截图 ----
 # 只在本机留档：多张含影视画面，不入库
 ui-*.png
+.screenshots/
+
+# ---- 演示素材 ----
+# 39MB 的动画片段，仅本机测试转录/翻译用，含影视版权，不随仓库分发
+samples/
+
+# ---- 内部文档（只留本地，不进公开仓库）----
+# 交接清单与生态构想稿含内部决策、踩坑记录和未公开规划
+HANDOVER.md
+docs/构想-Yao能力接入.md
+docs/开发记录-旧README.md
 
 # ---- 系统垃圾 ----
 Thumbs.db
@@ -40,3 +57,6 @@ desktop.ini
 # ---- 本机工作记录（开发助手写的项目备忘 / 日志，只在本机）----
 .workbuddy/
 .trae/
+
+# 本地预览产物（由 scripts/md_preview.py 生成）
+README.html
