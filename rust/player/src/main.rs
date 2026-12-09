@@ -1733,8 +1733,32 @@ impl PlayerApp {
         if !self.prepare_switch(switch)? {
             return Ok(false);
         }
-        self.open_media_now(media, subtitle)?;
+        self.open_media_now(media.clone(), subtitle.clone())?;
+        // 播放列表必须能看见正在播的东西：从命令行、启动恢复、任务中心或
+        // AI 命令打开的文件，也入队并标成当前项，否则「播放」页里是空的。
+        self.sync_playlist_current(&media, subtitle.as_deref());
         Ok(true)
+    }
+
+    /// 让列表和「正在播的媒体」对齐：已在队列里就只挪高亮，不在就追加一项。
+    fn sync_playlist_current(&mut self, media: &Path, subtitle: Option<&Path>) -> usize {
+        if let Some(index) = self
+            .playlist
+            .items()
+            .iter()
+            .position(|item| same_media_path(&item.media, media))
+        {
+            self.playlist.set_current(index);
+            return index;
+        }
+        let index = self
+            .playlist
+            .push(playlist::Item::new(
+                media.to_path_buf(),
+                subtitle.map(Path::to_path_buf),
+            ));
+        self.playlist.set_current(index);
+        index
     }
 
     /// 已确认旧表保存完成后的实际打开操作，不再做任何同步网络/磁盘等待。
@@ -1845,17 +1869,11 @@ impl PlayerApp {
             // 没有媒体：AI 接入模式下常见的开局，等命令来开文件
             eprintln!("没有媒体文件，等命令");
         } else {
-            // 走统一入口，字幕才会被安排上
-            // 命令行给的文件也进播放列表，这样列表里能看到它、能切回去
+            // 走统一入口，字幕会被安排上，这份媒体也会进播放列表
             let media = self.media.clone();
             let sub = self.subtitle.clone();
-            self.playlist.push(playlist::Item::new(media.clone(), sub.clone()));
-            match self.open_media(media, sub) {
-                Ok(true) => {
-                    self.playlist.set_current(0);
-                }
-                Ok(false) => {}
-                Err(e) => eprintln!("初始媒体打开失败：{e}"),
+            if let Err(e) = self.open_media(media, sub) {
+                eprintln!("初始媒体打开失败：{e}");
             }
         }
         Ok(())
@@ -4552,10 +4570,11 @@ impl PlayerApp {
 
     fn finish_close_job(&mut self, source: Option<PathBuf>) {
         if let Some(path) = source {
-            if let Err(e) = self.open_media_now(path, None) {
+            if let Err(e) = self.open_media_now(path.clone(), None) {
                 self.jobs.error = Some(e);
                 return;
             }
+            self.sync_playlist_current(&path, None);
         } else {
             self.clear_workbench_binding();
             self.media = PathBuf::new();
@@ -8050,6 +8069,26 @@ mod tests {
         assert_eq!(added, 0);
         assert_eq!(app.playlist.len(), 1);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sync_playlist_current_appends_once_and_follows_identity() {
+        // 外部打开（启动恢复、命令行、AI 命令）的媒体也必须出现在「播放」页，
+        // 并且列表高亮跟着它走，而不是留下空列表。
+        let mut app = PlayerApp::test_app();
+        let a = PathBuf::from("a.mkv");
+        let b = PathBuf::from("b.mkv");
+
+        assert_eq!(app.sync_playlist_current(&a, None), 0);
+        assert_eq!(app.playlist.len(), 1);
+        assert_eq!(app.playlist.current(), Some(0));
+
+        assert_eq!(app.sync_playlist_current(&b, None), 1);
+        assert_eq!(app.playlist.current(), Some(1));
+
+        assert_eq!(app.sync_playlist_current(&a, None), 0, "已在队列里只挪高亮");
+        assert_eq!(app.playlist.len(), 2);
+        assert_eq!(app.playlist.items()[0].media, a);
     }
 
     #[test]
