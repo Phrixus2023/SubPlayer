@@ -16,7 +16,7 @@ Windows 10/11 · Rust + egui + libmpv 做界面 · Python 后端只监听 `127.0
 
 界面支持 11 种语言，在设置里随时切换。同一个工作台切到 English 后：
 
-![英文界面：顶栏 Done · 39 lines · Translated，字幕表 Time / Original / Translation](docs/images/main-workbench-en.png)
+![英文界面：字幕表 · 40 句，Time / Original / Translation 三列](docs/images/main-workbench-en.png)
 
 ## 它和其他字幕工具不一样的地方
 
@@ -58,7 +58,7 @@ Windows 10/11 · Rust + egui + libmpv 做界面 · Python 后端只监听 `127.0
 - 右键空白处「新建字幕块」，右键块「拆分这一句」——补漏句、切长句都在这里做
 - 适合修 ASR 的 ±0.3 秒偏差、处理叠话、按镜头节奏重排
 
-![时间轴编辑：刻度带 + 块轨，播放头右侧高亮的是当前句](docs/images/timeline-edit.png)
+![时间轴编辑：刻度带 + 块轨，高亮块是当前句](docs/images/timeline-edit.png)
 
 画面上还能就地编辑：点正在显示的字幕直接改字，回车生效，旁边有「拆分」按钮把一句切成两句。
 

@@ -16,7 +16,7 @@ Windows 10/11 · Rust + egui + libmpv for the UI · Python backend bound to `127
 
 The UI ships in 11 languages and you can switch at any time in Settings. The same workbench, in English:
 
-![English UI: Done · 39 lines · Translated in the top bar, Time / Original / Translation in the table](docs/images/main-workbench-en.png)
+![English UI: Subtitle list · 40 lines, Time / Original / Translation in the table](docs/images/main-workbench-en.png)
 
 ## What makes it different
 
@@ -58,7 +58,7 @@ Subtitles aren't something you "tweak before exporting" — they are the working
 - Right-click empty space to **add a subtitle block**, right-click a block to **split this line** — that's where you patch missed lines and cut long ones
 - Best for fixing ±0.3 s ASR drift, handling overlaps, and re-timing to the cut
 
-![Timeline editing: ruler strip + block track, the highlighted block right of the playhead is the current line](docs/images/timeline-edit.png)
+![Timeline editing: ruler strip + block track, the highlighted block is the current line](docs/images/timeline-edit.png)
 
 You can also edit in place over the picture: click a displayed subtitle, type, press Enter — with a **Split** button next to it to turn one line into two.
 
