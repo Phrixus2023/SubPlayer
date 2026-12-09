@@ -8,6 +8,8 @@
 
 Windows 10/11 · Rust + egui + libmpv 做界面 · Python 后端只监听 `127.0.0.1` · llama.cpp 本地推理
 
+**下载：**[SubPlayer 0.6.0 安装包](https://github.com/Phrixus2023/SubPlayer/releases/download/v0.6.0/SubPlayer-0.6.0-Setup.exe)（Windows，自带运行时；模型在应用内下载）
+
 **中文** · [English](README.md)
 
 ![工作台：左边播放，右边字幕表](docs/images/main-workbench.png)
