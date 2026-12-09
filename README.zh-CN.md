@@ -8,7 +8,7 @@
 
 Windows 10/11 · Rust + egui + libmpv 做界面 · Python 后端只监听 `127.0.0.1` · llama.cpp 本地推理
 
-**中文** · [English](README.en.md)
+**中文** · [English](README.md)
 
 ![工作台：左边播放，右边字幕表](docs/images/main-workbench.png)
 

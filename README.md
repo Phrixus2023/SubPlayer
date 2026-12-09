@@ -8,7 +8,7 @@ Your media never leaves its original path — nothing is copied, nothing is uplo
 
 Windows 10/11 · Rust + egui + libmpv for the UI · Python backend bound to `127.0.0.1` only · llama.cpp for local inference
 
-[中文](README.md) · **English**
+**English** · [中文](README.zh-CN.md)
 
 ![Workbench: player on the left, subtitle table on the right](docs/images/main-workbench.png)
 
