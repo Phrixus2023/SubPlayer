@@ -8,6 +8,8 @@
 
 Windows 10/11 · Rust + egui + libmpv 做界面 · Python 后端只监听 `127.0.0.1` · llama.cpp 本地推理
 
+**中文** · [English](README.en.md)
+
 ![工作台：左边播放，右边字幕表](docs/images/main-workbench.png)
 
 界面支持 11 种语言，在设置里随时切换。同一个工作台切到 English 后：
@@ -61,7 +63,7 @@ Windows 10/11 · Rust + egui + libmpv 做界面 · Python 后端只监听 `127.0
 
 ### 前置
 
-- Windows 10/11、NVIDIA 显卡 + 驱动（CUDA 版 llama.cpp 需要）
+- Windows 10/11、NVIDIA 显卡 + 驱动（llama.cpp 的 CUDA 或 Vulkan 版都需要）
 - [Rust](https://rustup.rs/)（构建播放器）
 - Python 3.11+（HTTP 服务见 `requirements.txt`；Silero VAD 由 faster-whisper 提供，模型推理侧车随项目配置）
 - ffmpeg / ffprobe（抽音轨、转码用），PATH 里能找到，或用 `FFMPEG_BIN` / `FFPROBE_BIN` 指定
@@ -86,8 +88,8 @@ python -m venv .venv
 
 | 缺什么 | 在哪 | 怎么补 |
 | --- | --- | --- |
-| `libmpv-2.dll` | `vendor/mpv/` | 走 git-lfs，`git lfs install` 后 clone 自动下来（98MB，走 LFS 是为了绕开 GitHub 单文件 100MB 限制） |
-| 推理引擎 | `vendor/llama/` | 下 [llama.cpp Releases](https://github.com/ggml-org/llama.cpp/releases) 里带 `bin-win-cuda` 的包，整个 build 目录解压进 `vendor/llama/`，确认 `llama-server.exe` 在 |
+| `libmpv-2.dll` | `vendor/mpv/` | 按普通二进制入库（98.3MB），`git clone` 直接就有，不需要 Git LFS |
+| 推理引擎 | `vendor/llama/` | 下 [llama.cpp Releases](https://github.com/ggml-org/llama.cpp/releases) 的 `bin-win-vulkan-x64`（约 107MB，安装包用的就是这个）或 `bin-win-cuda-*`（更快，但 CUDA 运行库 800MB+）；整个 build 目录解压进 `vendor/llama/`，确认 `llama-server.exe` 在 |
 | 模型权重 | `models/` | **推荐**：启动后设置菜单 →「模型」，缺的直接点「下载」；也可用 `scripts\dl_gguf.py <直链> <保存路径>` 手动下 |
 
 模型清单：
@@ -165,7 +167,7 @@ docs/             设计稿与语言/模型清单
 
 三套语言清单（界面 11 种 / 转录 28 种 / 翻译 102 种）、模型与显存细节见 [`docs/语言与模型.md`](docs/语言与模型.md)。这里只说速度和坑。
 
-RTX 2070 Max-Q 8GB / i7-9750H / 12 线程：30 秒日语语音，转录 19 秒（含模型加载），翻译 15 条 11.5 秒（含服务启动）。
+RTX 2070 Max-Q 8GB / i7-9750H / 12 线程：30 秒日语语音，转录 19 秒（含模型加载），翻译 15 条 11.5 秒（含服务启动）。同机 Vulkan 版慢约 20%（100 行 54.6 秒，CUDA 版 45.6 秒），体积只有它的五分之一。
 
 限制（都是真的，写在前面省得踩）：
 
