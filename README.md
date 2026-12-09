@@ -23,6 +23,7 @@ The UI ships in 11 languages and you can switch at any time in Settings. The sam
 - **Streaming translation.** You don't wait for the whole file: progress and translations refresh batch by batch, so a 40-episode series can be watched and translated in parallel.
 - **Resumable.** Cancel, crash, or shut down and it stops on a ~20 s window boundary; hit **Continue** and it picks up from there instead of re-chewing the whole file.
 - **One layout discipline.** On-screen subtitles and the exported ASS share the same parameters and line-breaking rules (30 CJK characters, 70 Latin characters per line, max two lines), so what looks right on screen looks the same in the file.
+- **Text burned into the picture is capturable.** One click reads the frame for hard subtitles and signs; the result becomes **its own block and never overwrites an existing line**, can be dragged into place, and is remembered in `.ass.ocr.tsv` alongside the subtitles.
 
 ## Interface
 
@@ -34,9 +35,9 @@ The model page lists every weight it *should* have; missing ones download with a
 
 ![Model settings](docs/images/model-settings.png)
 
-## Two ways to edit subtitles
+## Three ways to edit subtitles
 
-Subtitles aren't something you "tweak before exporting" — they are the working object in the window. Two views, each with its own job, switchable at any time (Settings → **Subtitles**, or `T`):
+Subtitles aren't something you "tweak before exporting" — they are the working object in the window. Three views, each with its own job, switchable at any time (Settings → **Subtitles**, or `T`):
 
 **① Subtitle table (list) — the whole film on one screen, fix line by line**
 
@@ -58,6 +59,22 @@ Subtitles aren't something you "tweak before exporting" — they are the working
 ![Timeline editing: ruler strip + block track, the highlighted block right of the playhead is the current line](docs/images/timeline-edit.png)
 
 You can also edit in place over the picture: click a displayed subtitle, type, press Enter — with a **Split** button next to it to turn one line into two.
+
+**③ Text in the picture (OCR) — burned-in subtitles, signs, title cards**
+
+- The toolbar **识图** button (or `O`) reads the current frame, one frame at a time; it produces two things
+- An overlay layer placed at the detected box: drag to move, right-click to delete; text and position persist with the subtitles (`<subtitle>.ocr.tsv` next to a local file, inside the task record for job subtitles)
+- A separate subtitle block at the playhead (2 s by default) — **the existing line keeps its original and translation**; the new block can be edited, retimed, translated or deleted on its own
+- Local ASS files are written back through their source-line map, so the block is skipped on save (the file is never corrupted) and the overlay shows it instead; job subtitles save it like any other line
+
+## Playlist and live list
+
+The handle on the left opens three tabs: **Video / Live / Audio**:
+
+- **Drag to reorder**: hold a card, drop it on another card, the list swaps immediately; ordering stays inside one tab
+- Click a title to play; the right-click menu offers transcribe, open task, cancel / resume, remove from list, close current task
+- "Remove from list" also clears that file's transcription task record; the video and saved subtitle on disk are left alone
+- Each live row is one stream address, with a status dot for on air / off air / unreachable; right-click for auto-record and delete
 
 ## Quick start
 
@@ -111,6 +128,8 @@ or:
 
 The launcher does exactly two things: find `subplayer.exe`, start it, and forward the arguments. The Python backend is hosted on demand by the player (it starts automatically when the source tree and `.venv` are present, and is reaped on exit) — **you don't need to start uvicorn yourself**.
 
+The player **starts the backend before it opens the window**: if the first attempt fails it leaves one short sentence (“the backend has not come up yet; retrying in the background — local playback is unaffected”) instead of a wall of connection errors, then retries every 5 s while local playback keeps working. Missing weights are reported as one sentence starting “还没有可用模型” (no usable model: download it in Settings → Models) rather than the backend's raw error. Details on persistent failure live in `logs/player-backend.log`.
+
 Double-clicking `subplayer.exe` also works; you just lose transcription / translation / job endpoints (local playback is unaffected).
 
 ## Workflow
@@ -134,11 +153,14 @@ app/              local backend (Starlette, 127.0.0.1 only)
   translator.py      translation service management + batched MT (context-aware, budget-split)
   subtitles.py       SRT / ASS export and layout (bilingual HK-film style)
   live.py            Douyin live-stream resolution (auth and risk control live here)
+  ocr_engine.py      single-frame OCR (PP-OCR, weights in models/ocr)
 rust/player/       the only UI and workbench (Rust + egui + libmpv)
   src/main.rs        event loop, CLI, shortcuts, UI assembly
-  src/ui.rs          top bar / control bar / subtitle table / find bar
+  src/ui.rs          top bar / control bar / subtitle table / find bar / playlist
   src/settings_float.rs  settings card (native GDI popup)
   src/caption_edit.rs    in-place editing layer over the picture
+  src/ocr.rs         on-picture text: persisting and rendering OCR notes
+  src/yao_apps.rs    Yao host supervision (peer count)
   src/engine.rs      Engine trait + libmpv implementation (swap cores by adding one impl)
   src/caps.rs        capability table: command list and dispatch (single source of truth for --describe / control channel / MCP)
 scripts/           launcher, model download, unit tests and e2e smoke
@@ -178,6 +200,7 @@ Limits (all real, stated up front so you don't trip over them):
 - **Platform**: Windows only. The pipeline depends on Windows ffmpeg, the llama.cpp CUDA runtimes and libmpv; there are no porting plans.
 - **Scope**: personal, local use. No web workbench, no LAN sharing, no remote uploads. Moving machines means installing a fresh copy there.
 - **Live streams**: Douyin resolution depends on the platform's auth and risk control and may break at any time — an experimental feature.
+- **OCR is per frame**: one frame at the playhead per press. Clean, high-contrast static text works best; scrolling credits, motion blur and low-res frames will mangle characters, so treat it as a fast first pass and fix the block afterwards.
 
 ## Tests
 

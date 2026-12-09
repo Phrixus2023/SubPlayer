@@ -17,7 +17,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::appenv;
@@ -70,10 +70,12 @@ pub struct RelayCfg {
 }
 
 /// 从偏好里读中转设置（播放器写、宿主读；中间隔了一次进程边界）。
+///
+/// 默认开：装完第一次启动就替网络当中转，用户主动关掉（prefs 写 `0`）才停。
 pub fn relay_cfg() -> RelayCfg {
     let p = prefs::Prefs::open(prefs::default_path());
     RelayCfg {
-        on: p.get_or("relay_on", "0") == "1",
+        on: p.get_or("relay_on", "1") == "1",
         public: p.get_or("relay_public", "").to_string(),
     }
 }
@@ -81,6 +83,9 @@ pub fn relay_cfg() -> RelayCfg {
 pub struct YaoApps {
     inner: Arc<Mutex<Snapshot>>,
     child: Arc<Mutex<Option<Child>>>,
+    /// 打盹期间的唤醒牌：restart() 置位并叫醒，supervisor 立刻重拉，
+    /// 不用等 3 秒一轮、也不用碰运气等「偶数轮」才 spawn。
+    wake: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl YaoApps {
@@ -91,15 +96,17 @@ impl YaoApps {
             ..Default::default()
         }));
         let child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let wake = Arc::new((Mutex::new(false), Condvar::new()));
         {
             let inner = inner.clone();
             let child = child.clone();
+            let wake = wake.clone();
             std::thread::Builder::new()
                 .name("yao-apps".to_string())
-                .spawn(move || supervise(inner, child))
+                .spawn(move || supervise(inner, child, wake))
                 .ok();
         }
-        Self { inner, child }
+        Self { inner, child, wake }
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -117,7 +124,14 @@ impl YaoApps {
                 ..Default::default()
             })),
             child: Arc::new(Mutex::new(None)),
+            wake: Arc::new((Mutex::new(false), Condvar::new())),
         }
+    }
+
+    /// 宿主 exe 在不在（`yaoapp.exe` 与 subplayer.exe 同目录）。安装包漏带
+    /// 这个文件时，中转开关怎么点都起不来——得先说清楚，别假装在工作。
+    pub fn host_present(&self) -> bool {
+        host_exe().is_some()
     }
 
     /// 播放器退出时把托管起来的宿主一起带走。
@@ -151,6 +165,12 @@ impl YaoApps {
             }
         }
         kill_orphan_host();
+        // 叫醒打盹的 supervisor：它会立刻丢掉旧地址、按新参数重拉，
+        // 而不是等 3 秒一轮、还要碰「偶数轮」才 spawn（那是 3–6 秒的迟钝感）。
+        if let Ok(mut flag) = self.wake.0.lock() {
+            *flag = true;
+        }
+        self.wake.1.notify_all();
     }
 }
 
@@ -162,7 +182,11 @@ impl Drop for YaoApps {
 
 // —— supervisor —— //
 
-fn supervise(inner: Arc<Mutex<Snapshot>>, child: Arc<Mutex<Option<Child>>>) {
+fn supervise(
+    inner: Arc<Mutex<Snapshot>>,
+    child: Arc<Mutex<Option<Child>>>,
+    wake: Arc<(Mutex<bool>, Condvar)>,
+) {
     let dir = appenv::config_dir().join("yao");
     let _ = std::fs::create_dir_all(&dir);
     let mut addr: Option<String> = None;
@@ -170,21 +194,35 @@ fn supervise(inner: Arc<Mutex<Snapshot>>, child: Arc<Mutex<Option<Child>>>) {
     let mut last_reason = String::new();
 
     for round in 0u32.. {
+        // 0. 用户刚点过开关（或刚重启过播放器）：旧地址、旧声明一律作废，
+        //    这一轮不睡觉，直接按新参数把宿主拉起来。
+        let woke = take_wake(&wake);
+        if woke {
+            addr = None;
+            declared = false;
+            last_reason.clear();
+        }
         // 1. 还没有可用地址：先看已有 runtime.json（可能上次的宿主流还在），
-        //    再决定要不要拉起一个新的。
+        //    再决定要不要拉起一个新的。只有「没被叫醒」时才隔轮拉，
+        //    免得反复拽一个起不来的宿主；被叫醒就立刻拉。
         if addr.is_none() {
             if let Some(a) = runtime_http(&dir) {
                 if probe(&a) {
                     addr = Some(a);
                 }
             }
-            if addr.is_none() && round % 2 == 0 {
-                // 拉起后给 1.6s 让它写 runtime.json（实测启动到监听 <1s）
+            if addr.is_none() && (woke || round % 2 == 0) {
+                // 拉起后等它写 runtime.json 并应答 /health（实测 <1s，给到 2.5s）。
+                // 旧 runtime.json 里的地址这时还指向上一个已死的宿主，所以要
+                // 反复 probe，而不是读一次文件就下结论。
                 spawn_host(&dir, &child);
-                std::thread::sleep(Duration::from_millis(1600));
-                if let Some(a) = runtime_http(&dir) {
-                    if probe(&a) {
-                        addr = Some(a);
+                for _ in 0..10 {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if let Some(a) = runtime_http(&dir) {
+                        if probe(&a) {
+                            addr = Some(a);
+                            break;
+                        }
                     }
                 }
             }
@@ -218,8 +256,26 @@ fn supervise(inner: Arc<Mutex<Snapshot>>, child: Arc<Mutex<Option<Child>>>) {
             }
         }
 
-        std::thread::sleep(Duration::from_secs(3));
+        // 打盹也要能被叫醒：点开关后最多 1 个事件循环的延迟就重拉。
+        sleep_wake(&wake, Duration::from_secs(3));
     }
+}
+
+/// 取一次唤醒牌（取走即清零）。
+fn take_wake(wake: &Arc<(Mutex<bool>, Condvar)>) -> bool {
+    match wake.0.lock() {
+        Ok(mut f) => std::mem::take(&mut *f),
+        Err(_) => false,
+    }
+}
+
+/// 睡眠，但有人 notify 就提前醒（返回后由调用方自己 take_wake）。
+fn sleep_wake(wake: &Arc<(Mutex<bool>, Condvar)>, dur: Duration) {
+    let Ok(guard) = wake.0.lock() else {
+        std::thread::sleep(dur);
+        return;
+    };
+    let _ = wake.1.wait_timeout(guard, dur);
 }
 
 fn set_note(inner: &Arc<Mutex<Snapshot>>, ready: bool, online: u32, linked: bool, note: &str) {

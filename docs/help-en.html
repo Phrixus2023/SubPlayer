@@ -69,7 +69,35 @@ Font size, outline and bottom margin live under “Subtitle style” and save on
 Translations fill in line by line, one column each for source and target. Every language the model
 supports is listed, most-used first.</p>
 
-<h2>5. Transcription</h2>
+<h3>4.5 Text in the picture (OCR)</h3>
+<p>The <b>“识图” (read frame)</b> button in the toolbar runs OCR on the current frame (shortcut <code>O</code>) —
+for burned-in subtitles, signs and title cards that are not in a subtitle track. You get two things:</p>
+<ul>
+  <li><b>An overlay layer</b> placed at the detected box: drag it to move, right-click to delete.
+      Text and position are stored with the subtitles (next to a local file as <code>&lt;subtitle&gt;.ocr.tsv</code>,
+      inside the task record for job subtitles) and come back on reopen.</li>
+  <li><b>A separate subtitle block</b> created at the playhead (2 s by default). The line that was there keeps
+      its original text and translation — the new block can be edited, retimed, translated or deleted on its own.</li>
+</ul>
+<div class="tip">A local ASS file is written back line by line through its source-line map, so a block with no source line
+is skipped on save (the ASS is never corrupted); for those files the OCR text is shown by the overlay layer.
+For job (backend-generated) subtitles the new block is saved like any other line.
+A subtitle must already be open (an existing file or a transcript job) — otherwise OCR only shows a hint and creates no block.</div>
+
+<h2>5. Playlist and live list</h2>
+<ul>
+  <li>The pull handle on the left opens the list with three tabs: Video / Live / Audio. Click a title to play;
+      double-click or right-click for the menu.</li>
+  <li>Reordering: <b>drag a card onto another card</b> and the list swaps immediately. Ordering stays inside one tab
+      (videos among videos, audio among audio).</li>
+  <li>Right-click menu: transcribe, open task, cancel / resume, remove from list, close current task.
+      “Remove from list” also clears that file's transcription task record, but never touches the video
+      or the saved subtitle on disk.</li>
+  <li>Each live row is one stream address; the status dot means on air / off air / unreachable.
+      Right-click for auto-record and delete.</li>
+</ul>
+
+<h2>6. Transcription</h2>
 <ol>
   <li>Drag the audio/video into the player first, so it becomes the current file.</li>
   <li>Settings → “New transcription…”, or “＋ New” in the task center.</li>
@@ -79,15 +107,15 @@ supports is listed, most-used first.</p>
 <div class="tip">Each task can be cancelled, resumed after failure, or deleted with a right-click.
 The list does not grow forever.</div>
 
-<h2>6. Interface language</h2>
+<h2>7. Interface language</h2>
 <p>Settings → Language: 简体中文 / English / 日本語 / 한국어 / Русский / Français / Deutsch / Español /
 Português / Italiano, “Follow system” by default. Switching applies immediately and is remembered.</p>
 
-<h2>7. Help and About</h2>
+<h2>8. Help and About</h2>
 <p>Settings → “Help” opens this document. Settings → “About” shows the version, core, UI libraries,
 transcription and translation models, and backend. Model files are managed under Settings → “Models”.</p>
 
-<h2>8. FAQ</h2>
+<h2>9. FAQ</h2>
 <h3>Imported subtitles look garbled</h3>
 <p>Check the encoding (UTF-8 is safest). Re-import with “Load subtitles”, or save the old file as UTF-8
 in a text editor first.</p>
@@ -96,6 +124,19 @@ in a text editor first.</p>
 <h3>“No local file is playing” in the task center</h3>
 <p>Transcription always targets the file currently playing. Drop it into the player, confirm the title bar
 shows its name, then create the task.</p>
+<h3>The message says “还没有可用模型” (no usable model)</h3>
+<p>One of the weights is missing from <code>models/</code>. Open Settings → “Models”, press Download on the
+missing one; it takes effect without a restart. This is the one wording used everywhere — backend errors
+about missing models are rewritten into this sentence instead of being shown raw.</p>
+<h3>A note says the backend is retrying at startup</h3>
+<p>The player starts the local backend before opening the window. If the first attempt fails it leaves one
+short sentence (“the backend has not come up yet; retrying in the background”) and keeps retrying every 5 s.
+Local playback still works; subtitles, translation and OCR wait for the backend. Persistent failure details
+are in <code>logs/player-backend.log</code> (in the install directory, or the source tree).</p>
+<h3>Did OCR change my original subtitle line?</h3>
+<p>Not any more. Every OCR result creates its own block; existing lines keep their text and translation.
+If an older build already overwrote a line, the <code>.ass.bak</code> next to the subtitle is the copy
+from before the first save.</p>
 
 <p class="sub" style="margin-top:40px">© SubPlayer · processed locally, nothing uploaded</p>
 </body>

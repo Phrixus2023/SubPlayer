@@ -100,6 +100,9 @@ pub fn apply(ctx: &egui::Context) {
         style.text_styles = text_styles();
         // 控件状态切换的过渡时长：0.12s 够利落，默认 0.25 有点拖
         style.animation_time = 0.12;
+        // 标签不是输入框，别做成可选文本：默认开着会让鼠标在卡片、说明行、
+        // 列表文字上全变成 I 形输入光标，看着像到处都能编辑。
+        style.interaction.selectable_labels = false;
     });
 }
 
@@ -225,6 +228,14 @@ pub fn ghost_button(text: impl Into<String>) -> egui::Button<'static> {
     .fill(Color32::TRANSPARENT)
     .stroke(Stroke::new(1.0, BORDER))
     .corner_radius(CornerRadius::same(R_CTRL))
+}
+
+/// 文字按钮：无底色、无描边，悬停只提亮字色。
+/// 工具栏里一排描边小方块会把界面压得很重，次要动作改用这个。
+pub fn plain_button(text: impl Into<String>) -> egui::Button<'static> {
+    // 不指定字色：交给 visuals 走 inactive→hovered 那套（TEXT→WHITE），
+    // 无框按钮仅靠字色变化也能看出悬停
+    egui::Button::new(RichText::new(text.into()).size(12.0)).frame(false)
 }
 
 /// 主按钮：强调色实心（播放 / 新建转录）

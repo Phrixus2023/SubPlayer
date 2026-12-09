@@ -44,6 +44,40 @@ pub struct Caption {
     pub sub: String,
 }
 
+/// 播放列表卡片上的任务状态：这条媒体已经有转录任务时显示。
+///
+/// 任务中心那张卡的状态信息全搬到了这里——合并之后用户只在列表里看任务，
+/// 所以状态、阶段、进度、错误、产物、元信息、可执行的操作都要带过来。
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaylistTask {
+    /// 任务 id，取消/继续这类操作要用
+    pub job_id: String,
+    /// 后端原始状态：pending / running / transcribed / translating / done / error …
+    pub status: String,
+    /// 本地化后的状态名，画在胶囊里
+    pub label: String,
+    /// 阶段文案，例如「转录中 80/128」；空串不画
+    pub stage: String,
+    /// 0.0~1.0，仅进行中的任务画进度条
+    pub progress: f32,
+    /// 任务还活着（等待中 / 转录中 / 翻译中）
+    pub active: bool,
+    /// 失败态单独上色
+    pub failed: bool,
+    /// 可以「继续转录」
+    pub resumable: bool,
+    /// 这个任务正在执行取消/继续，按钮先灰掉
+    pub busy: bool,
+    /// 失败原因；空串不画
+    pub error: String,
+    /// 已保存产物文件名（空串 = 还没落盘）
+    pub saved_name: String,
+    /// 产物的完整路径，悬停用
+    pub saved_path: String,
+    /// 辅助信息：id · 句数 · 时长 · 创建时间
+    pub meta: String,
+}
+
 /// 这一帧要画的东西
 pub struct UiState {
     pub media_name: String,
@@ -75,8 +109,12 @@ pub struct UiState {
     pub playlist: Vec<(String, bool)>,
     /// 播放列表每一项的字幕文件名
     pub playlist_subs: Vec<Option<String>>,
-    /// 播放列表每项的本机绝对路径，用于直接新建转录。
-    pub playlist_paths: Vec<String>,
+    /// 播放列表每一项对应的转录任务（按源文件路径匹配）；没有任务时是 None。
+    pub playlist_tasks: Vec<Option<PlaylistTask>>,
+    /// 正在被拖着排序的那一项（按播放列表下标）；没在拖是 None
+    pub playlist_drag: Option<usize>,
+    /// 转录设置框开着吗（播放列表右键「转录」弹出的模态浮层）
+    pub transcribe_open: bool,
     /// 每句字幕的区间（媒体时间，秒），用来在进度条上画色块。
     ///
     /// 用区间而不是起点：只有起点看不出「这句多长、两句之间空了多久」，
@@ -94,8 +132,6 @@ pub struct UiState {
     pub workbench_status: Option<String>,
     /// 翻译目标语言清单（code, 展示名），后端 `/api/status` 下发；空时界面用兜底几种
     pub languages: Vec<(String, String)>,
-    /// 当前绑定的任务 id，任务中心据此标记“当前”。
-    pub workbench_job: Option<String>,
     /// 转录/翻译进度 0.0~1.0（没有任务在跑时为空）
     pub workbench_progress: Option<f32>,
     /// 本地字幕翻译进度（已翻句数 / 总句数），没有在翻时为空
@@ -105,6 +141,9 @@ pub struct UiState {
     /// 有没有可显示的字幕表（工作台任务或已载入的本地字幕）
     pub has_table: bool,
     /// 字幕表是否来自独立本地文件；本地模式不调用任务保存/翻译接口。
+    /// 顶栏已不再用它标「本地字幕」（有表一律报「字幕」），字段留着
+    /// 是因为主线程还要按它区分保存/翻译走哪条接口。
+    #[allow(dead_code)]
     pub local_table: bool,
     /// 当前字幕编辑方案（工作台和本地字幕都可用）
     pub edit_mode: SubtitleEditMode,
@@ -127,9 +166,14 @@ pub struct UiState {
     /// 直播没有时长、没法拖、也没字幕，进度条和倍速都要跟着换样子，
     /// 所以这个字段不是「顺带显示个标题」，而是切换整个播放态。
     pub live_title: Option<String>,
+    /// 画面识图正在跑（按钮显示「识别中…」，防止连点）
+    pub ocr_busy: bool,
+    /// 识图认出的多行文本（文本, 置信度），等着用户点一行
+    pub ocr_lines: Option<Vec<(String, f32)>>,
 }
 
 /// UI 上要响应的事件
+#[derive(Clone)]
 pub enum UiAction {
     TogglePlay,
     /// 跳到某个绝对位置（秒）；普通点击/字幕行定位
@@ -174,30 +218,30 @@ pub enum UiAction {
     /// 展开直播地址条（侧栏「直播」页的添加入口）
     LiveOpen,
     /// 播放列表里点第几项
-    PlayIndex(usize),    /// 打开系统文件框，添加一个或多个媒体到队列
-    AddPlaylist,
+    PlayIndex(usize),
     /// 从队列移除第几项（不删除磁盘文件、不停止播放）
     RemovePlaylist(usize),
+    /// 播放列表条目被右键：在指针处弹「新建转录 / 移除」小菜单
+    PlaylistMenu { index: usize, at: egui::Pos2 },
+    /// 为指定本机文件打开「新建转录」表单（播放列表右键入口）。
+    /// 只填表单、不立刻创建——源语言、引擎这些还得让人看一眼再提交。
+    NewJobFor(String),
+    /// 收起转录设置框（取消按钮 / 点遮罩）
+    CloseNewJob,
     /// 在当前音频/视频分组内移动到相邻项（使用完整列表下标）。
     MovePlaylist { from: usize, to: usize },
-    /// 打开任务中心并进入新建转录表单
-    NewJob,
-    /// 展开/收起任务中心
-    ToggleJobs,
-    /// 刷新历史任务列表
-    RefreshJobs,
+    /// 在卡片上按下：开始拖动排序（记住抓的是哪一项）
+    PlaylistGrab(usize),
+    /// 拖动中指针落到另一张卡：把 from 挪到 to（拖动时实时换位）
+    PlaylistDrop { from: usize, to: usize },
+    /// 松手 / 拖出列表：结束这次拖动
+    PlaylistDragEnd,
     /// 打开/绑定一个历史任务
     OpenJob(String),
-    /// 任务列表上右键：在指针处弹出「删除任务」小菜单。
-    /// `at` 是 egui 点坐标（转屏幕坐标后摆浮窗），`job_id` 是那一行
-    OpenJobMenu { at: egui::Pos2, job_id: String },
     /// 关闭当前任务绑定，回到本地播放（不删除任务）
     CloseJob,
     /// 取消/继续/翻译任务；翻译会先打开并绑定任务。
     JobAction { job_id: String, action: String },
-    /// 任务中心搜索/筛选/表单等状态由 UI 直接修改，无需动作。
-    /// 直接为指定本机绝对路径创建转录任务（播放列表里的「转录这一条」）。
-    TranscribePath(String),
     /// 提交新建转录批次。
     SubmitNewJobs,
     /// 切换字幕编辑方案
@@ -206,6 +250,8 @@ pub enum UiAction {
     SetSubDisplay(String),
     /// 画面字幕总开关：关掉时画面上不出字幕（表、编辑、导出都不受影响）
     SetSubVisible(bool),
+    /// 整表原文与译文对调（表头两列之间的 ⇄ 按钮）
+    SwapCueColumns,
     /// 为当前本地媒体选择并载入字幕文件
     LoadLocalSubtitle,
     /// 时间线上选中某句字幕并定位
@@ -253,6 +299,18 @@ pub enum UiAction {
     NudgeCue(usize, f64),
     /// 展开/收起模型面板
     OpenModels,
+    /// 抓当前这一帧认字（手动触发一次，结果插到当前时间点）
+    OcrFrame,
+    /// 从识图结果里选第 i 行；i 按「从上到下」排
+    OcrUse(usize),
+    /// 关掉识图结果的选择框
+    OcrClose,
+    /// 拖动画面文字：给出新的中心位置（视频区内比例 0~1）
+    OcrNoteMove { index: usize, x: f32, y: f32 },
+    /// 画面文字松手：把位置落盘
+    OcrNotePlace,
+    /// 右键删掉这一条画面文字
+    OcrNoteRemove(usize),
     /// 停止直播，回到「没有媒体」的状态
     LiveStop,
 }

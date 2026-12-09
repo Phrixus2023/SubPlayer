@@ -176,7 +176,6 @@ fn widths() -> (i32, i32, i32) {
             return (c.1, c.2, c.3);
         }
         let mut menu = text_px("SubPlayer", -14);
-        menu = menu.max(text_px(crate::i18n::tr("新建转录…"), -14));
         for &(k, _) in MENU_ROWS.iter() {
             menu = menu.max(text_px(crate::i18n::tr(k), -14));
         }
@@ -237,7 +236,6 @@ const HIT_SLIDER_BASE: i32 = 210;
 // 210..213 滑杆
 const HIT_RESET: i32 = 220;
 const HIT_LOAD_SUB: i32 = 221;
-const HIT_PRIMARY: i32 = 230;
 const HIT_SUB_BASE: i32 = 240;
 // 240..243 字幕二级菜单（关闭 / 方案1 / 方案2 / 样式）
 const HIT_SUB_DISPLAY_BASE: i32 = 244;
@@ -251,9 +249,16 @@ const HIT_RELAY: i32 = 260;
 /// 菜单页的行：文字 + 命令编号。
 //
 //
-// 「列表」不再是菜单项——它在窗口左边缘有个推拉把手（`ui::drawer_handle`）；
+// 「窗口置顶」已挪到顶栏右上角的图钉按钮（`ui::window_button` + Pin），
+// 「列表」在右侧边缘有两枚拉手（`ui::drawer_handle`），都不占菜单位置；
 /// 「直播地址…」也去掉，直播列表自己带「＋添加直播」。
-const MENU_ROWS: [(&str, i32); 7] = [    ("窗口置顶", 0),    ("字幕", 1),    ("界面语言", 2),    ("模型", 3),    ("任务中心", 4),    ("帮助", 5),    ("关于", 6),];
+const MENU_ROWS: [(&str, i32); 5] = [
+    ("字幕", 1),
+    ("界面语言", 2),
+    ("模型", 3),
+    ("帮助", 4),
+    ("关于", 5),
+];
 /// 交给主线程的动作
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cmd {
@@ -261,11 +266,9 @@ pub enum Cmd {
     /// 画面字幕显示 / 隐藏（总开关）
     SubVisible(bool),
     /// 画面字幕只显示一种语言：0 双语 / 1 原文 / 2 译文
-    SubDisplay(u8),    Style([f64; 4]),    ResetStyle,    LoadSub,    Jobs,    NewJob,
+    SubDisplay(u8),    Style([f64; 4]),    ResetStyle,    LoadSub,
     /// 打开独立的模型设置窗口（`model_win.rs`），本菜单随即收起
     Models,
-    /// 菜单里的「窗口置顶」开关（第一项）
-    ToggleTop,
     /// 「网络中转」开关：本机是否替网络当中转（改偏好 + 重启宿主）
     ToggleRelay,
     /// 界面语言：切到某个 code（`auto` = 跟随系统）
@@ -434,8 +437,8 @@ pub fn view_size(view: &View) -> (i32, i32) {
     layout(view).win
 }
 fn menu_h() -> i32 {
-    // 标题 + 「新建转录」按钮（30）+ 间隔 6 + 菜单项
-    PAD + 16 + 6 + 30 + 6 + MENU_ROWS.len() as i32 * ROW_H + PAD
+    // 标题 + 菜单项
+    PAD + 16 + 6 + MENU_ROWS.len() as i32 * ROW_H + PAD
 }
 /// 主菜单单独占的高度（不含二级面板）。摆浮窗时按它夹紧，
 /// 展开二级菜单才不会把一级菜单往上推。
@@ -628,21 +631,6 @@ fn draw_menu(hdc: HDC, inner: &mut Inner, card: RECT) {
     let mut y = card.top + PAD;
     text(hdc, inner.f_small, crate::i18n::tr("设置"), inner_l, y, C_FAINT, None);
     y += 16 + 6;
-    // 「新建转录…」放第一行：打开菜单最先看到的应该是「开始干活」，
-    // 而不是一列开关。菜单项整体顺次下移，行高与命中区同步改。
-    let btn = rect(inner_l, y, inner_r - inner_l, 30);
-    if matches!(inner.hover, Some(h)
-    if h == HIT_PRIMARY) {
-        round_fill(hdc, btn, C_ACCENT, 8);
-    }
-    else {
-        round_fill(hdc, btn, C_ACCENT_DEEP, 8);
-    }
-    let primary = crate::i18n::tr("新建转录…");
-    let tw = text_w(hdc, inner.f_main, primary);
-    text(        hdc,        inner.f_main,        primary,        btn.left + (btn.right - btn.left - tw) / 2,        btn.top + 7,        C_WHITE,        None,    );
-    inner.hits.push((HIT_PRIMARY, btn));
-    y += 30 + 6;
     for (i, (label, _)) in MENU_ROWS.iter().enumerate() {
         let r = rect(inner_l, y, inner_r - inner_l, ROW_H);
         let id = HIT_MENU_BASE + i as i32;
@@ -659,17 +647,6 @@ fn draw_menu(hdc: HDC, inner: &mut Inner, card: RECT) {
         // 「字幕」「界面语言」是有二级页的，右边给个箭头
         if *label == "字幕" || *label == "界面语言" {
             text(hdc, inner.f_small, "›", 0, y + 7, C_FAINT, Some(inner_r - 8));
-        }
-        // 「窗口置顶」是个开关：右边如实显示当前状态
-        if *label == "窗口置顶" {
-            let (state, c) =
-            if inner.view.always_on_top {
-                ("已置顶", C_ACCENT)
-            }
-            else {
-                ("未置顶", C_FAINT)
-            };
-            text(hdc, inner.f_small, crate::i18n::tr(state), 0, y + 9, c, Some(inner_r - 8));
         }
         // 「网络中转」也是开关：右边显示「关 / 中转中 / 中转 · N / 仅局域网」
         // （2026-12-08 已从主菜单挪到关于页——实验项，别占首页位置）
@@ -1019,9 +996,12 @@ fn on_mouse_move(hwnd: HWND, inner: &mut Inner, x: i32, y: i32) -> bool {
     let hit = hit_at(inner, x, y);
     // 「字幕」「界面语言」：停住 220ms 自动摊开对应的二级菜单，滑过去不算。
     // 已经在那一页上就不重复排队，免得定时器空转。
+    // 注意这两个 id 跟着 MENU_ROWS 的**位置**走：删掉「窗口置顶」那行以后，
+    // 字幕变成第 0 行（110）、界面语言第 1 行（111）。写死 +1/+2 会让悬停
+    // 「界面语言」弹出字幕页，两页互相顶掉。
     let arm = match hit {
-        Some(h) if h == HIT_MENU_BASE + 1 && inner.view.page != 2 => Some(2u8),
-        Some(h) if h == HIT_MENU_BASE + 2 && inner.view.page != 3 => Some(3u8),
+        Some(h) if h == HIT_MENU_BASE && inner.view.page != 2 => Some(2u8),
+        Some(h) if h == HIT_MENU_BASE + 1 && inner.view.page != 3 => Some(3u8),
         _ => None,
     };
     if arm != inner.hover_arm {
@@ -1130,10 +1110,6 @@ fn emit(inner: &mut Inner, id: i32) {
         Some(Cmd::ToggleRelay)
     }
     else
-    if id == HIT_PRIMARY {
-        Some(Cmd::NewJob)
-    }
-    else
     if id == HIT_RESET {
         Some(Cmd::ResetStyle)
     }
@@ -1144,7 +1120,12 @@ fn emit(inner: &mut Inner, id: i32) {
     else
     if (HIT_MENU_BASE..HIT_MENU_BASE + 16).contains(&id) {
         match id - HIT_MENU_BASE {
-            0 => Some(Cmd::ToggleTop),            1 => Some(Cmd::Page(2)),            2 => Some(Cmd::Page(3)),            3 => Some(Cmd::Models),            4 => Some(Cmd::Jobs),            5 => Some(Cmd::OpenHelp),            6 => Some(Cmd::Page(4)),            _ => None,
+            0 => Some(Cmd::Page(2)),
+            1 => Some(Cmd::Page(3)),
+            2 => Some(Cmd::Models),
+            3 => Some(Cmd::OpenHelp),
+            4 => Some(Cmd::Page(4)),
+            _ => None,
         }
     }
     else

@@ -194,8 +194,14 @@ pub fn ensure(ep: &Endpoint) -> Result<Option<OwnedBackend>, String> {
         if let Ok(Some(code)) = owned.child.try_wait() {
             // 可能是另一个播放器/Electron 同时拉起了后端，当前进程因端口
             // 占用退出；只要健康检查已通过，就复用那个实例。
-            if status_ok(ep) {
-                return Ok(None);
+            // 但占着端口的那个实例可能也正在启动（8765 上真见过 bind 10048
+            // 后健康检查还没通），所以多等几秒再判死，别吓得用户以为坏了。
+            let wait = Instant::now();
+            while wait.elapsed() < Duration::from_secs(4) {
+                if status_ok(ep) {
+                    return Ok(None);
+                }
+                thread::sleep(POLL_INTERVAL);
             }
             return Err(format!(
                 "本机后端启动后退出（{code}），请查看 logs/player-backend.log"

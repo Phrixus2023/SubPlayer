@@ -65,10 +65,23 @@ pub trait Engine {
     fn speed(&self) -> f64;
     /// 加载外挂字幕（ASS/SRT）
     fn load_subtitle(&mut self, path: &Path) -> Result<()>;
+    /// 抓当前帧存成 PNG（画面文字识别用）。
+    ///
+    /// 用的是 `screenshot-to-file … video`：**不含**我们自己叠上去的字幕和
+    /// OSD——要认的是片源自带的硬字幕，把外挂字幕也截进去只会认错。
+    /// 落盘在 mpv 的播放线程里，调用方要靠文件出现来判断完成。
+    fn screenshot(&mut self, path: &Path) -> Result<()>;
     /// 画面字幕显示 / 隐藏（mpv 的 `sub-visibility`）
     fn set_sub_visible(&mut self, on: bool) -> Result<()>;
     /// 热重载外挂字幕：字幕内容变了就地替换，不打断播放
     fn reload_subtitle(&mut self, path: &Path) -> Result<()>;
+    /// 在画面上叠「画面文字」（mpv 的 `osd-overlay`，ASS 事件）。
+    ///
+    /// 落笔的是 mpv 自己，所以老路子（独立子窗口）也能显示在画面上；
+    /// `None` 表示清掉这块。坐标以 `res` 为基准（一般给视频原始像素）。
+    fn osd_overlay(&mut self, _id: i64, _data: Option<&str>, _res: (u32, u32)) -> Result<()> {
+        Ok(())
+    }
     /// 把当前帧画进 FBO（render API 模式用）。
     /// `force` 用于首帧和目标尺寸变化；否则仅在 mpv 有新帧时渲染。
     fn render_into(&mut self, fbo: &mpv::render::MpvOpenGlFbo, force: bool) -> bool;
@@ -154,7 +167,11 @@ impl MpvEngine {
         mpv.set_option("keep-open", "yes")?;
         // OSD 关掉：时间/进度由我们自己的 egui 界面显示，
         // mpv 的 OSD 会叠在画面左上角，和我们的 UI 打架
-        mpv.set_option("osd-level", "0")?;
+        mpv.set_option("osd-level", "1")?;
+        // OSD 只用来画我们自己的「画面文字」：默认的进度条/跳转提示/title 全关掉
+        mpv.set_option("osd-bar", "no")?;
+        mpv.set_option("osd-on-seek", "no")?;
+        mpv.set_option("osd-playing-msg", "")?;
         // 始终保持视频的显示宽高比。容器由 egui 布局缩小到真实视频矩形；
         // 元数据尚未到达时，mpv 也只能在容器内留黑，不能把竖屏拉成横屏。
         mpv.set_option("keepaspect", "yes")?;
@@ -218,7 +235,11 @@ impl MpvEngine {
         mpv.set_option("keep-open", "yes")?;
         mpv.set_option("keepaspect", "yes")?;
         mpv.set_option("panscan", "0")?;
-        mpv.set_option("osd-level", "0")?;
+        mpv.set_option("osd-level", "1")?;
+        // OSD 只用来画我们自己的「画面文字」：默认的进度条/跳转提示/title 全关掉
+        mpv.set_option("osd-bar", "no")?;
+        mpv.set_option("osd-on-seek", "no")?;
+        mpv.set_option("osd-playing-msg", "")?;
         mpv.set_option("audio-display", "no")?;
         mpv.set_option("input-default-bindings", "no")?;
         // render API 只能用 libmpv 这个视频输出
@@ -254,7 +275,11 @@ impl MpvEngine {
         mpv.set_option("vo", "null")?;
         mpv.set_option("ao", "null")?;
         mpv.set_option("keep-open", "yes")?;
-        mpv.set_option("osd-level", "0")?;
+        mpv.set_option("osd-level", "1")?;
+        // OSD 只用来画我们自己的「画面文字」：默认的进度条/跳转提示/title 全关掉
+        mpv.set_option("osd-bar", "no")?;
+        mpv.set_option("osd-on-seek", "no")?;
+        mpv.set_option("osd-playing-msg", "")?;
         mpv.set_option("input-default-bindings", "no")?;
         if let Ok(p) = std::env::var("SUBT_MPV_LOG") {
             let _ = mpv.set_option("log-file", &p);
@@ -408,6 +433,17 @@ impl Engine for MpvEngine {
         self.mpv.set_flag("sub-visibility", on)
     }
 
+    fn screenshot(&mut self, path: &Path) -> Result<()> {
+        let p = path.to_string_lossy().to_string();
+        // 先删旧文件：mpv 的同名文件不会覆盖占位的问题不存在，但调用方是
+        // 「看到文件出现才算写完」，残留的上一帧会让它立刻读到旧内容。
+        let _ = std::fs::remove_file(path);
+        // 第二个参数 video = 不要字幕/OSD（mpv manual: screenshot-to-file <file> [flags]）
+        self.mpv
+            .command(&["screenshot-to-file", p.as_str(), "video"])?;
+        Ok(())
+    }
+
     fn reload_subtitle(&mut self, path: &Path) -> Result<()> {
         // 副本路径固定，先按最新磁盘内容重写一遍，再让 mpv 重读
         let view = crate::subs::utf8_view_path(path);
@@ -431,6 +467,20 @@ impl Engine for MpvEngine {
             }
         }
         Err(last.unwrap_or_else(|| anyhow!("sub-reload 失败")))
+    }
+
+    fn osd_overlay(&mut self, id: i64, data: Option<&str>, res: (u32, u32)) -> Result<()> {
+        let id_s = id.to_string();
+        match data {
+            Some(d) if !d.trim().is_empty() => {
+                let rx = res.0.max(16).to_string();
+                let ry = res.1.max(16).to_string();
+                self.mpv
+                    .command(&["osd-overlay", id_s.as_str(), "ass-events", d, rx.as_str(), ry.as_str()])
+            }
+            // 空 = 把这层撤掉（format=none）
+            _ => self.mpv.command(&["osd-overlay", id_s.as_str(), "none", "", "0", "0"]),
+        }
     }
 
     /// 把当前帧画进 FBO。

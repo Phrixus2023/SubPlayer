@@ -51,6 +51,7 @@ mod live_status;
 mod model_win;
 mod models;
 mod mpv;
+mod ocr;
 mod playlist;
 mod positions;
 mod prefs;
@@ -672,6 +673,14 @@ struct BackendStartup {
 }
 
 /// 整个应用状态
+/// 画面文字在 mpv OSD 里的固定图层 id（只我们一家用这个 id）
+const OCR_OSD_ID: i64 = 1;
+
+/// ASS 正文里会破坏语法的字符：大括号是描点、换行会断事件，一律换成空格
+fn ass_escape(text: &str) -> String {
+    text.replace(['{', '}', '\r', '\n'], " ")
+}
+
 struct PlayerApp {
     window: Option<Window>,
     player: Option<MpvEngine>,
@@ -712,6 +721,10 @@ struct PlayerApp {
     settings_page: SettingsPage,
     /// 播放列表侧栏当前标签页：0 视频 / 1 直播 / 2 音频
     playlist_tab: usize,
+    /// 正在被拖动排序的播放列表项（完整下标）；没在拖是 None
+    pl_drag: Option<usize>,
+    /// 这一次按住真的挪过位置了吗（松手时用来压掉误报的「点了标题」）
+    pl_moved: bool,
     /// 直播列表：地址 + 名字 + 自动录制；落盘在 `%APPDATA%\subtrans\live.txt`
     live_list: live_list::LiveList,
     /// 直播列表右键菜单指向第几条（浮窗和时间轴菜单共用同一个原生窗口）
@@ -732,8 +745,12 @@ struct PlayerApp {
     fs_move_at: Option<Instant>,
     /// 进全屏前的窗口位置与大小（退出时按它还原，别让 winit 自己按 DPI 偏出去）
     fs_restore: Option<(i32, i32, u32, u32)>,
-    /// 任务中心右键菜单指向哪个任务（`None` = 这个浮窗此刻不是任务菜单）
-    job_menu_target: Option<String>,
+    /// 播放列表右键菜单指向第几项；和直播、时间轴共用同一张原生浮窗，
+    /// 所以这几个目标同一时刻只会有一个非空。
+    playlist_menu_target: Option<usize>,
+    /// 播放列表右键菜单此刻的项 → 动作映射（菜单项随卡片是否有任务而变，
+    /// 所以开菜单时就把动作一起算好，点第几项就取第几个）。
+    playlist_menu_actions: Vec<UiAction>,
     /// 开播检测后台线程的结果通道
     live_scan_tx: mpsc::Sender<LiveScan>,
     live_scan_rx: mpsc::Receiver<LiveScan>,
@@ -777,6 +794,8 @@ struct PlayerApp {
     startup_restore_job: Option<String>,
     /// 原生任务中心的列表、表单和异步操作。
     jobs: jobs::Center,
+    /// 上一次已经 toast 过的任务列表错误（同一句不重复刷屏）
+    last_jobs_error: Option<String>,
     /// 上次已落盘的新建任务偏好，避免每帧写文件。
     job_prefs_saved: jobs::NewJobPrefs,
     /// 工作台状态摘要，显示在顶栏
@@ -790,6 +809,32 @@ struct PlayerApp {
     table_load_tx: mpsc::Sender<table::LoadResult>,
     table_load_in_flight: Option<u64>,
     table_load_generation: u64,
+    /// 画面识图：后台结果通道 + 是否在飞 + 抓帧那一刻的播放位置 +
+    /// 多行结果等着用户点一行（单行不弹框，直接插）
+    ocr_io: ocr::Io,
+    ocr_in_flight: bool,
+    ocr_at: f64,
+    ocr_pick: Option<Vec<ocr::OcrLine>>,
+    /// 上一帧截图的像素尺寸（识别框折算画面位置用）
+    ocr_frame_size: (u32, u32),
+    /// 画面文字层：OCR 认出的字按自己的时间窗和位置挂在画面上，
+    /// 与对白字幕完全分开（不进 ASS、不占对白轨）。
+    ocr_notes: Vec<ocr::Note>,
+    /// 上面那份记录的落盘文件（跟字幕文件同名 `.ocr.tsv`）
+    ocr_notes_file: Option<std::path::PathBuf>,
+    ocr_notes_dirty: bool,
+    ocr_notes_at: Option<std::time::Instant>,
+    /// 画面文字叠层：mpv OSD 的固定 id + 上一次内容的签名 + 现在是否挂着
+    ocr_osd_sig: u64,
+    ocr_osd_live: bool,
+    /// 画面上的鼠标状态。画面区被 mpv 的独立子窗口盖着，那上面的鼠标事件
+    /// 进不了 egui，拖动只能每帧问系统要光标位置和按键。
+    ocr_drag: Option<usize>,
+    /// 抓住时指针与文字中心的偏移：拖动时保持这个偏移，字不会跳到指针底下
+    ocr_grab: Option<(f32, f32)>,
+    ocr_hover: Option<usize>,
+    ocr_lbtn: bool,
+    ocr_rbtn: bool,
     /// 任务刚建好时置位：字幕表一载入就切「列表编辑字幕」，
     /// 不管偏好里上次选的是什么（用户要的是「转完直接看着表」）。
     force_table_mode: bool,
@@ -924,9 +969,10 @@ struct PlayerApp {
     settings_anchor: Option<(i32, i32)>,
     /// 中转开关的乐观值（点了先按目标显示，宿主重起回来再以后端为准）
     relay_pending: Option<(bool, std::time::Instant)>,
-    /// 顶栏「设置」按钮的右边缘（窗口内逻辑点）。菜单要贴着它挂，
-    /// 不再固定“窗口右边留 18 点”——那样按钮一挪，菜单就孤零零地飘着。
-    settings_btn_right: Option<f32>,
+    /// 顶栏品牌名（设置菜单入口）的左边缘（窗口内逻辑点）。
+    /// 菜单从这一点向下展开；不再固定“窗口右边留 18 点”，品牌名一挪，
+    /// 菜单就孤零零地飘着。
+    settings_btn_x: Option<f32>,
     /// 控制栏的倍速菜单（同一套路的原生浮窗，见 speed_menu.rs）
     speed_menu: Option<speed_menu::SpeedMenu>,
     /// 时间轴右键菜单（同上，见 timeline_menu.rs）：新建 / 拆分 / 删除字幕块
@@ -1104,6 +1150,11 @@ impl PlayerApp {
         }
         // 画面右键菜单同理：Esc 只收菜单
         if let Key::Named(NamedKey::Escape) = key {
+            // 识图结果选择框开着时，Esc 只关它
+            if self.ocr_pick.is_some() {
+                self.ocr_pick = None;
+                return;
+            }
             // 「添加直播」弹窗开着时，Esc 只关弹窗（焦点还在主窗口的那一下就落在这）
             if self.live_open {
                 self.close_live_add();
@@ -1177,7 +1228,7 @@ impl PlayerApp {
                 self.toggle_fullscreen();
             }
             Key::Character(c) if c.as_str() == "l" || c.as_str() == "L" => {
-                self.show_playlist = !self.show_playlist;
+                self.set_playlist_visible(!self.show_playlist);
             }
             Key::Character(c) if c.as_str() == "t" || c.as_str() == "T" => {
                 if self.table.is_some() {
@@ -1187,6 +1238,10 @@ impl PlayerApp {
                         SubtitleEditMode::Off
                     });
                 }
+            }
+            // O = 识图：认画面里烙着的字（不带修饰键才触发，避免和输入框冲突）
+            Key::Character(c) if c.as_str() == "o" || c.as_str() == "O" => {
+                self.ocr_frame();
             }
             // 方案 2 用键盘改当前句：和双击画面里的字幕等价，
             // 给「不想伸手去点、想一直用键盘校对」的场景留的后路。
@@ -1203,6 +1258,347 @@ impl PlayerApp {
     ///
     /// 双击画面里的字幕走的是同一条逻辑（由 `BeginEdit` 命令进来），
     /// 这个入口只是键盘的等价物：没有选中句时按播放位置挑一句。
+    /// 抓当前这一帧，交给后端认字（手动一次，不做抽帧）。
+    ///
+    /// 抓帧必须在 UI 线程（mpv 命令）；读文件 + HTTP + 推理（0.5~1 秒）
+    /// 丢给后台线程，画面不能因此卡一帧。
+    fn ocr_frame(&mut self) {
+        if self.ocr_in_flight {
+            self.toast("上一帧还在识别…");
+            return;
+        }
+        let Some(p) = self.player.as_mut() else {
+            self.toast("先打开一个视频");
+            return;
+        };
+        if !self.table.as_ref().map(|t| t.editable()).unwrap_or(false) {
+            self.toast("识图结果要落成一句字幕：先打开一份字幕，或右键视频转录一份");
+            return;
+        }
+        let at = p.position();
+        let path = appenv::session_dir().join("ocr-frame.png");
+        if let Err(e) = p.screenshot(&path) {
+            self.toast(format!("抓帧失败：{e}"));
+            return;
+        }
+        self.ocr_in_flight = true;
+        self.ocr_at = at;
+        let ep = self.backend.clone();
+        let tx = self.ocr_io.tx.clone();
+        std::thread::spawn(move || {
+            let result = ocr::read_png(&path).and_then(|png| ocr::request(&ep, &png));
+            let _ = tx.send(result);
+        });
+    }
+
+    /// 每帧收一次识图结果。后台线程同一时刻只飞一个，这里不会堆积。
+    fn tick_ocr(&mut self) {
+        // 画面文字的拖动是每帧更新的，停手半秒再落盘，别把磁盘拖着走
+        if self.ocr_notes_dirty
+            && self
+                .ocr_notes_at
+                .map(|t| t.elapsed() >= std::time::Duration::from_millis(500))
+                .unwrap_or(false)
+        {
+            self.save_ocr_notes();
+        }
+        while let Ok(result) = self.ocr_io.rx.try_recv() {
+            self.ocr_in_flight = false;
+            match result {
+                Err(e) => {
+                    eprintln!("画面识别失败：{e}");
+                    self.toast(format!("识图失败：{e}"));
+                }
+                Ok(hit) if hit.lines.is_empty() => {
+                    self.toast("这一帧没找到字（字幕太小、或压在亮画面上都可能认不出）");
+                }
+                Ok(hit) => {
+                    // 这一帧的尺寸后面折算位置要用
+                    self.ocr_frame_size = hit.size;
+                    if hit.lines.len() == 1 {
+                        let line = &hit.lines[0];
+                        self.insert_ocr_line(&line.text, line.box_xy);
+                    } else {
+                        // 多行才是需要人挑的情况：上下两行通常就是双语字幕
+                        self.ocr_pick = Some(hit.lines);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 识别框（帧内像素）→ 视频区内的比例位置。没有框就落在画面偏下居中。
+    fn ocr_note_pos(&self, box_xy: Option<(f32, f32, f32, f32)>) -> (f32, f32) {
+        let (w, h) = self.ocr_frame_size;
+        match box_xy {
+            Some((x0, y0, x1, y1)) if w > 0 && h > 0 => (
+                (((x0 + x1) / 2.0) / w as f32).clamp(0.05, 0.95),
+                (((y0 + y1) / 2.0) / h as f32).clamp(0.05, 0.95),
+            ),
+            _ => (0.5, 0.86),
+        }
+    }
+
+    /// 画面文字的落盘位置。
+    ///
+    /// 工作台任务跟着任务走（`work/ocr/<job>.tsv`）：任务没有真实字幕文件，
+    /// 拿 `%TEMP%` 里那份临时 wb 表当钥匙，重启就丢、也会被系统清理。
+    /// 本地字幕跟着字幕文件走（同名 `.ocr.tsv`），换字幕就换一份。
+    fn ocr_notes_key(&self) -> Option<std::path::PathBuf> {
+        if let Some(w) = self.workbench.as_ref() {
+            let dir = positions::default_path().with_file_name("ocr");
+            let _ = std::fs::create_dir_all(&dir);
+            return Some(dir.join(format!("{}.tsv", w.job_id())));
+        }
+        self.subtitle.as_ref().map(|p| ocr::notes_path(p))
+    }
+
+    /// 换字幕/换任务时重挂画面文字：旧的一份先落盘，再按新钥匙读。
+    fn rebind_ocr_notes(&mut self) {
+        if self.ocr_notes_dirty {
+            self.save_ocr_notes();
+        }
+        let key = self.ocr_notes_key();
+        self.ocr_notes = key.as_ref().map(|f| ocr::load_notes(f)).unwrap_or_default();
+        self.ocr_notes_file = key;
+        self.ocr_notes_dirty = false;
+        self.ocr_notes_at = None;
+    }
+
+    fn save_ocr_notes(&mut self) {
+        let Some(file) = self.ocr_notes_file.clone() else {
+            return;
+        };
+        if let Err(e) = ocr::save_notes(&file, &self.ocr_notes) {
+            eprintln!("画面文字保存失败：{e}");
+            self.toast(e);
+            return;
+        }
+        self.ocr_notes_dirty = false;
+        self.ocr_notes_at = None;
+    }
+
+    /// 画面文字的落笔与交互：交给 mpv 的 `osd-overlay` 画在画面上。
+    ///
+    /// 走这条路是因为常规模式（Legacy）画面是 mpv 自己的独立子窗口，
+    /// egui 画什么都盖不上去；换成 OSD 就由 mpv 自己叠，老路子也看得见。
+    /// 代价是画面区的鼠标事件进不了 egui，所以拖动/右键只能轮询系统光标。
+    /// 画面区在屏幕上的矩形（物理像素）：OSD 的 PlayRes 就是铺满整个播放窗口的，
+    /// 所以命中/拖动直接按这块算。优先量真窗口的位置——egui 里的舞台矩形
+    /// 和子窗口之间差着边框、标题栏和 DPI 三套偏移，算出来会偏几十像素。
+    fn ocr_video_inner(&self, video: egui::Rect, ppp: f32) -> (f32, f32, f32, f32) {
+        self.video_host
+            .as_ref()
+            .and_then(|h| crate::win_util::window_screen_rect(h.hwnd() as isize))
+            .filter(|(_, _, w, h)| *w > 32.0 && *h > 32.0)
+            .unwrap_or_else(|| {
+                (
+                    video.left() * ppp,
+                    video.top() * ppp,
+                    video.width() * ppp,
+                    video.height() * ppp,
+                )
+            })
+    }
+
+    fn tick_ocr_notes(&mut self, video: egui::Rect, ppp: f32) {
+        let pos = self.player.as_ref().map(|p| p.position()).unwrap_or(0.0);
+        let res = self
+            .player
+            .as_ref()
+            .and_then(|p| p.video_size())
+            .unwrap_or((1920, 1080));
+        let staged = !self.media.as_os_str().is_empty()
+            || self.workbench.is_some()
+            || self.live.is_some();
+        if self.ocr_notes.is_empty() || !staged || video.width() < 40.0 || ppp <= 0.0 {
+            if self.ocr_osd_live {
+                self.ocr_osd_live = false;
+                self.ocr_osd_sig = 0;
+                if let Some(p) = self.player.as_mut() {
+                    let _ = p.osd_overlay(OCR_OSD_ID, None, res);
+                }
+            }
+            self.ocr_hover = None;
+            self.ocr_drag = None;
+            return;
+        }
+
+        // 光标 -> 视频帧里的比例坐标（物理像素，和绘制用的那把尺子一致）
+        let (ix, iy, iw, ih) = self.ocr_video_inner(video, ppp);
+        let norm = crate::win_util::cursor_screen()
+            .filter(|(x, y)| *x >= ix && *x <= ix + iw && *y >= iy && *y <= iy + ih)
+            .map(|(x, y)| ((x - ix) / iw, (y - iy) / ih));
+
+        // 命中：时刻显示着的那几条里，谁的框压住了指针
+        let hit = norm.and_then(|(nx, ny)| {
+            self.ocr_notes
+                .iter()
+                .enumerate()
+                .find(|(_, n)| {
+                    pos >= n.start
+                        && pos < n.end
+                        && (nx - n.x).abs() <= (n.w * 0.5).max(0.02) + 0.01
+                        && (ny - n.y).abs() <= (n.h * 0.5).max(0.02) + 0.01
+                })
+                .map(|(i, _)| i)
+        });
+
+        let (lb, rb) = crate::win_util::mouse_buttons();
+        // 按下：在字上就抓住它；记下指针与字心的差，拖起来字不会跳到指针底下
+        if lb && !self.ocr_lbtn {
+            self.ocr_drag = hit;
+            self.ocr_grab = match (hit, norm) {
+                (Some(i), Some((nx, ny))) => self
+                    .ocr_notes
+                    .get(i)
+                    .map(|n| (n.x - nx, n.y - ny)),
+                _ => None,
+            };
+        }
+        if let (Some(i), Some((nx, ny))) = (self.ocr_drag, norm) {
+            if lb {
+                let off = self.ocr_grab.unwrap_or((0.0, 0.0));
+                if let Some(n) = self.ocr_notes.get_mut(i) {
+                    n.x = (nx + off.0).clamp(0.02, 0.98);
+                    n.y = (ny + off.1).clamp(0.02, 0.98);
+                    self.ocr_notes_dirty = true;
+                    self.ocr_notes_at = Some(std::time::Instant::now());
+                }
+            }
+        }
+        // 松手：位置落盘（拖动过程每帧都发 OSD，磁盘等半秒再写）
+        if !lb && self.ocr_drag.take().is_some() {
+            self.ocr_grab = None;
+            self.save_ocr_notes();
+        }
+        // 右键：删掉这一条
+        if rb && !self.ocr_rbtn {
+            if let Some(i) = hit {
+                self.ocr_notes.remove(i);
+                self.save_ocr_notes();
+                self.toast("已删掉这条画面文字");
+            }
+        }
+        self.ocr_hover = if lb { self.ocr_drag } else { hit };
+        self.ocr_lbtn = lb;
+        self.ocr_rbtn = rb;
+
+        // 拼这一帧该显示的字：一条一个事件，悬停/拖动的那条再补一个框
+        let mut data = String::new();
+        let fs = (res.1 as f32 * 0.045).round().max(14.0);
+        for (i, n) in self.ocr_notes.iter().enumerate() {
+            if pos < n.start || pos >= n.end {
+                continue;
+            }
+            let cx = n.x * res.0 as f32;
+            let cy = n.y * res.1 as f32;
+            if self.ocr_hover == Some(i) || self.ocr_drag == Some(i) {
+                let bw = (n.w * res.0 as f32).max(24.0);
+                let bh = (n.h * res.1 as f32).max(18.0);
+                let (x0, y0) = (cx - bw * 0.5, cy - bh * 0.5);
+                // 注意：mpv 的 ass-events 是「一行只有 Text 部分」，
+                // 前面那些 Dialogue 字段不用写，写上去会被当成字显示出来
+                data.push_str(&format!(
+                    "{{\\an7\\pos({x0:.0},{y0:.0})\\p1\\bord0\\shad0\\alpha&H40&\\c&H4FD2FF&}}m 0 0 l {bw:.0} 0 l {bw:.0} {bh:.0} l 0 {bh:.0}{{\\p0}}\n"
+                ));
+            }
+            data.push_str(&format!(
+                "{{\\an5\\pos({cx:.0},{cy:.0})\\fs{fs:.0}\\bord2.5\\shad0\\c&HFFFFFF&\\3c&H101010&}}{}\n",
+                ass_escape(&n.text)
+            ));
+        }
+        let sig = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            data.hash(&mut h);
+            h.finish()
+        };
+        if sig != self.ocr_osd_sig || !self.ocr_osd_live {
+            self.ocr_osd_sig = sig;
+            self.ocr_osd_live = true;
+            if let Some(p) = self.player.as_mut() {
+                if let Err(e) = p.osd_overlay(OCR_OSD_ID, Some(&data), res) {
+                    eprintln!("画面文字叠层失败：{e}");
+                }
+            }
+        }
+    }
+
+    /// 把识别出来的文字单独加成一个字幕块（原来那句一个字都不改）。
+    ///
+    /// `box_xy` 是这一行在原画面里的像素框：识别结果顺手在画面上按原位挂一份
+    /// 「画面文字」，它走自己的图层，不进对白字幕、也不受双语顺序影响。
+    ///
+    /// 以前是「覆盖播放头所在那一句」：识图取的是画面招牌，落在对白中间，
+    /// 一按就把原对白顶掉了。现在改成新开一块，时间允许与对白重叠——两块
+    /// 各自显示，原文留着。
+    fn insert_ocr_line(&mut self, text: &str, box_xy: Option<(f32, f32, f32, f32)>) {
+        const DUR: f64 = 2.0;
+        let at = self.ocr_at;
+        let mut msg;
+        let mut inserted = false;
+        // 画面上那一份的时间窗：默认新块长度
+        let mut span = (at, at + DUR);
+        // 本地 ASS 是按源行号回写的，新块进不了文件（保存时跳过），
+        // 画面上的字只能靠「画面文字」图层显示；任务表则会走后端字幕，
+        // 再加一份图层就重复了。
+        let mut note_layer = false;
+        if let Some(t) = self.table.as_mut() {
+            if !t.editable() {
+                msg = "这张表正在跑任务，暂时不能编辑".to_string();
+            } else if let Some(row) = t.insert_ocr_block(at, DUR) {
+                if let Some(r) = t.rows.get_mut(row) {
+                    r.text = text.to_string();
+                    span = (r.start, r.end);
+                }
+                // insert_ocr_block 已经记过一次编辑；改文本要再记一次，
+                // 否则撤销栈里那一步还是空句
+                t.note_edit();
+                t.sel = Some(row);
+                t.scroll_to = Some(row);
+                inserted = true;
+                note_layer = t.local && !t.local_source_lines.is_empty();
+                msg = format!("已单独加了一个字幕块：{text}（原来那句没动）");
+            } else {
+                msg = "这里加不进新块（字幕表不可编辑）".to_string();
+            }
+        } else {
+            msg = "还没有字幕表".to_string();
+        }
+        if inserted {
+            // 插完直接切到列表视图，让人看得见刚加的这一句
+            self.edit_mode = SubtitleEditMode::Table;
+            self.ocr_pick = None;
+            if note_layer {
+                // 只有本地 ASS 需要这份图层（新块进不了文件）。任务表的
+                // 新块会照常生成字幕，再叠一份字就是同一句显示两遍。
+                let (x, y) = self.ocr_note_pos(box_xy);
+                let (fw, fh) = self.ocr_frame_size;
+                let (w, h) = match box_xy {
+                    Some((x0, y0, x1, y1)) if fw > 0 && fh > 0 => (
+                        ((x1 - x0).abs() / fw as f32).clamp(0.02, 1.0),
+                        ((y1 - y0).abs() / fh as f32).clamp(0.02, 1.0),
+                    ),
+                    _ => (0.22, 0.09),
+                };
+                self.ocr_notes.push(ocr::Note {
+                    start: span.0,
+                    end: span.1.max(span.0 + 0.2),
+                    text: text.to_string(),
+                    x,
+                    y,
+                    w,
+                    h,
+                });
+                self.ocr_notes_dirty = true;
+                self.ocr_notes_at = Some(std::time::Instant::now());
+                msg.push_str(" · 画面上也摆好了位置（可拖动）");
+            }
+        }
+        self.toast(msg);
+    }
+
     fn toggle_caption_edit(&mut self) {
         if self.caption_editing {
             self.caption_editing = false;
@@ -1390,7 +1786,14 @@ impl PlayerApp {
     /// 会退回打洞或换别家中转。
     fn toggle_relay(&mut self) {
         let mut p = crate::prefs::Prefs::load_default();
-        let on = p.get_or("relay_on", "0") != "1";
+        // 默认开（和 `yao_apps::relay_cfg` 保持一致）：没有偏好记录时点一下是「关」。
+        let on = p.get_or("relay_on", "1") != "1";
+        // 宿主 exe 不在时，写偏好只会换来「显示开 → 几秒后自己关」的错觉。
+        // 直接讲清楚缺什么，偏好一个字节都不动。
+        if on && !self.yao.host_present() {
+            self.toast("没找到 yaoapp.exe：把 yaoapp.exe 放到 SubPlayer 目录里才能当中转");
+            return;
+        }
         p.set("relay_on", if on { "1" } else { "0" });
         p.save();
         // 先让界面立刻按目标值显示（宿主重起回来要 3–6s，不能等它）。
@@ -1597,6 +2000,14 @@ impl PlayerApp {
         }
     }
 
+    /// 播放列表与字幕表在右侧互斥：右侧一次只容一栏宽度。
+    fn set_playlist_visible(&mut self, on: bool) {
+        self.show_playlist = on;
+        if on && self.edit_mode == SubtitleEditMode::Table {
+            self.set_edit_mode(SubtitleEditMode::Off);
+        }
+    }
+
     fn set_edit_mode(&mut self, mode: SubtitleEditMode) {
         let mode = if self.table.is_none() {
             // 没有表就没有可编辑的句子。以前这里静默降级成 Off，菜单点了
@@ -1616,6 +2027,10 @@ impl PlayerApp {
         let entering = mode == SubtitleEditMode::Timeline
             && self.edit_mode != SubtitleEditMode::Timeline;
         self.edit_mode = mode;
+        // 右侧一次只容一栏：打开字幕表就把播放列表收起来
+        if mode == SubtitleEditMode::Table {
+            self.show_playlist = false;
+        }
         // 进方案 2 不再自动弹编辑层：编辑由「双击画面里的字幕」触发
         self.caption_editing = false;
         self.caption_snapshot = None;
@@ -1644,33 +2059,6 @@ impl PlayerApp {
         };
         self.prefs.set("edit_mode", key);
         self.prefs.save();
-        // 任务中心和字幕表都占右侧：并排会把两边都挤得看不全，开一个就收另一个
-        if mode == SubtitleEditMode::Table {
-            self.jobs.open = false;
-        }
-    }
-
-    /// 打开任务中心前先让位：字幕表（方案 1）在右侧，两者互斥。
-    ///
-    /// 只是切模式，表格和未落盘的编辑都还在（`table` 不随模式消失，800ms 防抖照旧），
-    /// 下次按 `t` 回来还是那一份。
-    fn yield_to_jobs(&mut self) {
-        if self.edit_mode == SubtitleEditMode::Table {
-            self.set_edit_mode(SubtitleEditMode::Off);
-        }
-    }
-
-    /// 窄窗口里两个右栏不能同时显示。只在任务中心打开时收起表格模式；
-    /// 宽屏仍允许对照任务列表和字幕。返回是否改变了模式。
-    fn reconcile_right_panels(&mut self, viewport_width: f32) -> bool {
-        if viewport_width < 1120.0
-            && self.jobs.open
-            && self.edit_mode == SubtitleEditMode::Table
-        {
-            self.set_edit_mode(SubtitleEditMode::Off);
-            return true;
-        }
-        false
     }
 
     /// 更换当前编辑表时推进代际。旧的本地翻译结果只能属于发起时的那张表。
@@ -1689,6 +2077,14 @@ impl PlayerApp {
     /// 否则它们会把旧字幕挂到新视频上、把播放位置报错任务。
     /// 调用前必须确认表里没有未落盘修改。
     fn clear_workbench_binding(&mut self) {
+        // 退出任务前先把画面文字落盘，再把画面层清干净（别把任务的字带到下一个片子）
+        if self.ocr_notes_dirty {
+            self.save_ocr_notes();
+        }
+        self.ocr_notes.clear();
+        self.ocr_notes_file = None;
+        self.ocr_notes_dirty = false;
+        self.ocr_notes_at = None;
         self.workbench = None;
         self.workbench_generation = self.workbench_generation.wrapping_add(1);
         self.offset_pending = None;
@@ -1738,6 +2134,63 @@ impl PlayerApp {
         // AI 命令打开的文件，也入队并标成当前项，否则「播放」页里是空的。
         self.sync_playlist_current(&media, subtitle.as_deref());
         Ok(true)
+    }
+
+    /// 找到某条媒体对应的任务：运行中的优先，其次按创建时间取最新。
+    /// 播放列表卡片上的进度、状态就取自这条任务。
+    fn playlist_task_for(&self, media: &Path) -> Option<ui_types::PlaylistTask> {
+        let job = self
+            .jobs
+            .jobs
+            .iter()
+            .filter(|j| {
+                !j.source_path.is_empty() && same_media_path(Path::new(&j.source_path), media)
+            })
+            .max_by(|a, b| {
+                a.is_running()
+                    .cmp(&b.is_running())
+                    .then(a.created.total_cmp(&b.created))
+            })?;
+        let active = matches!(
+            job.status.as_str(),
+            "pending" | "running" | "transcribing" | "translating"
+        );
+        let status = crate::i18n::tr_dynamic(job.status_label())
+            .unwrap_or(job.status_label())
+            .to_string();
+        let failed = matches!(job.status.as_str(), "error" | "failed");
+        let saved_name = std::path::Path::new(&job.saved_path)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| job.saved_path.clone());
+        let created = job.created_label();
+        let meta = format!(
+            "{} · {} {} · {}{}",
+            job.id,
+            job.segments,
+            crate::i18n::tr("句"),
+            crate::hms(job.duration),
+            if created.is_empty() {
+                String::new()
+            } else {
+                format!(" · {created}")
+            },
+        );
+        Some(ui_types::PlaylistTask {
+            job_id: job.id.clone(),
+            status: job.status.clone(),
+            label: status,
+            stage: job.stage.clone(),
+            progress: job.progress.clamp(0.0, 1.0) as f32,
+            active,
+            failed,
+            resumable: job.can_resume(),
+            busy: self.jobs.action_job.as_deref() == Some(job.id.as_str()),
+            error: job.error.clone(),
+            saved_name,
+            saved_path: job.saved_path.clone(),
+            meta,
+        })
     }
 
     /// 让列表和「正在播的媒体」对齐：已在队列里就只挪高亮，不在就追加一项。
@@ -2022,7 +2475,8 @@ impl PlayerApp {
 
     /// 右下角弹个提示，3 秒后自动消失
     fn toast(&mut self, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), Instant::now()));
+        let m: String = msg.into();
+        self.toast = Some((model_hint(&m), Instant::now()));
     }
 
     /// 后台拉取字幕样式。连接失败可能等待两秒多，绝不能占用 UI 线程。
@@ -2535,41 +2989,6 @@ impl PlayerApp {
     /// 同一时刻只该有一张菜单，所以开新的先把旧的目标清掉；菜单往上弹，
     /// 从侧栏伸出来也不会被画面的 mpv 子窗口吞掉。
     #[cfg(windows)]
-    /// 任务中心右键：在指针处弹「删除任务」。
-    ///
-    /// 复用时间轴那张原生浮窗（它已经在 mpv 画面之上），所以打开前要把
-    /// 另外两个目标清掉，否则同一个 poll 会被错认成时间轴 / 直播菜单。
-    fn open_job_menu(&mut self, at: egui::Pos2, job_id: String) {
-        let ppp = self
-            .gui
-            .as_ref()
-            .map(|g| g.ctx.pixels_per_point())
-            .unwrap_or(1.0);
-        let owner = self.hwnd() as *mut std::ffi::c_void;
-        let at_screen = crate::caption_edit::client_to_screen(
-            owner,
-            ((at.x * ppp).round() as i32, (at.y * ppp).round() as i32),
-        );
-        self.close_settings();
-        if let Some(m) = self.speed_menu.as_ref() {
-            m.close();
-        }
-        self.timeline_menu_target = None;
-        self.live_menu_target = None;
-        // 运行中的任务删不了（后端回 409）：菜单里直接画灰，比点了再报错清楚
-        let running = self
-            .jobs
-            .jobs
-            .iter()
-            .find(|j| j.id == job_id)
-            .map(|j| j.is_running())
-            .unwrap_or(false);
-        self.job_menu_target = Some(job_id);
-        if let Some(menu) = self.timeline_menu.as_ref() {
-            menu.open(at_screen, vec![("删除任务".to_string(), !running)]);
-        }
-    }
-
     fn open_live_menu(&mut self, index: usize, at: egui::Pos2) {
         let Some((_recording, _auto)) = self
             .live_list
@@ -2594,6 +3013,7 @@ impl PlayerApp {
             m.close();
         }
         self.timeline_menu_target = None;
+        self.playlist_menu_target = None;
         self.live_menu_target = Some(index);
         if let Some(menu) = self.timeline_menu.as_ref() {
             // 菜单只留「进录制」和「删除」：录制格式、保存目录、以及这一场的
@@ -2605,6 +3025,82 @@ impl PlayerApp {
                     ("删除这个直播".to_string(), true),
                 ],
             );
+        }
+    }
+
+    /// 播放列表右键菜单：「新建转录… / 从列表移除」。
+    ///
+    /// 新建转录的唯一入口就在这里，所以菜单项顺序固定，`tick_timeline_menu`
+    /// 按下标分发。和时间轴、任务、直播共用同一张原生浮窗（它压在 mpv 画面之上）。
+    #[cfg(windows)]
+    fn open_playlist_menu(&mut self, index: usize, at: egui::Pos2) {
+        if index >= self.playlist.len() {
+            return;
+        }
+        let ppp = self
+            .gui
+            .as_ref()
+            .map(|g| g.ctx.pixels_per_point())
+            .unwrap_or(1.0);
+        let owner = self.hwnd() as *mut std::ffi::c_void;
+        let at_screen = crate::caption_edit::client_to_screen(
+            owner,
+            ((at.x * ppp).round() as i32, (at.y * ppp).round() as i32),
+        );
+        self.close_settings();
+        if let Some(m) = self.speed_menu.as_ref() {
+            m.close();
+        }
+        self.timeline_menu_target = None;
+        self.live_menu_target = None;
+        self.playlist_menu_target = Some(index);
+        // 卡片有没有任务决定菜单项：所以这里把「项 + 动作」一起算好，
+        // 点第几项就取第几个，不用在 tick 里按索引猜。
+        let media = self.playlist.items().get(index).map(|it| it.media.clone());
+        let task = media
+            .as_deref()
+            .and_then(|m| self.playlist_task_for(m));
+        let current = self
+            .workbench
+            .as_ref()
+            .map(|w| w.job_id().to_string());
+        let mut items: Vec<(String, bool)> = Vec::new();
+        let mut acts: Vec<UiAction> = Vec::new();
+        if let Some(m) = media.clone() {
+            items.push(("转录".to_string(), true));
+            acts.push(UiAction::NewJobFor(m.display().to_string()));
+        }
+        if let Some(t) = task.as_ref() {
+            // 已经绑着这条任务就不用再「打开」了
+            if current.as_deref() != Some(t.job_id.as_str()) {
+                items.push(("打开任务".to_string(), true));
+                acts.push(UiAction::OpenJob(t.job_id.clone()));
+            }
+            if t.active {
+                items.push(("取消任务".to_string(), true));
+                acts.push(UiAction::JobAction {
+                    job_id: t.job_id.clone(),
+                    action: "cancel".to_string(),
+                });
+            } else if t.resumable {
+                items.push(("继续转录".to_string(), true));
+                acts.push(UiAction::JobAction {
+                    job_id: t.job_id.clone(),
+                    action: "resume".to_string(),
+                });
+            }
+        }
+        // 「移除」连任务一起清（见 RemovePlaylist 的处理）：不再单列「删除任务」
+        // 排序改成列表里直接拖动卡片，菜单不再放上移/下移。
+        items.push(("从列表移除".to_string(), true));
+        acts.push(UiAction::RemovePlaylist(index));
+        if self.workbench.is_some() {
+            items.push(("关闭当前任务".to_string(), true));
+            acts.push(UiAction::CloseJob);
+        }
+        self.playlist_menu_actions = acts;
+        if let Some(menu) = self.timeline_menu.as_ref() {
+            menu.open(at_screen, items);
         }
     }
 
@@ -3193,6 +3689,8 @@ impl PlayerApp {
         self.timeline_menu_target = Some((time, row));
         // 同一个浮窗：时间轴菜单弹出来，直播列表那张就不该还挂着目标
         self.live_menu_target = None;
+        self.playlist_menu_target = None;
+        self.playlist_menu_actions.clear();
         if let Some(menu) = self.timeline_menu.as_ref() {
             menu.open(
                 at_screen,
@@ -3217,15 +3715,12 @@ impl PlayerApp {
             (picked, away)
         };
         if let Some(i) = picked {
-            // 同一个浮窗承载三种菜单：任务中心一项最优先，其次直播，最后时间轴
-            if let Some(id) = self.job_menu_target.take() {
-                match i {
-                    0 => actions.push(UiAction::JobAction {
-                        job_id: id,
-                        action: "delete".to_string(),
-                    }),
-                    _ => {}
+            // 同一个浮窗承载三种菜单：播放列表最优先，其次直播，最后时间轴
+            if self.playlist_menu_target.take().is_some() {
+                if let Some(a) = self.playlist_menu_actions.get(i).cloned() {
+                    actions.push(a);
                 }
+                self.playlist_menu_actions.clear();
                 return;
             }
             if let Some(index) = self.live_menu_target.take() {
@@ -3260,7 +3755,8 @@ impl PlayerApp {
             }
             self.timeline_menu_target = None;
             self.live_menu_target = None;
-            self.job_menu_target = None;
+            self.playlist_menu_target = None;
+            self.playlist_menu_actions.clear();
         }
     }
 
@@ -3607,6 +4103,8 @@ impl PlayerApp {
                     self.apply_sub_visible();
                     self.subtitles = Subtitles::load(&path);
                     self.subtitle = Some(path);
+                    // 字幕文件换了/重写了，画面文字的钥匙跟着走
+                    self.rebind_ocr_notes();
                 }
             }
         }
@@ -3675,15 +4173,15 @@ impl PlayerApp {
     }
 
     /// 中转开关的「点了立刻变」视图：点击瞬间先按目标值显示，等宿主按新
-    /// 参数重起回来（3–6s）再以后端为准。12s 兜底，防止乐观值卡死。
+    /// 参数重起回来（现在有唤醒通道，约 2s）再以后端为准。6s 兜底。
     ///
     /// 为什么需要：宿主参数只在拉起时生效，改一次开关要经历「杀进程 →
-    /// supervisor 下一轮拉起 → /api/apps 回报」三步，图上状态不抢先一步
+    /// supervisor 立刻重拉 → /api/apps 回报」三步，图上状态不抢先一步
     /// 用户就会觉得"点了没反应"。
     fn relay_view(&self) -> (bool, String) {
         let ys = self.yao.snapshot();
         if let Some((want, at)) = self.relay_pending {
-            if at.elapsed() < std::time::Duration::from_secs(12) && ys.relay_on != want {
+            if at.elapsed() < std::time::Duration::from_secs(6) && ys.relay_on != want {
                 let status = if want {
                     crate::i18n::tr("中转中").to_string()
                 } else {
@@ -3918,9 +4416,6 @@ impl PlayerApp {
             }
             Cmd::ResetStyle => UiAction::SetSubStyle(Box::new(style::SubStyle::default())),
             Cmd::LoadSub => UiAction::LoadLocalSubtitle,
-            Cmd::Jobs => UiAction::ToggleJobs,
-            Cmd::NewJob => UiAction::NewJob,
-            Cmd::ToggleTop => UiAction::ToggleAlwaysOnTop,
             Cmd::ToggleRelay => UiAction::ToggleRelay,
             Cmd::Models => UiAction::OpenModels,
             Cmd::SetLang(code) => UiAction::SetUiLang(code),
@@ -3950,13 +4445,10 @@ impl PlayerApp {
         // 主菜单左边缘（并排页里就是「钉住」的那一列）
         let base_left = match self.settings_anchor {
             Some((ax, _)) => ax,
-            None => {
-                let anchor_r = match self.settings_btn_right {
-                    Some(r) => pos.x + (r as f64 * scale) as i32,
-                    None => pos.x + vw - (18.0 * scale) as i32,
-                };
-                anchor_r - settings_float::menu_base_width()
-            }
+            None => match self.settings_btn_x {
+                Some(x) => pos.x + (x as f64 * scale) as i32,
+                None => pos.x + (18.0 * scale) as i32,
+            },
         };
         // 主菜单在窗口内的固定列 = lay.menu_dx
         let want_x = base_left - lay.menu_dx;
@@ -4005,13 +4497,10 @@ impl PlayerApp {
             };
             let base_left = match self.settings_anchor {
                 Some((ax, _)) => ax,
-                None => {
-                    let r = match self.settings_btn_right {
-                        Some(r) => pos.x + (r as f64 * scale) as i32,
-                        None => pos.x + sz.width as i32 - (18.0 * scale) as i32,
-                    };
-                    r - w_menu
-                }
+                None => match self.settings_btn_x {
+                    Some(x) => pos.x + (x as f64 * scale) as i32,
+                    None => pos.x + (18.0 * scale) as i32,
+                },
             };
             let right_limit = pos.x + sz.width as i32 - 8;
             let left_limit = pos.x + 8;
@@ -4351,6 +4840,7 @@ impl PlayerApp {
         self.subtitle = Some(path.to_path_buf());
         self.subtitles = Subtitles::load(path);
         self.install_local_table(path);
+        self.rebind_ocr_notes();
         self.set_edit_mode(SubtitleEditMode::Table);
         self.apply_sub_visible();
         Ok(self.subtitles.cues.len())
@@ -4399,6 +4889,8 @@ impl PlayerApp {
         // 本地字幕时间轴也更新一份，好让进度条有刻度
         self.subtitles = Subtitles::load(path);
         self.subtitle = Some(path.to_path_buf());
+        // 画面文字跟着这份字幕走（本地字幕用同名 `.ocr.tsv`）
+        self.rebind_ocr_notes();
         // 注意：函数要的是「当前有没有工作台任务」，不是 is_none()
         let has_wb = self.workbench.is_some();
         let install = should_install_local_table(from_workbench, has_wb);
@@ -4601,7 +5093,8 @@ impl PlayerApp {
             self.table_load_in_flight = None;
         }
         let ep = self.backend.clone();
-        let wb = workbench::Workbench::new(ep, job_id);
+        let mut wb = workbench::Workbench::new(ep, job_id);
+        wb.set_mode(&self.sub_display);
         let url = wb.media_url();
         let p = self
             .player
@@ -4626,6 +5119,8 @@ impl PlayerApp {
         self.pending_subtitle = None;
         self.subtitle = None;
         self.subtitles = Subtitles::default();
+        // 画面文字换到这份任务自己的（任务没有字幕文件，钥匙是 task id）
+        self.rebind_ocr_notes();
         self.has_video = true;
         self.audio_misses = 0;
         self.title = format!("SubPlayer — 工作台 {job_id}");
@@ -4651,9 +5146,8 @@ impl PlayerApp {
                     }
                     self.jobs.request_refresh(&self.backend, true);
                     if let Some(job_id) = ids.first() {
-                        // 建好就进编辑：任务中心的面板收起，右栏让给字幕列表，
+                        // 建好就进编辑：右栏让给字幕列表，
                         // 转录一跑起来就能看到逐句生成、随手改。
-                        self.jobs.open = false;
                         self.force_table_mode = true;
                         self.open_job_by_id(job_id);
                     }
@@ -4950,10 +5444,22 @@ impl PlayerApp {
     /// 收本地字幕的翻译结果：句数必须一一对应，对不上整批丢弃。
     fn poll_backend_startup(&mut self) {
         while let Ok(startup) = self.backend_ready_rx.try_recv() {
-            self._owned_backend = startup.owned;
+            match (startup.owned, self._owned_backend.take()) {
+                // 已经握着一个后端句柄，又来一个：千万别让旧句柄在这里析构——
+                // OwnedBackend 的 Drop 会 taskkill 整棵进程树，等于把刚起来的
+                // 后端又杀掉（真发生过：连着两条启动消息，后端活不过第一帧）。
+                (Some(new), Some(old)) => {
+                    std::mem::forget(old);
+                    self._owned_backend = Some(new);
+                }
+                (Some(new), None) => self._owned_backend = Some(new),
+                (None, old) => self._owned_backend = old,
+            }
             if let Some(error) = startup.error {
-                self.toast(error);
-                self.jobs.error = Some("本机后端不可用，请检查 Python 环境与 logs/player-backend.log".into());
+                // 开窗前的同步启动已兜住常见情况；走到这里说明重试也没成，
+                // 只在状态区留一句弱提示，不再弹一个红叉样的 toast。
+                self.toast(backend_hint(&error));
+                self.jobs.error = Some(backend_hint(&error));
                 continue;
             }
             self.startup_restore_job = None;
@@ -5522,8 +6028,6 @@ impl PlayerApp {
             }
         }
         if !media.is_empty() && self.jobs.form.drag_creates_job {
-            self.yield_to_jobs();
-            self.jobs.open = true;
             self.jobs.show_new = false;
             self.jobs.form.paths = media
                 .iter()
@@ -5560,44 +6064,15 @@ impl PlayerApp {
         }
     }
 
-    /// 从系统文件框多选并加入队列；不自动切换、不打断当前播放。
-    fn add_playlist_files(&mut self) {
-        let paths = dialog::pick_media_files(self.hwnd(), "添加视频 / 音频到播放列表");
-        let media: Vec<PathBuf> = paths
-            .into_iter()
-            .filter(|p| matches!(classify_media(p), MediaKind::Video | MediaKind::Audio))
-            .collect();
-        if media.is_empty() {
-            return;
-        }
-        let added = self.enqueue_media(media);
-        if added == 0 {
-            self.toast("所选文件都已在播放列表里");
-        } else {
-            self.toast(format!("已加入 {added} 个文件；点击列表中的标题播放"));
-        }
-    }
-
     /// 画一帧 UI，并处理交互
     fn draw_ui(&mut self) {
         if self.gui.is_none() || self.window.is_none() {
             return;
         }
-        let viewport_width = self
-            .gui
-            .as_ref()
-            .map(|gui| gui.ctx.content_rect().width())
-            .unwrap_or(1280.0);
-        self.reconcile_right_panels(viewport_width);
-
-        // 「新建转录」表单只读跟随当前播放：每帧都对一次。
-        // 只在事件点（FileLoaded / 打开面板）同步的话，面板先开、片后拖，
-        // 或者从别的入口打开面板，表单就会一直挂着「没有在播放的本地文件」。
-        if self.jobs.open && self.jobs.show_new {
-            let cur: Vec<String> = self.current_media_path().into_iter().collect();
-            if self.jobs.form.paths != cur {
-                self.jobs.form.paths = cur;
-            }
+        // 「新建转录」表单只在没有路径时补当前播放的文件：右键指定的那一项
+        // 不能被每帧覆盖成"正在播的这片子"。
+        if self.jobs.show_new && self.jobs.form.paths.is_empty() {
+            self.jobs.form.paths = self.current_media_path().into_iter().collect();
         }
 
         // 收集状态
@@ -5663,11 +6138,12 @@ impl PlayerApp {
                     .map(|s| s.display().to_string())
             })
             .collect();
-        let playlist_paths: Vec<String> = self
+        // 每条媒体对应哪条任务：卡片上的转录进度就来自这里。
+        let playlist_tasks: Vec<Option<ui_types::PlaylistTask>> = self
             .playlist
             .items()
             .iter()
-            .map(|it| it.media.display().to_string())
+            .map(|it| self.playlist_task_for(&it.media))
             .collect();
         let cue_spans: Vec<(f64, f64)> = match self.table.as_ref() {
             // 表里是 ASR 原始时间；进度条和 mpv 一样使用媒体时间轴。
@@ -5777,8 +6253,7 @@ impl PlayerApp {
                 .filter(|n| *n > 0)
                 .unwrap_or(self.subtitles.cues.len()),
             position,
-            duration,
-            volume,
+            duration,            volume,
             muted,
             speed: self.speed,
             paused,
@@ -5789,30 +6264,33 @@ impl PlayerApp {
             show_playlist: self.show_playlist,
             playlist,
             playlist_subs,
-            playlist_paths,
+            playlist_tasks,
+            playlist_drag: self.pl_drag,
+            // 转录设置框：右键「转录」/设置菜单入口都会置 show_new，UI 据此画模态
+            transcribe_open: self.jobs.show_new,
             cue_spans,
             timeline_view: (self.timeline_view_start, self.timeline_view_span),
             waveform: self.waveform.clone(),
             toast,
-            workbench_job: self.workbench.as_ref().map(|w| w.job_id().to_string()),
             // 翻译目标语言以后端下发的清单为准（Hy-MT3 支持的全量），
             // 界面里那些硬编码的三五种只是后端没连上时的兜底。
             languages: self.jobs.status.languages.clone(),
             workbench_status: if self.workbench.is_some() {
                 Some(self.wb_status.clone())
             } else if let Some(t) = self.table.as_ref().filter(|t| t.local) {
-                // 本地文件表没有后端任务可显示，顶栏就报它自己的状态：
-                // 句数 + 改动有没有落盘。之前这里恒为 None，顶栏右侧整块空了。
+                // 本地文件表没有后端任务可显示，只在「保存中 / 未保存 / 已保存」时
+                // 报一句；空闲就不报——文件名右边已经写了「字幕」，
+                // 再挂一条「字幕 · N 句」是重复。
                 let n = t.rows.len();
-                Some(if t.saving {
-                    format!("保存中… · {n} 句")
+                if t.saving {
+                    Some(format!("保存中… · {n} 句"))
                 } else if t.dirty {
-                    format!("未保存 · {n} 句")
+                    Some(format!("未保存 · {n} 句"))
                 } else if t.saved_at.is_some() {
-                    format!("已保存 · {n} 句")
+                    Some(format!("已保存 · {n} 句"))
                 } else {
-                    format!("本地字幕 · {n} 句")
-                })
+                    None
+                }
             } else {
                 None
             },
@@ -5854,6 +6332,12 @@ impl PlayerApp {
                 self.current_caption(position)
             },
             live_title: self.live.as_ref().map(|l| l.label()),
+            ocr_busy: self.ocr_in_flight,
+            ocr_lines: self
+                .ocr_pick
+                .as_ref()
+                .map(|lines| lines.iter().map(|l| (l.text.clone(), l.score)).collect()),
+            // 画面文字：只挑此刻在时间窗里的那几条（最多 4 条，画面别糊满）
         };
 
         // 画 UI，拿到交互动作和视频区矩形
@@ -5963,7 +6447,7 @@ impl PlayerApp {
                 UiAction::ToggleAlwaysOnTop => self.toggle_always_on_top(),
                 UiAction::ToggleRelay => self.toggle_relay(),
                 UiAction::SettingsAnchor(right) => {
-                    self.settings_btn_right = Some(right);
+                    self.settings_btn_x = Some(right);
                 }
                 UiAction::SetUiLang(pref) => {
                     crate::i18n::set_current(crate::i18n::resolve(&pref));
@@ -6006,66 +6490,69 @@ impl PlayerApp {
                     self.close_settings();
                 }
                 UiAction::TogglePlaylist => {
-                    self.show_playlist = !self.show_playlist;
+                    self.set_playlist_visible(!self.show_playlist);
                     self.close_settings();
                 }
                 UiAction::PlayIndex(i) => {
-                    self.play_index(i);
+                    // 拖动排序松手时可能误报一次「点了标题」：真的挪过位置的这一下不当作播放
+                    if !self.pl_moved {
+                        self.play_index(i);
+                    }
                 }
-                UiAction::AddPlaylist => self.add_playlist_files(),
                 UiAction::RemovePlaylist(i) => {
+                    // 合并语义：移除这一条时，把它名下的转录任务一起删掉。
+                    // 删的只是后端任务记录和 work 缓存；视频文件、已保存的字幕都不动。
+                    if let Some(task) = self
+                        .playlist
+                        .items()
+                        .get(i)
+                        .and_then(|it| self.playlist_task_for(&it.media))
+                    {
+                        if task.active {
+                            // 跑着的任务删不了（后端会 409，工作目录还在写）：
+                            // 先取消，等它停下再移除，别把可视入口带走留个孤儿任务。
+                            self.toast("这条还在转录：先点卡片上的「取消任务」，停下后再移除");
+                            continue;
+                        }
+                        self.jobs.request_action(&self.backend, &task.job_id, "delete");
+                    }
                     self.remove_playlist_item(i);
                 }
                 UiAction::MovePlaylist { from, to } => {
                     self.playlist.move_to(from, to);
                 }
-                UiAction::NewJob => {
-                    self.yield_to_jobs();
-                    self.jobs.open = true;
-                    self.jobs.show_new = true;
-                    // 转录的就是当前播放的文件：路径直接带进来，不再让用户挑
-                    self.jobs.form.paths = self.current_media_path().into_iter().collect();
-                    self.jobs.request_refresh(&self.backend, true);
-                    self.close_settings();
+                UiAction::PlaylistGrab(i) => {
+                    if i < self.playlist.len() {
+                        self.pl_drag = Some(i);
+                    }
                 }
-                UiAction::ToggleJobs => {
-                    if !self.jobs.open {
-                        self.yield_to_jobs();
+                UiAction::PlaylistDrop { from, to } => {
+                    // 拖动中每落到一张新卡就真换一次位（列表跟着动，所见即所得）。
+                    // 换完记新下标，继续拖还是从这一项开始算。
+                    if let Some(now) = self.playlist.move_to(from, to) {
+                        self.pl_drag = Some(now);
+                        self.pl_moved = true;
                     }
-                    self.jobs.open = !self.jobs.open;
-                    if self.jobs.open {
-                        // 面板一开就按当前播放填好路径：表单只读跟随当前媒体，
-                        // 早开面板晚拖文件也不会一直挂着「没有在播放的本地文件」
-                        self.jobs.form.paths =
-                            self.current_media_path().into_iter().collect();
-                        self.jobs.request_refresh(&self.backend, false);
-                    }
-                    self.close_settings();
                 }
-                UiAction::RefreshJobs => self.jobs.request_refresh(&self.backend, true),
-                UiAction::TranscribePath(path) => {
-                    if !Path::new(&path).is_absolute() || !Path::new(&path).is_file() {
-                        self.toast("只能直接转录本机存在的媒体文件");
-                    } else if self.jobs.creating {
-                        self.toast("已有一批任务正在创建，请稍候");
-                    } else {
-                        self.jobs.form.paths = vec![path.clone()];
-                        self.jobs.show_new = true;
-                        self.yield_to_jobs();
-                        self.jobs.open = true;
-                        if self.jobs.start_create(&self.backend) {
-                            self.jobs.notice = Some(format!("正在为 {} 创建转录任务…", Path::new(&path).file_name().unwrap_or_default().to_string_lossy()));
-                        }
-                    }
+                UiAction::PlaylistDragEnd => {
+                    self.pl_drag = None;
+                    self.pl_moved = false;
                 }
                 UiAction::SubmitNewJobs => {
-                    // 面板开着的时候可能换了片子：提交这一刻以当前播放为准
-                    if let Some(p) = self.current_media_path() {
-                        self.jobs.form.paths = vec![p];
+                    // 只兜底：右键指定的文件不能被「当前播放」顶掉
+                    if self.jobs.form.paths.is_empty() {
+                        if let Some(p) = self.current_media_path() {
+                            self.jobs.form.paths = vec![p];
+                        }
                     }
                     if self.jobs.start_create(&self.backend) {
+                        // 提交成功后立刻收掉设置框
+                        self.jobs.show_new = false;
                         self.jobs.notice = Some("正在创建转录任务…".to_string());
                     }
+                }
+                UiAction::CloseNewJob => {
+                    self.jobs.show_new = false;
                 }
                 UiAction::OpenJob(job_id) => self.open_job_by_id(&job_id),
                 UiAction::CloseJob => self.close_current_job(),
@@ -6084,11 +6571,24 @@ impl PlayerApp {
                 // ---- 直播添加 / 列表 ----
                 // 「添加直播」弹窗上的动作由 poll_live_add 直接处理（那是原生窗口的
                 // 命令队列，不经过 egui）；这里只剩 egui 侧发出的列表动作。
-                UiAction::OpenJobMenu { at, job_id } => {
+                UiAction::PlaylistMenu { index, at } => {
                     #[cfg(windows)]
-                    self.open_job_menu(at, job_id);
+                    self.open_playlist_menu(index, at);
                     #[cfg(not(windows))]
-                    let _ = (at, job_id);
+                    let _ = (index, at);
+                }
+                UiAction::NewJobFor(path) => {
+                    // 右键入口只填表单、不直接建任务：语言和引擎还得让人看一眼。
+                    if !Path::new(&path).is_absolute() || !Path::new(&path).is_file() {
+                        self.toast("只能为列表里的本机媒体新建转录");
+                    } else if self.jobs.creating {
+                        self.toast("已有一批任务正在创建，请稍候");
+                    } else {
+                        self.jobs.form.paths = vec![path];
+                        self.jobs.show_new = true;
+                        self.jobs.request_refresh(&self.backend, true);
+                        self.close_settings();
+                    }
                 }
                 UiAction::LiveMenu { index, at } => {
                     #[cfg(windows)]
@@ -6113,6 +6613,39 @@ impl PlayerApp {
                     }
                 }
                 UiAction::LiveStop => self.stop_live(),
+                // 识图：抓当前帧认一次，结果落成一句字幕
+                UiAction::OcrFrame => self.ocr_frame(),
+                UiAction::OcrUse(i) => {
+                    let pick = self
+                        .ocr_pick
+                        .as_ref()
+                        .and_then(|lines| lines.get(i))
+                        .map(|l| (l.text.clone(), l.box_xy));
+                    match pick {
+                        // 位置带着走：画面文字就贴回它原来在画面上的那块地方
+                        Some((t, xy)) => self.insert_ocr_line(&t, xy),
+                        None => self.ocr_pick = None,
+                    }
+                }
+                UiAction::OcrClose => self.ocr_pick = None,
+                // 画面文字：拖动只改位置（不做别的），松手落盘
+                UiAction::OcrNoteMove { index, x, y } => {
+                    if let Some(n) = self.ocr_notes.get_mut(index) {
+                        n.x = x;
+                        n.y = y;
+                        self.ocr_notes_dirty = true;
+                        self.ocr_notes_at = Some(std::time::Instant::now());
+                    }
+                }
+                UiAction::OcrNotePlace => self.save_ocr_notes(),
+                UiAction::OcrNoteRemove(index) => {
+                    if index < self.ocr_notes.len() {
+                        self.ocr_notes.remove(index);
+                        self.ocr_notes_dirty = true;
+                        self.save_ocr_notes();
+                        self.toast("已删掉这条画面文字");
+                    }
+                }
                 UiAction::SetEditMode(mode) => self.set_edit_mode(mode),
                 UiAction::SetSubVisible(on) => {
                     // 总开关：只碰 mpv 的 sub-visibility。字幕表、编辑、导出都不动。
@@ -6139,6 +6672,20 @@ impl PlayerApp {
                             // 外挂字幕是一份写死的文件，里面既有什么就显示什么
                             self.toast("本地字幕文件切不了语言，工作台任务才行");
                         }
+                    }
+                }
+                // 表头 ⇄：整表原文/译文互换。保存走同一条自动落盘链路，
+                // 本地字幕写回文件、任务表写回后端，画面上下行随内容一起翻过来。
+                UiAction::SwapCueColumns => {
+                    let swapped = self
+                        .table
+                        .as_mut()
+                        .map(|t| t.swap_source_and_translation())
+                        .unwrap_or(false);
+                    if swapped {
+                        self.toast("原文与译文已对调");
+                    } else {
+                        self.toast("没有译文可以换，先翻译一句再来");
                     }
                 }
                 UiAction::LoadLocalSubtitle => {
@@ -6338,12 +6885,15 @@ impl PlayerApp {
                 // 藏起来，让下面 egui 画的字幕舞台露出来。
                 // 空窗口（没开任何媒体）更得藏着——否则 mpv 那块黑底会盖住
                 // 中央的 logo 和提示卡，egui 画什么都是白画。
+                // 转录设置框是 egui 模态，画面子窗口必须让位，不然它会盖住卡片。
                 let staged = !self.media.as_os_str().is_empty()
                     || self.workbench.is_some()
                     || self.live.is_some();
-                host.show(self.has_video && staged);
+                host.show(self.has_video && staged && !self.jobs.show_new);
             }
         }
+        // 画面文字层（mpv OSD）：位置摆好、拖着走、右键删都在这个函数里
+        self.tick_ocr_notes(video_rect_pts, ppp);
 
         // 记下这一帧的视频区：下一帧的 FBO 按它开多大
         if let Some(gui) = self.gui.as_mut() {
@@ -6974,10 +7524,23 @@ impl ApplicationHandler for PlayerApp {
         self.poll_exports();
         self.poll_job_mutations();
         self.poll_jobs();
-        if self.jobs.open || self.jobs.status.languages.is_empty() {
-            // 语言清单只有 /api/status 有：任务中心收着的时候也得拉一次，
-            // 否则字幕表里的「翻译成」下拉只能退回内置的三种。
+        if self.jobs.status.languages.is_empty() {
+            // 语言清单只有 /api/status 有：字幕表和转录表单都要用，
+            // 拿不到就退回内置的几种语言。
             self.jobs.request_refresh(&self.backend, false);
+        }
+        // 任务中心面板撤掉后，它的全局提示改走顶栏 toast：
+        // 列表读取失败只报一次（同一句不重复刷），操作进度照报。
+        if let Some(err) = self.jobs.error.clone() {
+            if self.last_jobs_error.as_deref() != Some(err.as_str()) {
+                self.toast(format!("任务列表：{err}"));
+                self.last_jobs_error = Some(err);
+            }
+        } else {
+            self.last_jobs_error = None;
+        }
+        if let Some(notice) = self.jobs.notice.take() {
+            self.toast(notice);
         }
 
         // ---- 外部命令（AI 接入）----
@@ -7027,16 +7590,10 @@ impl ApplicationHandler for PlayerApp {
                 EngineEvent::FileLoaded => {
                     eprintln!("文件已加载，开始播放");
                     self.media_loaded = true;
-                    // 任务中心开着（尤其在「新建转录」表单上）时，拖进来的文件
-                    // 要立刻反映到表单里：路径只读、只跟当前播放走，所以直接刷新。
-                    // 不刷的话表单会一直挂「现在没有在播放的本地文件」，
-                    // 看着就像播放器没认出视频已加载。
-                    if self.jobs.open {
-                        let cur: Vec<String> =
-                            self.current_media_path().into_iter().collect();
-                        if self.jobs.form.paths != cur {
-                            self.jobs.form.paths = cur;
-                        }
+                    // 转录设置框开着、而且还没指定文件时，把刚加载的这个填进去；
+                    // 右键指定的那一条不能被覆盖。
+                    if self.jobs.show_new && self.jobs.form.paths.is_empty() {
+                        self.jobs.form.paths = self.current_media_path().into_iter().collect();
                     }
                     // 某些 mpv 版本/配置会在换文件后重置 speed，重新写一次。
                     self.sync_speed_to_engine();
@@ -7115,6 +7672,8 @@ impl ApplicationHandler for PlayerApp {
         // ---- 字幕表：停手 800ms 后落盘 ----
         let t = Instant::now();
         self.flush_table_edits();
+        // 识图结果（后台线程 → 通道）：单行直接插，多行弹选择框
+        self.tick_ocr();
         if self.exit_requested && !self.no_window && self.prepare_exit() {
             // 退出前把托管起来的 app-host 带走：否则播放器关掉了，名册上
             // 还挂着"这个人在线"在慢慢跑心跳。
@@ -7447,6 +8006,60 @@ fn main() {
     }
 }
 
+/// 「没有模型」类错误统一改成一句能照着做的话。
+/// 后端会回「模型缺失（models/ocr）」「找不到翻译模型: xxx」「模型库里没有这个模型」
+/// 这类只对开发者有意义的原文，直接弹给用户只会像 bug；这里换成去设置面板下载。
+fn model_hint(msg: &str) -> String {
+    const TIP: &str = "还没有可用模型：请到「设置 → 模型」面板里下载（下载后自动生效）";
+    if msg.contains(TIP) {
+        return msg.to_string();
+    }
+    let lower = msg.to_ascii_lowercase();
+    let mentions = msg.contains("模型") || lower.contains("model") || lower.contains(".onnx");
+    let missing = [
+        "缺失", "找不到", "没有", "不存在", "未设置", "未下载", "未就绪", "到齐", "not found",
+        "missing",
+    ]
+    .iter()
+    .any(|k| msg.contains(k) || lower.contains(k));
+    if mentions && missing {
+        TIP.to_string()
+    } else {
+        msg.to_string()
+    }
+}
+
+/// 启动失败时给用户看的一句话：能照着做的，不要「错误码 + 日志路径」。
+fn backend_hint(err: &str) -> String {
+    let missing = err.contains("源码目录") || err.contains("虚拟环境");
+    if missing {
+        "这台机器上没找到后端文件（app/ 与 .venv），直播、识图、翻译先不可用；放本地视频不受影响".into()
+    } else if err.contains("超过") || err.contains("退出") {
+        "后端启动比平时慢，正在后台重试；字幕和翻译稍后会自动可用".into()
+    } else {
+        "后端暂时没起来，正在后台重试；本地播放不受影响".into()
+    }
+}
+
+/// 上次任务恢复用：没做完就接着打开任务，做完了就打开它那份片子。
+fn restore_targets(
+    ep: &http::Endpoint,
+    restore: Option<String>,
+) -> (Option<String>, Option<PathBuf>, Option<PathBuf>) {
+    match restore {
+        Some(id) => match job_state(ep, &id) {
+            Some(p) if p.unfinished => (Some(id), None, None),
+            Some(p) => {
+                let sub = p.saved.filter(|s| s.is_file());
+                let media = p.source.filter(|p| p.is_file()).or_else(last_played_media);
+                (None, media, sub)
+            }
+            None => (None, last_played_media(), None),
+        },
+        None => (None, last_played_media(), None),
+    }
+}
+
 fn run() -> Result<()> {
     let mut args = match parse_args() {
         Ok(Some(a)) => a,
@@ -7494,7 +8107,21 @@ fn run() -> Result<()> {
     let backend_ep = http::Endpoint::parse(&args.workbench_url)
         .map_err(|e| anyhow!("工作台地址不对：{e}"))?;
 
-    // 后端启动和上次任务探测全部放到后台，首窗不等待健康检查。
+    // 先把本机后端拉起来再开窗：窗口先出来、后端后起来的话，用户第一眼
+    // 就是「连不上」，像播放器坏了。后端实测 <2s 就绪，等一下比先报错划算；
+    // 万一起不来，开窗时只给一句能照着做的话，后台继续重试。
+    let mut owned_backend: Option<backend::OwnedBackend> = None;
+    let mut startup_hint: Option<String> = None;
+    if args.control.is_none() && !args.no_window {
+        match backend::ensure(&backend_ep) {
+            Ok(owned) => owned_backend = owned,
+            Err(e) => {
+                eprintln!("本机后端不可用：{e}");
+                startup_hint = Some(backend_hint(&e));
+            }
+        }
+    }
+
     let (backend_ready_tx, backend_ready_rx) = mpsc::channel();
     let startup_restore_job = if restore_last_job {
         last_job.as_ref().and_then(|(id, url)| {
@@ -7503,43 +8130,46 @@ fn run() -> Result<()> {
     } else {
         None
     };
-    if args.control.is_none() && !args.no_window {
+    // 上次任务/上次片子：后端已就绪的这一路现在就查，仍然走后台不挡首帧。
+    if args.control.is_none() && !args.no_window && startup_hint.is_none() {
         let ep = backend_ep.clone();
         let tx = backend_ready_tx.clone();
         let restore = startup_restore_job.clone();
         std::thread::spawn(move || {
-            let mut error = None;
-            let owned = match backend::ensure(&ep) {
-                Ok(owned) => owned,
-                Err(e) => {
-                    eprintln!("本机后端不可用：{e}");
-                    error = Some(format!("本机后端未启动：{e}"));
-                    None
-                }
-            };
-            // 没做完 → 接着做；做完了 → 打开它对应那份片子（字幕只认磁盘上的文件）。
-            let (restore_job, restore_media, restore_subtitle) = match restore {
-                Some(id) => match job_state(&ep, &id) {
-                    Some(p) if p.unfinished => (Some(id), None, None),
-                    Some(p) => {
-                        let sub = p.saved.filter(|s| s.is_file());
-                        let media = p.source.filter(|p| p.is_file()).or_else(last_played_media);
-                        (None, media, sub)
-                    }
-                    None => (None, last_played_media(), None),
-                },
-                None => (None, last_played_media(), None),
-            };
+            let (restore_job, restore_media, restore_subtitle) = restore_targets(&ep, restore);
             let _ = tx.send(BackendStartup {
-                owned,
+                owned: None,
                 restore_job,
                 restore_media,
                 restore_subtitle,
-                error,
+                error: None,
             });
         });
     }
-
+    // 第一波没起来：每 5 秒再试一次，成功后才补上「恢复上次任务」，
+    // 免得用户一直看到「后端不可用」，也免得重试成功却回不到原来的片子。
+    if args.control.is_none() && !args.no_window && startup_hint.is_some() {
+        let ep = backend_ep.clone();
+        let tx = backend_ready_tx.clone();
+        let restore = startup_restore_job.clone();
+        std::thread::spawn(move || {
+            for _ in 0..6 {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                if let Ok(owned) = backend::ensure(&ep) {
+                    let (restore_job, restore_media, restore_subtitle) =
+                        restore_targets(&ep, restore.clone());
+                    let _ = tx.send(BackendStartup {
+                        owned,
+                        restore_job,
+                        restore_media,
+                        restore_subtitle,
+                        error: None,
+                    });
+                    return;
+                }
+            }
+        });
+    }
     let dll = mpv::find_dll()?;
     eprintln!("libmpv: {}", dll.display());
     let media_desc = if args.media.as_os_str().is_empty() {
@@ -7648,8 +8278,10 @@ fn run() -> Result<()> {
         settings_open: false,
         settings_dismissed_at: None,
         settings_page: SettingsPage::Menu,
-        settings_btn_right: None,
+        settings_btn_x: None,
         playlist_tab: 0,
+        pl_drag: None,
+        pl_moved: false,
         live_list: live_list::LiveList::load_default(),
         live_menu_target: None,
         live_rec_open: false,
@@ -7660,7 +8292,8 @@ fn run() -> Result<()> {
         fs_cursor: None,
         fs_move_at: None,
         fs_restore: None,
-        job_menu_target: None,
+        playlist_menu_target: None,
+        playlist_menu_actions: Vec::new(),
         live_scan_tx,
         live_scan_rx,
         live_scan_in_flight: false,
@@ -7678,7 +8311,7 @@ fn run() -> Result<()> {
         lang_pref,
         sub_visible: prefs.get_or("sub_visible", "true") != "false",
         backend: backend_ep,
-        _owned_backend: None,
+        _owned_backend: owned_backend,
         backend_ready_rx,
         backend_ready_tx: backend_ready_tx.clone(),
         startup_restore_job,
@@ -7688,6 +8321,7 @@ fn run() -> Result<()> {
             center
         },
         job_prefs_saved: new_job_prefs,
+        last_jobs_error: None,
         wb_status,
         wb_source: String::new(),
         table: None,
@@ -7695,6 +8329,22 @@ fn run() -> Result<()> {
         table_load_tx,
         table_load_in_flight: None,
         table_load_generation: 0,
+        ocr_io: ocr::Io::default(),
+        ocr_in_flight: false,
+        ocr_at: 0.0,
+        ocr_pick: None,
+        ocr_frame_size: (0, 0),
+        ocr_notes: Vec::new(),
+        ocr_notes_file: None,
+        ocr_notes_dirty: false,
+        ocr_notes_at: None,
+        ocr_osd_sig: 0,
+        ocr_osd_live: false,
+        ocr_drag: None,
+        ocr_grab: None,
+        ocr_hover: None,
+        ocr_lbtn: false,
+        ocr_rbtn: false,
         force_table_mode: false,
         pending_after_save: None,
         pending_switch: None,
@@ -7804,6 +8454,12 @@ fn run() -> Result<()> {
             yao_apps::YaoApps::start()
         },
     };
+    if let Some(hint) = startup_hint {
+        app.toast(hint);
+    }
+    // 启动时先把「画面文字」挂上：工作台任务按 task id 找，本地字幕按字幕文件找。
+    // 这一步以前漏了，导致重启后识图摆好的字全不见了。
+    app.rebind_ocr_notes();
     // 带 --workbench 启动时把字幕表也载进来：
     // 不然「打开播放器就看着一个任务」这条路只能看不能改，得再点一次按钮
     if let Some(job_id) = app.workbench.as_ref().map(|w| w.job_id().to_string()) {
@@ -7853,6 +8509,8 @@ impl PlayerApp {
             settings_dismissed_at: None,
             settings_page: SettingsPage::Menu,
             playlist_tab: 0,
+            pl_drag: None,
+            pl_moved: false,
             live_list: live_list::LiveList::load_default(),
             live_menu_target: None,
             live_rec_open: false,
@@ -7863,7 +8521,8 @@ impl PlayerApp {
             fs_cursor: None,
             fs_move_at: None,
             fs_restore: None,
-            job_menu_target: None,
+            playlist_menu_target: None,
+            playlist_menu_actions: Vec::new(),
             live_scan_tx,
             live_scan_rx,
             live_scan_in_flight: false,
@@ -7886,6 +8545,7 @@ impl PlayerApp {
             backend_ready_tx,
             startup_restore_job: None,
             jobs: jobs::Center::new(),
+        last_jobs_error: None,
             job_prefs_saved: jobs::NewJobPrefs::default(),
             wb_status: String::new(),
             wb_source: String::new(),
@@ -7894,6 +8554,22 @@ impl PlayerApp {
             table_load_tx,
             table_load_in_flight: None,
             table_load_generation: 0,
+            ocr_io: ocr::Io::default(),
+            ocr_in_flight: false,
+            ocr_at: 0.0,
+            ocr_pick: None,
+            ocr_frame_size: (0, 0),
+            ocr_notes: Vec::new(),
+            ocr_notes_file: None,
+            ocr_notes_dirty: false,
+            ocr_notes_at: None,
+            ocr_osd_sig: 0,
+            ocr_osd_live: false,
+            ocr_drag: None,
+        ocr_grab: None,
+            ocr_hover: None,
+            ocr_lbtn: false,
+            ocr_rbtn: false,
             force_table_mode: false,
             pending_after_save: None,
             pending_switch: None,
@@ -7972,7 +8648,7 @@ impl PlayerApp {
         video_click: video_menu::LeftClick::default(),
         settings_anchor: None,
             relay_pending: None,
-        settings_btn_right: None,
+        settings_btn_x: None,
         speed_menu: None,
         last_click_at: None,
             startup_live: None,
@@ -8006,6 +8682,56 @@ mod tests {
     use super::*;
     use crate::http::Endpoint;
     use crate::subs::Cue;
+
+    /// 「没模型」不能只把后端的原文丢给用户，得换成去设置面板下载。
+    #[test]
+    fn model_errors_point_to_settings_panel() {
+        for msg in [
+            "识图失败：OCR 模型缺失（models/ocr）",
+            "翻译失败：找不到翻译模型: （未设置）",
+            "切换失败：模型库里没有这个模型：x",
+            "这份模型还没到齐，先点「下载」",
+        ] {
+            let got = model_hint(msg);
+            assert!(got.contains("设置 → 模型"), "没换成引导：{msg} → {got}");
+        }
+        // 和模型无关的错误原样保留，别把正常信息也改掉
+        assert_eq!(model_hint("打开任务失败：任务不存在"), "打开任务失败：任务不存在");
+    }
+
+    /// 画面识图的结果单独开一块：播放头所在那一句的原文和译文都不许动。
+    #[test]
+    fn ocr_line_goes_into_a_new_block_without_touching_original() {
+        let mut app = PlayerApp::test_app();
+        app.table = Some(test_table("j"));
+        app.ocr_at = 1.5;
+        app.insert_ocr_line("画面上的字", None);
+        let t = app.table.as_ref().unwrap();
+        assert_eq!(t.rows.len(), 2, "原文之外要单独多一块");
+        assert_eq!(t.rows[0].text, "表里的原文", "原句不能被覆盖");
+        assert_eq!(t.rows[0].translation, "表里的译文");
+        assert_eq!(t.rows[1].text, "画面上的字");
+        assert!((t.rows[1].start - 1.5).abs() < 1e-6);
+        assert!(t.rows[1].end > t.rows[1].start);
+        assert!(t.dirty);
+        assert_eq!(t.sel, Some(1));
+        // 任务表走后端字幕，不再叠「画面文字」图层（否则同一句显示两遍）
+        assert!(app.ocr_notes.is_empty());
+    }
+
+    /// 播放头落在空档里（没有句子盖住）时，同样新开一块，起点在播放位置。
+    #[test]
+    fn ocr_line_creates_a_cue_in_a_gap() {
+        let mut app = PlayerApp::test_app();
+        app.table = Some(test_table("j"));
+        app.ocr_at = 5.0;
+        app.insert_ocr_line("补一句", None);
+        let t = app.table.as_ref().unwrap();
+        assert_eq!(t.rows.len(), 2);
+        assert_eq!(t.rows[1].text, "补一句");
+        assert!((t.rows[1].start - 5.0).abs() < 1e-6);
+        assert!(t.dirty);
+    }
 
     fn test_table(job_id: &str) -> table::SegTable {
         table::SegTable {
@@ -8551,23 +9277,6 @@ mod tests {
     }
 
     #[test]
-    fn narrow_window_yields_table_mode_to_jobs_only_once() {
-        let mut app = PlayerApp::test_app();
-        app.table = Some(test_table("j"));
-        app.edit_mode = SubtitleEditMode::Table;
-        app.jobs.open = true;
-
-        assert!(app.reconcile_right_panels(1024.0));
-        assert_eq!(app.edit_mode, SubtitleEditMode::Off);
-        assert!(!app.reconcile_right_panels(1024.0));
-        assert!(app.jobs.open, "收起字幕表不能顺便关闭任务中心");
-
-        app.edit_mode = SubtitleEditMode::Table;
-        assert!(!app.reconcile_right_panels(1280.0));
-        assert_eq!(app.edit_mode, SubtitleEditMode::Table);
-    }
-
-    #[test]
     fn busy_workbench_blocks_local_open_and_keeps_binding() {
         let mut app = PlayerApp::test_app();
         app.workbench = Some(workbench::Workbench::new(app.backend.clone(), "old-job"));
@@ -8636,3 +9345,4 @@ mod tests {
         assert!(app.gui.is_none());
     }
 }
+

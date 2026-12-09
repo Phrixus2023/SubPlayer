@@ -1,6 +1,7 @@
 """HTTP 入口：两步式字幕工具（① 转录 → 人工确认 → ② 翻译 → 导出）。"""
 from __future__ import annotations
 
+import base64
 import logging
 import os
 import time
@@ -584,6 +585,40 @@ def models_download(req: ModelDownloadReq):
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     return {"job": job}
+
+
+class OcrFrameReq(Schema):
+    # base64 的 PNG：播放器抓的当前这一帧（帧可能上 4K，别直接用裸二进制字段）
+    png: str
+
+
+@app.post("/api/ocr/frame")
+def ocr_frame(req: OcrFrameReq):
+    """画面里写着什么字——单帧、手动触发、同步返回。
+
+    播放器按下「识图」时抓一帧发过来，这里认完就把文本行直接退回去；
+    没有任务队列、没有时间轴合并，时间点由播放器自己决定。
+    同步 handler 会被 httpapi 丢进线程池，1 秒左右的推理不会堵事件循环。
+    """
+    from . import ocr_engine
+
+    if not ocr_engine.available():
+        raise HTTPException(503, "OCR 模型缺失（models/ocr）")
+    # 8M 字符的 base64 ≈ 6MB 图像：远超一帧需要，拦住异常输入
+    if len(req.png) > 8_000_000:
+        raise HTTPException(413, "图像太大")
+    try:
+        data = base64.b64decode(req.png, validate=True)
+    except Exception as e:
+        raise HTTPException(400, "图像数据不是有效的 base64") from e
+    if len(data) < 1024:
+        raise HTTPException(400, "图像数据太短")
+    try:
+        lines = ocr_engine.recognize(data)
+    except Exception as e:
+        log.exception("画面识别失败")
+        raise HTTPException(500, f"识别失败：{e}") from e
+    return {"lines": lines}
 
 
 @app.get("/api/hardware")

@@ -1,4 +1,4 @@
-﻿; SubPlayer Windows 安装程序（Inno Setup 6）
+; SubPlayer Windows 安装程序（Inno Setup 6）
 ; 目标：免管理员安装到 %LOCALAPPDATA%\Programs\SubPlayer，带标准卸载项。
 ; 用户下载的模型（models\）不是安装文件，卸载时不会被删。
 ;
@@ -8,7 +8,7 @@
 ; 路径都相对本脚本，换一台机器也能直接编。
 
 #define AppName "SubPlayer"
-#define AppVer "0.1.0"
+#define AppVer "0.6.0"
 #define SrcDir "..\dist\SubPlayer"
 #define IconFile "..\rust\player\assets\icon.ico"
 

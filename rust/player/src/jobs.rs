@@ -112,6 +112,8 @@ impl JobSummary {
         zh
     }
 
+    /// 百分比取整（播放列表卡片用 `progress` 原值画条，这个给测试和将来的文本用）
+    #[allow(dead_code)]
     pub fn progress_percent(&self) -> i32 {
         (self.progress * 100.0).round().clamp(0.0, 100.0) as i32
     }
@@ -227,36 +229,6 @@ impl StatusInfo {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Filter {
-    All,
-    Active,
-    Done,
-    Problem,
-}
-
-impl Filter {
-    pub const ALL: [Filter; 4] = [Filter::All, Filter::Active, Filter::Done, Filter::Problem];
-    pub fn label(self) -> &'static str {
-        match self {
-            Filter::All => "全部",
-            Filter::Active => "进行中",
-            Filter::Done => "已完成",
-            Filter::Problem => "需处理",
-        }
-    }
-    pub fn matches(self, job: &JobSummary) -> bool {
-        match self {
-            Filter::All => true,
-            Filter::Active => job.is_running() || job.status == "transcribed",
-            Filter::Done => job.status == "done",
-            Filter::Problem => {
-                job.can_resume() || matches!(job.status.as_str(), "error" | "failed" | "interrupted")
-            }
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct NewJobForm {
     pub paths: Vec<String>,
@@ -297,11 +269,8 @@ impl NewJobForm {
 }
 
 pub struct Center {
-    pub open: bool,
     pub jobs: Vec<JobSummary>,
     pub status: StatusInfo,
-    pub search: String,
-    pub filter: Filter,
     pub loading: bool,
     pub loaded_once: bool,
     pub error: Option<String>,
@@ -359,11 +328,8 @@ impl Center {
         let (action_tx, action_rx) = mpsc::channel();
         let (create_tx, create_rx) = mpsc::channel();
         Self {
-            open: false,
             jobs: Vec::new(),
             status: StatusInfo::default(),
-            search: String::new(),
-            filter: Filter::All,
             loading: false,
             loaded_once: false,
             error: None,
@@ -386,18 +352,6 @@ impl Center {
             create_tx,
             create_rx,
         }
-    }
-
-    pub fn visible_jobs(&self) -> impl Iterator<Item = &JobSummary> {
-        let q = self.search.trim().to_lowercase();
-        self.jobs.iter().filter(move |j| {
-            self.filter.matches(j)
-                && (q.is_empty()
-                    || j.source_name.to_lowercase().contains(&q)
-                    || j.id.to_lowercase().contains(&q)
-                    || j.stage.to_lowercase().contains(&q)
-                    || j.error.to_lowercase().contains(&q))
-        })
     }
 
     pub fn request_refresh(&mut self, ep: &Endpoint, force: bool) {
@@ -763,24 +717,6 @@ mod tests {
         assert_eq!(s.languages.len(), 2);
         assert_eq!(s.engines[0].0, "qwen3");
         assert!(!s.engines[0].2);
-    }
-
-    #[test]
-    fn filters_and_search_match_job_metadata() {
-        let v = Value::parse(r#"{"id":"x","source_name":"访谈.mp4","status":"interrupted","phase":"transcribe","resumable":true}"#).unwrap();
-        let j = JobSummary::from_json(&v).unwrap();
-        assert!(Filter::Problem.matches(&j));
-        assert!(!Filter::Done.matches(&j));
-
-        let mut c = Center::new();
-        c.jobs = vec![j];
-        c.search = "访谈".into();
-        assert_eq!(c.visible_jobs().count(), 1);
-        c.search = "不存在".into();
-        assert_eq!(c.visible_jobs().count(), 0);
-        c.search.clear();
-        c.filter = Filter::Done;
-        assert_eq!(c.visible_jobs().count(), 0);
     }
 
     #[test]

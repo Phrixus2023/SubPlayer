@@ -756,6 +756,30 @@ impl SegTable {
         })
     }
 
+    /// 原文与译文整表对调（表头两列之间的 ⇄）。
+    ///
+    /// 一次点击 = 一步：走 `note_edit` 的撤销栈，本地字幕随自动保存写回文件，
+    /// 任务表写回后端；画面上的双语顺序跟着保存内容自然翻过来。
+    /// 译文为空的行不动——把原文挪进译文列等于把原文弄丢。
+    pub fn swap_source_and_translation(&mut self) -> bool {
+        if !self.editable() || self.rows.is_empty() {
+            return false;
+        }
+        let has_translation = self.rows.iter().any(|r| !r.translation.trim().is_empty());
+        if !has_translation {
+            return false;
+        }
+        for row in &mut self.rows {
+            if !row.translation.trim().is_empty() {
+                std::mem::swap(&mut row.text, &mut row.translation);
+            }
+        }
+        // 强制开一步新的撤销（不受 UNDO_MERGE 时间窗合并），点一次就能撤回一次
+        self.undo_gate = None;
+        self.note_edit();
+        true
+    }
+
     /// 收取后台保存结果。UI 线程每帧调用，不等待网络。
     pub fn poll_saves(&mut self) -> Vec<TableEvent> {
         let mut events = Vec::new();
@@ -1186,6 +1210,44 @@ impl SegTable {
         Some(idx)
     }
 
+    /// 给识别出来的「画面文字」单开一个字幕块，**不动原有句子**。
+    ///
+    /// 和 `insert_at` 的差别：允许与已有句子时间重叠（识图取的是画面上的
+    /// 招牌/字幕，本来就落在某句对白中间），起点就放在 `at`，长度 `dur`，
+    /// 后面紧挨着别的句子时截到那句开头。原文一个字都不改，就是多一个块。
+    ///
+    /// ASS 按源行号回写，新块没有源行号：保存时跳过它（见 `update_ass`），
+    /// 所以不会把 ASS 写坏；这一块的时间轴显示与保存机制由调用方决定。
+    pub fn insert_ocr_block(&mut self, at: f64, dur: f64) -> Option<usize> {
+        if !self.editable() {
+            return None;
+        }
+        let start = at.max(0.0);
+        let mut end = start + dur.max(MIN_DUR);
+        let idx = self.rows.partition_point(|r| r.start < start);
+        if let Some(next) = self.rows.get(idx) {
+            // 只在前方真的有足够空间时才截短：连续字幕的句距常常只有几十
+            // 毫秒，一律截到下一句开头会得到一个 4ms 的块，播放时根本看不见。
+            if next.start - start >= 1.0 && next.start < end {
+                end = next.start;
+            }
+        }
+        self.rows.insert(
+            idx,
+            SegRow {
+                start,
+                end,
+                text: String::new(),
+                translation: String::new(),
+            },
+        );
+        if !self.local_source_lines.is_empty() {
+            self.local_source_lines.insert(idx, None);
+        }
+        self.note_edit();
+        Some(idx)
+    }
+
     /// 删掉第 row 句（右键菜单「删除字幕块」用）。
     ///
     /// 只删这一句，别的不动：后面句子的行号整体前移一位，调用方负责把
@@ -1522,8 +1584,11 @@ fn update_ass(original: &str, save: &LocalSave) -> Result<String, String> {
     }
     let mut lines: Vec<String> = original.split('\n').map(str::to_string).collect();
     for (row, source_line) in save.rows.iter().zip(&save.source_lines) {
+        // 识别出来的「画面文字」新块没有源行号：它不是原文件的对话行，
+        // 只活在播放器的字幕表里（画面上由它自己的图层显示）。跳过它，
+        // 既不改原文，也不会因为「缺源行号」把整次保存拒掉。
         let Some(index) = *source_line else {
-            return Err("字幕缺少 ASS 源行号，拒绝覆盖".to_string());
+            continue;
         };
         let Some(line) = lines.get_mut(index) else {
             return Err(format!("ASS 第 {} 行不存在，拒绝覆盖", index + 1));
@@ -2206,6 +2271,46 @@ mod tests {
         dir.join(name)
     }
 
+    /// 整表对调：原文列 ⇄ 译文列，译文为空的行不动，撤销能一步退回来。
+    #[test]
+    fn swap_columns_swaps_text_and_keeps_undo_one_step() {
+        let mut t = SegTable::from_local_cues(
+            std::path::PathBuf::from("x.srt"),
+            String::new(),
+            None,
+            &[
+                crate::subs::Cue { start: 0.0, end: 1.0, text: "原文一".into(), translation: "译文一".into(), source_line: Some(0) },
+                crate::subs::Cue { start: 1.0, end: 2.0, text: "原文二".into(), translation: String::new(), source_line: Some(1) },
+            ],
+        );
+        assert!(t.swap_source_and_translation());
+        assert_eq!(t.rows[0].text, "译文一");
+        assert_eq!(t.rows[0].translation, "原文一");
+        // 没译文的那句不能把原文挪进译文列，否则原文就丢了
+        assert_eq!(t.rows[1].text, "原文二");
+        assert!(t.rows[1].translation.is_empty());
+        assert!(t.dirty);
+        // 再点一下就是换回来；两次各占一步撤销
+        assert!(t.swap_source_and_translation());
+        assert_eq!(t.rows[0].text, "原文一");
+        assert!(t.undo());
+        assert_eq!(t.rows[0].text, "译文一");
+    }
+
+    /// 一句译文都没有时什么也不做（按钮不该被点成「半张表被搬空」）。
+    #[test]
+    fn swap_columns_noop_without_translation() {
+        let mut t = SegTable::from_local_cues(
+            std::path::PathBuf::from("y.srt"),
+            String::new(),
+            None,
+            &[crate::subs::Cue { start: 0.0, end: 1.0, text: "只有原文".into(), translation: String::new(), source_line: Some(0) }],
+        );
+        assert!(!t.swap_source_and_translation());
+        assert_eq!(t.rows[0].text, "只有原文");
+        assert!(!t.dirty);
+    }
+
     #[test]
     fn local_ass_save_keeps_header_styles_and_bilingual_order() {
         let path = temp_subtitle_path("bilingual.ass");
@@ -2329,6 +2434,69 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "外部修改");
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// 识图新块：允许压在对白中间，原有句子一字不改。
+    #[test]
+    fn ocr_block_overlaps_without_touching_dialogue() {
+        let path = temp_subtitle_path("ocr.srt");
+        let original = "1\n00:00:01,000 --> 00:00:02,000\n一\n\n2\n00:00:03,000 --> 00:00:04,000\n二\n";
+        std::fs::write(&path, original).unwrap();
+        let subs = crate::subs::Subtitles::load(&path);
+        let mut t = SegTable::from_local_cues(path.clone(), original.to_string(), None, &subs.cues);
+        let idx = t.insert_ocr_block(1.5, 2.0).expect("该能加块");
+        assert_eq!(t.rows.len(), 3);
+        assert_eq!(t.rows[0].text, "一");
+        assert_eq!(t.rows[2].text, "二");
+        let blk = &t.rows[idx];
+        assert!((blk.start - 1.5).abs() < 1e-6);
+        // 后面那句从 3.0 开始：新块截到那里，不压住它
+        assert!((blk.end - 3.0).abs() < 1e-6);
+        // 本地 ASS 走源行号回写：新块没有源行号
+        assert_eq!(t.local_source_lines[idx], None);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// 连续字幕句距只有几十毫秒时，新块不能被截成几毫秒——保持两秒，
+    /// 允许和对白重叠（否则播放时一闪就没了）。
+    #[test]
+    fn ocr_block_keeps_two_seconds_when_next_line_is_close() {
+        let path = temp_subtitle_path("tight.srt");
+        let original = "1\n00:00:01,000 --> 00:00:02,000\n一\n\n2\n00:00:02,100 --> 00:00:03,000\n二\n";
+        std::fs::write(&path, original).unwrap();
+        let subs = crate::subs::Subtitles::load(&path);
+        let mut t = SegTable::from_local_cues(path.clone(), original.to_string(), None, &subs.cues);
+        let idx = t.insert_ocr_block(1.5, 2.0).expect("该能加块");
+        assert!((t.rows[idx].end - 3.5).abs() < 1e-6, "不该被下一句截短");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// ASS 回写时跳过没有源行号的新块：原文不动，保存也不报错。
+    #[test]
+    fn ass_writeback_skips_block_without_source_line() {
+        let original = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,原句\n";
+        let save = LocalSave {
+            path: std::path::PathBuf::from("x.ass"),
+            original: original.to_string(),
+            rows: vec![
+                SegRow {
+                    start: 1.0,
+                    end: 2.0,
+                    text: "原句".into(),
+                    translation: String::new(),
+                },
+                SegRow {
+                    start: 1.5,
+                    end: 3.0,
+                    text: "画面上的字".into(),
+                    translation: String::new(),
+                },
+            ],
+            source_lines: vec![Some(5), None],
+        };
+        let out = update_ass(original, &save).expect("不该因为新块拒绝保存");
+        assert_eq!(out.trim_end(), original.trim_end(), "原文件内容不该被改");
+        assert!(!out.contains("画面上的字"), "新块不进 ASS 文件");
     }
 
     /// 真连后端跑一遍「载入 → 落盘 → 再载入」。

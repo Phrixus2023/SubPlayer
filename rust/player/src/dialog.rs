@@ -7,6 +7,7 @@
 //! 文件选择全部由播放器原生完成，不依赖已经移除的网页/Electron 工作台。
 //! 原生调用能把 owner 传进去，对话框是模态的，也不会另起 Python/tkinter 进程。
 
+#[allow(unused_imports)] // pick_media_files 暂时没有入口（「添加」按钮已撤），留着备用
 pub use imp::{pick_folder, pick_media_files, pick_subtitle, save_subtitle_as};
 
 #[cfg(windows)]
@@ -77,6 +78,9 @@ mod imp {
     ///
     /// 注意：**这是阻塞调用**，对话框关掉才返回。mpv 在独立线程里播放，画面和
     /// 声音不会停；但 egui 这一帧的绘制会卡住。
+    ///
+    /// 「添加」按钮已撤（列表只靠拖入 + 播放自动入列），这个入口先留着备用。
+    #[allow(dead_code)]
     pub fn pick_media_files(owner: isize, title: &str) -> Vec<PathBuf> {
         // 过滤器是「显示名\0模式\0」成对出现，最后再补一个 \0 收尾
         let mut filter: Vec<u16> = Vec::new();
