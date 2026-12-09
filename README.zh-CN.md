@@ -12,11 +12,11 @@ Windows 10/11 · Rust + egui + libmpv 做界面 · Python 后端只监听 `127.0
 
 **中文** · [English](README.md)
 
-![工作台：左边播放，右边字幕表](docs/images/main-workbench.png)
+![工作台：左边播放，右边字幕表](docs/images/main-workbench-0.6.0.png)
 
 界面支持 11 种语言，在设置里随时切换。同一个工作台切到 English 后：
 
-![英文界面：字幕表 · 40 句，Time / Original / Translation 三列](docs/images/main-workbench-en.png)
+![英文界面：字幕表 · 40 句，Time / Original / Translation 三列](docs/images/main-workbench-en-0.6.0.png)
 
 ## 它和其他字幕工具不一样的地方
 
@@ -31,11 +31,11 @@ Windows 10/11 · Rust + egui + libmpv 做界面 · Python 后端只监听 `127.0
 
 顶栏设置按钮拉出的菜单卡片（原生 GDI 浮窗，不占 egui 绘制预算）：
 
-![设置菜单](docs/images/settings-menu.png)
+![设置菜单](docs/images/settings-menu-0.6.0.png)
 
 模型页把"本该有的权重"全列出来，缺的直接点下载（魔搭 → HF 镜像 → HuggingFace 三源探测，分片续传），上面那几行是当前机器的运行环境和显存预算：
 
-![模型设置](docs/images/model-settings.png)
+![模型设置](docs/images/model-settings-0.6.0.png)
 
 ## 三种字幕编辑方式
 
@@ -58,7 +58,7 @@ Windows 10/11 · Rust + egui + libmpv 做界面 · Python 后端只监听 `127.0
 - 右键空白处「新建字幕块」，右键块「拆分这一句」——补漏句、切长句都在这里做
 - 适合修 ASR 的 ±0.3 秒偏差、处理叠话、按镜头节奏重排
 
-![时间轴编辑：刻度带 + 块轨，高亮块是当前句](docs/images/timeline-edit.png)
+![时间轴编辑：刻度带 + 块轨，高亮块是当前句](docs/images/timeline-edit-0.6.0.png)
 
 画面上还能就地编辑：点正在显示的字幕直接改字，回车生效，旁边有「拆分」按钮把一句切成两句。
 
