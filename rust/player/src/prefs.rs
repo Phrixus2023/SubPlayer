@@ -1,6 +1,6 @@
 //! 用户偏好：跨次启动要记住的几项选择（存盘格式、内容类型……）。
 //!
-//! 存在 `%APPDATA%\subtrans\prefs.txt`，一行一个 `key=value`。
+//! 存在 session_dir()（<程序根>\work\ui）下的 prefs.txt，一行一个 `key=value`。
 //! 不写成 JSON：这里只有几个短字符串，人眼一看就懂、坏行跳过就行，
 //! 为几百字节去引序列化库不划算（和 `positions.rs` 的取舍一致）。
 //!
@@ -16,7 +16,7 @@ pub struct Prefs {
 }
 
 impl Prefs {
-    /// 打开默认位置的偏好（`%APPDATA%\subtrans\prefs.txt`）
+    /// 打开默认位置的偏好（session_dir() 下的 prefs.txt）
     pub fn load_default() -> Prefs {
         Prefs::open(default_path())
     }

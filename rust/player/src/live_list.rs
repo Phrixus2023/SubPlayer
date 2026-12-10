@@ -1,9 +1,9 @@
 //! 直播列表：地址、名字、开播状态、是否开播时自动录制。
 //!
-//! 存在 `%APPDATA%\subtrans\live.txt`，一行一条，制表符分隔：
+//! 存在 session_dir()（<程序根>\work\ui）下的 `live.txt`，一行一条，制表符分隔：
 //!
 //! ```text
-//! # subtrans 直播列表（一行一条：地址 \t 自动录制 0/1 \t 名字）
+//! # SubPlayer 直播列表（一行一条：地址 \t 自动录制 0/1 \t 名字）
 //! https://live.douyin.com/123456	1	某某的直播
 //! ```
 //!

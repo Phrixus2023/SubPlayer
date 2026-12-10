@@ -13,6 +13,14 @@ pub struct RECT {
     pub bottom: i32,
 }
 
+/// 屏幕/客户区坐标点。Win32 的 POINT 就是两个整型。
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct POINT {
+    pub x: i32,
+    pub y: i32,
+}
+
 /// GDI 文本使用的 UTF-16，不带结尾 NUL。
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
@@ -37,15 +45,10 @@ pub fn contains(r: RECT, x: i32, y: i32) -> bool {
 /// DPI 缩放这些两套坐标各自怎么算——命中判定和拖动都用这一把尺子。
 #[cfg(windows)]
 pub fn cursor_screen() -> Option<(f32, f32)> {
-    #[repr(C)]
-    struct Pt {
-        x: i32,
-        y: i32,
-    }
     extern "system" {
-        fn GetCursorPos(p: *mut Pt) -> i32;
+        fn GetCursorPos(p: *mut POINT) -> i32;
     }
-    let mut pt = Pt { x: 0, y: 0 };
+    let mut pt = POINT { x: 0, y: 0 };
     unsafe {
         if GetCursorPos(&mut pt) == 0 {
             return None;
@@ -61,13 +64,13 @@ pub fn cursor_screen() -> Option<(f32, f32)> {
 
 /// 窗口的屏幕矩形：(left, top, width, height)，物理像素。
 #[cfg(windows)]
-pub fn window_screen_rect(hwnd: isize) -> Option<(f32, f32, f32, f32)> {
+pub fn window_screen_rect(hwnd: HWND) -> Option<(f32, f32, f32, f32)> {
     let mut r = RECT::default();
     extern "system" {
-        fn GetWindowRect(hwnd: isize, rect: *mut RECT) -> i32;
+        fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> i32;
     }
     unsafe {
-        if hwnd == 0 || GetWindowRect(hwnd, &mut r) == 0 {
+        if hwnd.is_null() || GetWindowRect(hwnd, &mut r) == 0 {
             return None;
         }
     }
@@ -80,39 +83,7 @@ pub fn window_screen_rect(hwnd: isize) -> Option<(f32, f32, f32, f32)> {
 }
 
 #[cfg(not(windows))]
-pub fn window_screen_rect(_hwnd: isize) -> Option<(f32, f32, f32, f32)> {
-    None
-}
-
-/// 光标在窗口客户区里的位置（物理像素）。
-///
-/// 画面区被 mpv 的独立子窗口盖着，那上面的鼠标事件进不了 egui，
-/// 「拖动画面上的字」只能靠系统这一路问。
-#[cfg(windows)]
-pub fn cursor_client(hwnd: isize) -> Option<(f32, f32)> {
-    #[repr(C)]
-    struct Pt {
-        x: i32,
-        y: i32,
-    }
-    extern "system" {
-        fn GetCursorPos(p: *mut Pt) -> i32;
-        fn ScreenToClient(h: isize, p: *mut Pt) -> i32;
-    }
-    let mut pt = Pt { x: 0, y: 0 };
-    unsafe {
-        if GetCursorPos(&mut pt) == 0 {
-            return None;
-        }
-        if hwnd == 0 || ScreenToClient(hwnd, &mut pt) == 0 {
-            return None;
-        }
-    }
-    Some((pt.x as f32, pt.y as f32))
-}
-
-#[cfg(not(windows))]
-pub fn cursor_client(_hwnd: isize) -> Option<(f32, f32)> {
+pub fn window_screen_rect(_hwnd: HWND) -> Option<(f32, f32, f32, f32)> {
     None
 }
 

@@ -478,6 +478,8 @@ impl SegTable {
     ///
     /// 句数必须一一对应，对不上就整批丢弃——错位写进去比不翻更糟。
     /// 有译文时把保存类型提到 bilingual，否则写回去只剩原文，翻译就白做了。
+    // 目前只有测试在用（正式路径走 apply_translations_at），先留着不删
+    #[allow(dead_code)]
     pub fn apply_translations(&mut self, texts: Vec<String>) -> bool {
         if texts.len() != self.rows.len() {
             return false;

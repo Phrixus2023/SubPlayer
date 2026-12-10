@@ -9,9 +9,14 @@
 
 #![allow(non_snake_case)]
 
+use crate::win_util::{RECT, POINT};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
+
+/// 内部圆角取主框架那一档的一半：Win11 给窗口的半径 8、内部一律 4。GDI 的 `RoundRect` /
+/// `CreateRoundRectRgn` 收的是椭圆宽高，所以这里是 4 * 2。
+const ROUND: i32 = 8;
 
 type HWND = *mut c_void;
 type HINSTANCE = *mut c_void;
@@ -127,22 +132,6 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 #[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct RECT {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-}
-
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct POINT {
-    x: i32,
-    y: i32,
-}
-
-#[repr(C)]
 #[derive(Default)]
 struct SIZE {
     cx: i32,
@@ -201,7 +190,7 @@ extern "system" {
     fn EndPaint(hwnd: HWND, ps: *const PAINTSTRUCT) -> bool;
     fn InvalidateRect(hwnd: HWND, rect: *const RECT, erase: bool) -> bool;
     fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> bool;
-    fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> bool;
+    fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> i32;
     fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, w: i32, h: i32, flags: u32) -> bool;
     fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
     fn SetWindowRgn(hwnd: HWND, rgn: *mut c_void, redraw: bool) -> i32;
@@ -213,7 +202,7 @@ extern "system" {
     fn SetCapture(hwnd: HWND) -> HWND;
     fn ReleaseCapture() -> bool;
     fn GetAsyncKeyState(key: i32) -> i16;
-    fn GetCursorPos(p: *mut POINT) -> bool;
+    fn GetCursorPos(p: *mut POINT) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -349,6 +338,7 @@ fn circle(hdc: HDC, cx: i32, cy: i32, r: i32, c: (u8, u8, u8)) {
 
 fn round_fill(hdc: HDC, l: i32, t: i32, r: i32, b: i32, c: (u8, u8, u8), radius: i32) {
     unsafe {
+        let radius = radius.min((r - l).min(b - t)).max(1);
         let br = CreateSolidBrush(rgb(c));
         let old = SelectObject(hdc, br);
         let pen = CreatePen(0, 1, rgb(c));
@@ -372,6 +362,7 @@ fn round_frame(
     radius: i32,
 ) {
     unsafe {
+        let radius = radius.min((r - l).min(b - t)).max(1);
         let br = CreateSolidBrush(rgb(fill));
         let old = SelectObject(hdc, br);
         let pen = CreatePen(0, 1, rgb(border));
@@ -418,8 +409,8 @@ unsafe fn paint(hwnd: HWND, hdc: HDC) {
     let bmp = CreateCompatibleBitmap(hdc, w, h);
     let old = SelectObject(mem, bmp);
 
-    round_fill(mem, 0, 0, w, h, C_PANEL, 24);
-    round_frame(mem, 1, 1, w - 1, h - 1, C_PANEL, C_BORDER, 22);
+    round_fill(mem, 0, 0, w, h, C_PANEL, ROUND);
+    round_frame(mem, 1, 1, w - 1, h - 1, C_PANEL, C_BORDER, ROUND);
 
     let (view, hover, pressed, title_font, main_font, small_font) = match with_state(|i| {
         (
@@ -462,7 +453,7 @@ unsafe fn paint(hwnd: HWND, hdc: HDC) {
     // 开播时自动录制：开关
     let row = auto_rect();
     if hover == Some(HIT_AUTO) {
-        round_fill(mem, row.0 + 2, row.1, row.2 - 2, row.3, C_SURFACE, 8);
+        round_fill(mem, row.0 + 2, row.1, row.2 - 2, row.3, C_SURFACE, ROUND);
     }
     text(
         mem,
@@ -476,7 +467,7 @@ unsafe fn paint(hwnd: HWND, hdc: HDC) {
         let on = view.auto;
         let track_l = row.2 - 8 - 40;
         let track_t = row.1 + 5;
-        round_fill(mem, track_l, track_t, track_l + 40, track_t + 20, if on { C_ACCENT } else { C_RAIL }, 20);
+        round_fill(mem, track_l, track_t, track_l + 40, track_t + 20, if on { C_ACCENT } else { C_RAIL }, ROUND);
         let knob = if on { track_l + 30 } else { track_l + 10 };
         circle(mem, knob, track_t + 10, 7, if on { C_WHITE } else { C_FAINT });
     }
@@ -487,9 +478,9 @@ unsafe fn paint(hwnd: HWND, hdc: HDC) {
         let r = chip_rect(i);
         let on = view.fmt == i as u8;
         if on {
-            round_fill(mem, r.0, r.1, r.2, r.3, C_ACCENT_DEEP, 7);
+            round_fill(mem, r.0, r.1, r.2, r.3, C_ACCENT_DEEP, ROUND);
         } else if hover == Some(HIT_FMT_BASE + i as u8) {
-            round_fill(mem, r.0, r.1, r.2, r.3, C_SURFACE, 7);
+            round_fill(mem, r.0, r.1, r.2, r.3, C_SURFACE, ROUND);
         }
         let tw = {
             let t = wide(label);
@@ -518,9 +509,7 @@ unsafe fn paint(hwnd: HWND, hdc: HDC) {
         d.1,
         d.2,
         d.3,
-        if hot_dir { C_SURFACE } else { C_RAIL },
-        7,
-    );
+        if hot_dir { C_SURFACE } else { C_RAIL }, ROUND);
     let shown = if view.dir.trim().is_empty() {
         "默认（work/recordings）".to_string()
     } else {
@@ -530,7 +519,7 @@ unsafe fn paint(hwnd: HWND, hdc: HDC) {
     text(mem, small_font, &shown, d.0 + 8, d.1 + 6, ink);
 
     let p = pick_rect();
-    round_fill(mem, p.0, p.1, p.2, p.3, if hot_dir { C_SURFACE } else { C_RAIL }, 7);
+    round_fill(mem, p.0, p.1, p.2, p.3, if hot_dir { C_SURFACE } else { C_RAIL }, ROUND);
     text(mem, small_font, "选择…", p.0 + 10, p.1 + 6, C_TEXT);
 
     // 格式说明跟着选中的格式走：FLV 不用转，其它都是收工后转封装
@@ -549,9 +538,7 @@ unsafe fn paint(hwnd: HWND, hdc: HDC) {
         c.1,
         c.2,
         c.3,
-        if hover == Some(HIT_CLOSE) { C_SURFACE } else { C_RAIL },
-        8,
-    );
+        if hover == Some(HIT_CLOSE) { C_SURFACE } else { C_RAIL }, ROUND);
     let cw = {
         let t = wide("关闭");
         let mut sz = SIZE::default();
@@ -571,7 +558,7 @@ unsafe fn paint(hwnd: HWND, hdc: HDC) {
     } else {
         (C_ACCENT_DEEP, C_WHITE)
     };
-    round_frame(mem, b.0, b.1, b.2, b.3, bg, if view.recording { C_DANGER } else { C_ACCENT }, 16);
+    round_frame(mem, b.0, b.1, b.2, b.3, bg, if view.recording { C_DANGER } else { C_ACCENT }, ROUND);
     let label = if view.busy {
         "处理中…"
     } else if view.recording {
@@ -689,7 +676,7 @@ impl LiveRecWin {
     pub fn new(parent: HWND) -> Option<Self> {
         unsafe {
             let instance = GetModuleHandleW(null());
-            let class_name = wide("subtrans_live_rec");
+            let class_name = wide("subplayer_live_rec");
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: 0,
@@ -784,7 +771,7 @@ impl LiveRecWin {
                 i.l_down = GetAsyncKeyState(VK_LBUTTON) < 0;
             });
             SetWindowPos(self.hwnd, null_mut(), x, y, W, H, SWP_NOZORDER | SWP_NOACTIVATE);
-            let rgn = CreateRoundRectRgn(0, 0, W + 1, H + 1, 24, 24);
+            let rgn = CreateRoundRectRgn(0, 0, W + 1, H + 1, ROUND, ROUND);
             SetWindowRgn(self.hwnd, rgn, true);
             ShowWindow(self.hwnd, SW_SHOW);
             let _ = InvalidateRect(self.hwnd, null(), false);
@@ -818,7 +805,7 @@ impl LiveRecWin {
             if down && !was {
                 let mut p = POINT::default();
                 let mut r = RECT::default();
-                if GetCursorPos(&mut p) && GetWindowRect(self.hwnd, &mut r) {
+                if GetCursorPos(&mut p) != 0 && GetWindowRect(self.hwnd, &mut r) != 0 {
                     return p.x < r.left || p.x >= r.right || p.y < r.top || p.y >= r.bottom;
                 }
             }

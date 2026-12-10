@@ -88,7 +88,7 @@ pub fn get(
     timeout: Duration,
 ) -> Result<Response, String> {
     let mut head = format!(
-        "GET {path} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: subtrans-player\r\nAccept: */*\r\nConnection: close\r\n",
+        "GET {path} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: SubPlayer\r\nAccept: */*\r\nConnection: close\r\n",
         ep.host, ep.port
     );
     if let Some(tag) = if_none_match {
@@ -134,7 +134,7 @@ fn send_json(
     timeout: Duration,
 ) -> Result<Response, String> {
     let head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: subtrans-player\r\nAccept: */*\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: SubPlayer\r\nAccept: */*\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         ep.host,
         ep.port,
         body.len()

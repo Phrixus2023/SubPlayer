@@ -17,8 +17,12 @@ use std::ptr::null;
 use std::ptr::null_mut;
 use std::rc::Rc;
 
-use crate::win_util::{contains, rect, wide, wide_cstr, RECT};
+use crate::win_util::{RECT, contains, rect, wide, wide_cstr};
 use crate::win_util::HWND;
+
+/// 内部圆角取主框架那一档的一半：Win11 给窗口的半径 8、内部一律 4。GDI 的 `RoundRect` /
+/// `CreateRoundRectRgn` 收的是椭圆宽高，所以这里是 4 * 2。
+const ROUND: i32 = 8;
 type HINSTANCE = *mut c_void;
 type HDC = *mut c_void;
 type HBRUSH = *mut c_void;
@@ -118,7 +122,7 @@ extern "system" {
     fn SetLayeredWindowAttributes(hwnd: HWND, key: u32, alpha: u8, flags: u32) -> bool;
     fn SetWindowRgn(hwnd: HWND, rgn: HRGN, redraw: bool) -> i32;
     fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> bool;
-    fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> bool;
+    fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> i32;
     fn MonitorFromRect(rect: *const RECT, flags: u32) -> *mut c_void;
     fn GetMonitorInfoW(monitor: *mut c_void, info: *mut MONITORINFO) -> bool;
     fn SetScrollInfo(hwnd: HWND, bar: i32, info: *const SCROLLINFO, redraw: bool) -> i32;
@@ -434,6 +438,8 @@ fn fill(hdc: HDC, r: RECT, c: (u8, u8, u8)) {
 
 fn round_fill(hdc: HDC, r: RECT, c: (u8, u8, u8), radius: i32) {
     unsafe {
+        // 圆角统一给 ROUND；控件比它还小时按短边夹一下，否则 GDI 会把圆角画成畸形。
+        let radius = radius.min((r.right - r.left).min(r.bottom - r.top)).max(1);
         let br = CreateSolidBrush(color(c));
         let old = SelectObject(hdc, br);
         let pen = CreatePen(0, 1, color(c));
@@ -610,7 +616,7 @@ fn draw_body(hdc: HDC, inner: &mut Inner, card: RECT) {
     text(hdc, inner.f_main, "模型设置", l, y, C_TEXT, None);
     let close = rect(r - 24, y - 2, 24, 24);
     if matches!(inner.hover, Some(h) if h == HIT_CLOSE) {
-        round_fill(hdc, close, C_SURFACE, 6);
+        round_fill(hdc, close, C_SURFACE, ROUND);
     }
     text(
         hdc,
@@ -630,7 +636,7 @@ fn draw_body(hdc: HDC, inner: &mut Inner, card: RECT) {
     // 「重新扫描」：目录里手动丢了新权重时用
     let rescan = rect(r - 24 - 6 - 74, y - 2, 74, 24);
     if matches!(inner.hover, Some(h) if h == HIT_RESCAN) {
-        round_fill(hdc, rescan, C_SURFACE, 6);
+        round_fill(hdc, rescan, C_SURFACE, ROUND);
     }
     text(
         hdc,
@@ -655,7 +661,7 @@ fn draw_body(hdc: HDC, inner: &mut Inner, card: RECT) {
         let recheck = rect(r - 74, y, 74, 22);
         let hot = matches!(inner.hover, Some(h) if h == HIT_RECHECK);
         if hot {
-            round_fill(hdc, recheck, C_SURFACE, 6);
+            round_fill(hdc, recheck, C_SURFACE, ROUND);
         }
         text(
             hdc,
@@ -712,7 +718,7 @@ fn draw_body(hdc: HDC, inner: &mut Inner, card: RECT) {
             let row = rect(l, y, r - l, ROW_H);
             let id = HIT_ROW + i as i32;
             if matches!(inner.hover, Some(h) if h == id) {
-                round_fill(hdc, row, C_SURFACE, 6);
+                round_fill(hdc, row, C_SURFACE, ROUND);
             }
             if m.selected {
                 circle(hdc, row.left + 9, row.top + 16, 3, C_ACCENT, true);
@@ -753,7 +759,7 @@ fn draw_body(hdc: HDC, inner: &mut Inner, card: RECT) {
                 let btn = rect(row.right - BTN_W - 2, row.top + 5, BTN_W, BTN_H);
                 let dl_id = HIT_DL + i as i32;
                 let hot = matches!(inner.hover, Some(h) if h == dl_id);
-                round_fill(hdc, btn, if hot { C_ACCENT_DEEP } else { C_RAIL }, 5);
+                round_fill(hdc, btn, if hot { C_ACCENT_DEEP } else { C_RAIL }, ROUND);
                 text(
                     hdc,
                     inner.f_small,
@@ -983,7 +989,7 @@ pub struct ModelWin {
 impl ModelWin {
     pub fn create(parent: HWND) -> Option<Self> {
         unsafe {
-            let class_name = wide_cstr("subtrans_model_win");
+            let class_name = wide_cstr("subplayer_model_win");
             let instance = GetModuleHandleW(null());
             let cursor = LoadCursorW(null_mut(), IDC_ARROW as *const u16);
             let wc = WNDCLASSEXW {
@@ -1086,7 +1092,7 @@ impl ModelWin {
                 h,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
-            let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, 16, 16);
+            let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, ROUND, ROUND);
             SetWindowRgn(self.hwnd, rgn, true);
         }
         invalidate(self.hwnd);
@@ -1141,7 +1147,7 @@ impl ModelWin {
         }
         unsafe {
             let mut r = RECT::default();
-            if GetWindowRect(self.hwnd, &mut r) {
+            if GetWindowRect(self.hwnd, &mut r) != 0 {
                 Some((r.left, r.top, r.right - r.left, r.bottom - r.top))
             } else {
                 None

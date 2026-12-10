@@ -25,7 +25,7 @@ import os
 import subprocess
 import time
 
-log = logging.getLogger("subtrans.hw")
+log = logging.getLogger("subplayer.hw")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 

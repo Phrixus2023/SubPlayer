@@ -46,9 +46,9 @@ logging.basicConfig(
                             maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"),
     ],
 )
-log = logging.getLogger("subtrans")
+log = logging.getLogger("subplayer")
 
-app = App(title="subtrans", version="2.0")
+app = App(title="SubPlayer", version="2.0")
 
 
 # 识别语言（Whisper 常用语种，value 为 Whisper 语言代码）

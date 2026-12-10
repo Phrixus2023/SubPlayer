@@ -15,8 +15,12 @@ use std::ffi::c_void;
 use std::ptr::null;
 use std::ptr::null_mut;
 use std::rc::Rc;
-use crate::win_util::{contains, rect, wide, wide_cstr, RECT};
+use crate::win_util::{RECT, contains, rect, wide, wide_cstr};
 use crate::win_util::HWND;
+
+/// 内部圆角取主框架那一档的一半：Win11 给窗口的半径 8、内部一律 4。GDI 的 `RoundRect` /
+/// `CreateRoundRectRgn` 收的是椭圆宽高，所以这里是 4 * 2。
+const ROUND: i32 = 8;
 type HINSTANCE = *mut c_void;
 type HDC = *mut c_void;
 type HBRUSH = *mut c_void;
@@ -62,7 +66,7 @@ extern "system" {
     fn SetLayeredWindowAttributes(hwnd: HWND, key: u32, alpha: u8, flags: u32) -> bool;
     fn SetWindowRgn(hwnd: HWND, rgn: HRGN, redraw: bool) -> i32;
     fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> bool;
-    fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> bool;
+    fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> i32;
     fn GetDC(hwnd: HWND) -> HDC;
     fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
     fn BeginPaint(hwnd: HWND, ps: *mut PAINTSTRUCT) -> HDC;
@@ -104,7 +108,6 @@ const NULL_BRUSH: i32 = 5;
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
-const WS_EX_LAYERED: u32 = 0x0008_0000;
 const LWA_ALPHA: u32 = 0x0000_0002;
 const WM_PAINT: u32 = 0x000F;
 const WM_ERASEBKGND: u32 = 0x0014;
@@ -145,7 +148,7 @@ const W_SUB: i32 = 430;
 const W_ABOUT: i32 = 240;
 /// 展开二级菜单时两块面板之间的缝
 const GAP: i32 = 6;
-/// 菜单宽度缓存：(语言 code, 主菜单宽, 二级面板宽)。切语言才重算。
+// 菜单宽度缓存：(语言 code, 主菜单宽, 二级面板宽)。切语言才重算。
 thread_local! {
     static W_CACHE: std::cell::RefCell<(String, i32, i32, i32)> =
         const { std::cell::RefCell::new((String::new(), 0, 0, 0)) };
@@ -442,6 +445,8 @@ fn menu_h() -> i32 {
 }
 /// 主菜单单独占的高度（不含二级面板）。摆浮窗时按它夹紧，
 /// 展开二级菜单才不会把一级菜单往上推。
+// 目前没有调用点：菜单高度改成按内容算之后这条路暂时没人走，先留着
+#[allow(dead_code)]
 pub fn menu_height() -> i32 {
     menu_h()
 }
@@ -466,6 +471,8 @@ fn fill(hdc: HDC, r: RECT, c: (u8, u8, u8)) {
 }
 fn round_fill(hdc: HDC, r: RECT, c: (u8, u8, u8), radius: i32) {
     unsafe {
+        // 圆角统一给 ROUND；控件比它还小时按短边夹一下，否则 GDI 会把圆角画成畸形。
+        let radius = radius.min((r.right - r.left).min(r.bottom - r.top)).max(1);
         let br = CreateSolidBrush(color(c));
         let old = SelectObject(hdc, br);
         let pen = CreatePen(0, 1, color(c));
@@ -641,7 +648,7 @@ fn draw_menu(hdc: HDC, inner: &mut Inner, card: RECT) {
         };
         if matches!(inner.hover, Some(h)
         if h == id) || expanded_here {
-            round_fill(hdc, r, C_SURFACE, 8);
+            round_fill(hdc, r, C_SURFACE, ROUND);
         }
         text(hdc, inner.f_main, crate::i18n::tr(label), inner_l + 8, y + 7, C_TEXT, None);
         // 「字幕」「界面语言」是有二级页的，右边给个箭头
@@ -696,7 +703,7 @@ fn draw_sub_panel(hdc: HDC, inner: &mut Inner, card: RECT) {
         let r = rect(l, y, inner_r - l, ROW_H);
         let id = HIT_SUB_BASE + i as i32;
         if matches!(inner.hover, Some(h) if h == id) {
-            round_fill(hdc, r, C_SURFACE, 8);
+            round_fill(hdc, r, C_SURFACE, ROUND);
         }
         // 右侧状态/箭头固定占一列，长译文只在自己的列内省略。
         const STATUS_W: i32 = 64;
@@ -738,7 +745,7 @@ fn draw_sub_panel(hdc: HDC, inner: &mut Inner, card: RECT) {
     let sw_row = rect(l, y, inner_r - l, ROW_H);
     if matches!(inner.hover, Some(h)
     if h == HIT_SUB_VISIBLE) {
-        round_fill(hdc, sw_row, C_SURFACE, 8);
+        round_fill(hdc, sw_row, C_SURFACE, ROUND);
     }
     text(hdc, inner.f_main, crate::i18n::tr("字幕显示"), l + 8, y + 7, C_TEXT, None);
     {
@@ -749,7 +756,7 @@ fn draw_sub_panel(hdc: HDC, inner: &mut Inner, card: RECT) {
         if on { C_ACCENT
         }
         else { C_RAIL
-        }, 10);
+        }, ROUND);
         let knob_x =
         if on {
             track.right - 10
@@ -780,18 +787,18 @@ fn draw_sub_panel(hdc: HDC, inner: &mut Inner, card: RECT) {
         let r = rect(l + i as i32 * (cw + gap), y, cw, 26);
         let id = HIT_SUB_DISPLAY_BASE + i as i32;
         if !visible {
-            round_fill(hdc, r, C_RAIL, 7);
+            round_fill(hdc, r, C_RAIL, ROUND);
             text(hdc, inner.f_small, label, r.left + 10, r.top + 7, C_FAINT, None);
             continue;
         }
         let on = inner.view.sub_display == i as u8;
         if on {
-            round_fill(hdc, r, C_ACCENT_DEEP, 7);
+            round_fill(hdc, r, C_ACCENT_DEEP, ROUND);
         }
         else
         if matches!(inner.hover, Some(h)
         if h == id) {
-            round_fill(hdc, r, C_SURFACE, 7);
+            round_fill(hdc, r, C_SURFACE, ROUND);
         }
         let ink =
         if on {
@@ -834,12 +841,12 @@ fn draw_language(hdc: HDC, inner: &mut Inner, card: RECT) {
             pref != "auto" && pref == crate::i18n::LANGS[i - 1].0
         };
         if on {
-            round_fill(hdc, r, C_ACCENT_DEEP, 8);
+            round_fill(hdc, r, C_ACCENT_DEEP, ROUND);
         }
         else
         if matches!(inner.hover, Some(h)
         if h == id) {
-            round_fill(hdc, r, C_SURFACE, 8);
+            round_fill(hdc, r, C_SURFACE, ROUND);
         }
         let label =
         if i == 0 {
@@ -876,7 +883,7 @@ fn draw_about(hdc: HDC, inner: &mut Inner, card: RECT) {
     // 现在没有公网落点，只在本网段有实际作用，所以别占一级菜单的位置。
     let r = rect(l, y, card.right - l - PAD, 22);
     if matches!(inner.hover, Some(h) if h == HIT_RELAY) {
-        round_fill(hdc, r, C_SURFACE, 6);
+        round_fill(hdc, r, C_SURFACE, ROUND);
     }
     let on = inner.view.relay_on;
     let value = if !on {
@@ -895,7 +902,7 @@ fn back_button(hdc: HDC, inner: &mut Inner, l: i32, y: i32) {
     let back = rect(l, y, 26, 22);
     if matches!(inner.hover, Some(h)
     if h == HIT_BACK) {
-        round_fill(hdc, back, C_SURFACE, 6);
+        round_fill(hdc, back, C_SURFACE, ROUND);
     }
     let cx = back.left + 13;
     let cy = back.top + 11;
@@ -930,7 +937,7 @@ fn draw_subtitle(hdc: HDC, inner: &mut Inner, card: RECT) {
             circle(hdc, knob_x, track.top + 2, 6, C_TEXT, true);
             inner.tracks[i] = track;
             let boxed = rect(box_l, y + 1, box_w, 26);
-            round_fill(hdc, boxed, C_SURFACE, 7);
+            round_fill(hdc, boxed, C_SURFACE, ROUND);
             text(                hdc,                inner.f_main,                &slider_text(i, v),                boxed.left + 8,                boxed.top + 5,                C_TEXT,                None,            );
             inner.hits.push((HIT_SLIDER_BASE + i as i32, boxed));
             y += 32;
@@ -939,10 +946,10 @@ fn draw_subtitle(hdc: HDC, inner: &mut Inner, card: RECT) {
         let rb = rect(l, y, 88, 26);
         if matches!(inner.hover, Some(h)
         if h == HIT_RESET) {
-            round_fill(hdc, rb, C_SURFACE, 7);
+            round_fill(hdc, rb, C_SURFACE, ROUND);
         }
         else {
-            round_fill(hdc, rb, C_RAIL, 7);
+            round_fill(hdc, rb, C_RAIL, ROUND);
         }
         text(hdc, inner.f_main, crate::i18n::tr("恢复默认"), rb.left + 8, rb.top + 5, C_TEXT, None);
         inner.hits.push((HIT_RESET, rb));
@@ -957,7 +964,7 @@ fn draw_subtitle(hdc: HDC, inner: &mut Inner, card: RECT) {
         if hot { C_SURFACE
         }
         else { C_RAIL
-        }, 8);
+        }, ROUND);
         text(            hdc,            inner.f_main,            crate::i18n::tr("载入本地字幕…"),            r2.left + 10,            r2.top + 6,            C_TEXT,            None,        );
         inner.hits.push((HIT_LOAD_SUB, r2));
         y += 28 + 6;
@@ -1263,7 +1270,7 @@ impl FloatSettings {
     fn new(parent: HWND) -> Option<Self> {
         unsafe {
             let instance = GetModuleHandleW(null());
-            let class_name = wide_cstr("subtrans_settings_float");
+            let class_name = wide_cstr("subplayer_settings_float");
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,                style: 0,                lpfnWndProc: Some(wndproc),                cb_cls_extra: 0,                cb_wnd_extra: 0,                h_instance: instance,                h_icon: null_mut(),                h_cursor: LoadCursorW(null_mut(), IDC_ARROW as *const u16),                hbr_background: null_mut(),                menu_name: null(),                class_name: class_name.as_ptr(),                h_icon_sm: null_mut(),
             };
@@ -1316,8 +1323,8 @@ impl FloatSettings {
                 lay.card.1,
                 lay.card.0 + lay.card.2 + 1,
                 lay.card.1 + lay.card.3 + 1,
-                14,
-                14,
+                ROUND,
+                ROUND,
             );
             SetWindowRgn(self.hwnd, rgn, false);
         }
@@ -1374,7 +1381,7 @@ impl FloatSettings {
         }
         unsafe {
             let mut r = RECT::default();
-            if GetWindowRect(self.hwnd, &mut r) {
+            if GetWindowRect(self.hwnd, &mut r) != 0 {
                 // 窗口比卡片大（两侧留着翻页的空区），对外只报卡片那一块
                 let lay = STATE.with(|s| {
                     s.borrow()

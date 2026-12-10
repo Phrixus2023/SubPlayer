@@ -26,7 +26,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-log = logging.getLogger("subtrans.http")
+log = logging.getLogger("subplayer.http")
 
 _MISSING = object()
 

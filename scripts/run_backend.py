@@ -98,7 +98,7 @@ def data_dir() -> Path:
         base = os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming")
     else:
         base = os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share")
-    d = Path(base) / "subtrans"
+    d = Path(base) / "SubPlayer"
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -488,7 +488,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="subtrans 后端守护进程")
+    ap = argparse.ArgumentParser(description="SubPlayer 后端守护进程")
     ap.add_argument(
         "--host", default="127.0.0.1", choices=["127.0.0.1"],
         help="仅允许本机回环地址（固定为 127.0.0.1）",

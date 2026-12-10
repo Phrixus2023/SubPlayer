@@ -1,4 +1,4 @@
-//! 工作台联动：让 Rust 播放器跟着本机的 subtrans 工作台跑。
+//! 工作台联动：让 Rust 播放器跟着本机的 SubPlayer 工作台跑。
 //!
 //! 场景：电脑上跑工作台（FastAPI），播放器连上去
 //! - 视频：直接用 `http://…/api/media/{job_id}` 播（后端流式吐，带 Range）

@@ -9,11 +9,16 @@
 
 #![allow(non_snake_case)]
 
+use crate::win_util::{RECT, POINT};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::null;
 use std::ptr::null_mut;
 use std::rc::Rc;
+
+/// 内部圆角取主框架那一档的一半：Win11 给窗口的半径 8、内部一律 4。GDI 的 `RoundRect` /
+/// `CreateRoundRectRgn` 收的是椭圆宽高，所以这里是 4 * 2。
+const ROUND: i32 = 8;
 
 type HWND = *mut c_void;
 type HINSTANCE = *mut c_void;
@@ -26,26 +31,10 @@ type LPARAM = isize;
 type LRESULT = isize;
 
 #[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct RECT {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-}
-
-#[repr(C)]
 #[derive(Default)]
 struct SIZE {
     cx: i32,
     cy: i32,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct POINT {
-    x: i32,
-    y: i32,
 }
 
 #[repr(C)]
@@ -117,9 +106,9 @@ extern "system" {
     fn TrackMouseEvent(tme: *mut TRACKMOUSEEVENT) -> bool;
     fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
     fn LoadCursorW(instance: HINSTANCE, name: *const u16) -> *mut c_void;
-    fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> bool;
+    fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> i32;
     fn GetSystemMetrics(index: i32) -> i32;
-    fn GetCursorPos(p: *mut POINT) -> bool;
+    fn GetCursorPos(p: *mut POINT) -> i32;
     fn GetAsyncKeyState(vk: i32) -> i16;
 }
 
@@ -196,7 +185,6 @@ const PAD_V: i32 = 6;
 const PAD_L: i32 = 26;
 const PAD_R: i32 = 14;
 const MIN_W: i32 = 116;
-const RADIUS: i32 = 10;
 
 fn color((r, g, b): (u8, u8, u8)) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
@@ -225,6 +213,8 @@ unsafe fn wide_cstr(s: &str) -> Vec<u16> {
 
 fn round_fill(hdc: HDC, r: RECT, c: (u8, u8, u8), radius: i32) {
     unsafe {
+        // 圆角统一给 ROUND；控件比它还小时按短边夹一下，否则 GDI 会把圆角画成畸形。
+        let radius = radius.min((r.right - r.left).min(r.bottom - r.top)).max(1);
         let br = CreateSolidBrush(color(c));
         let old = SelectObject(hdc, br);
         let pen = CreatePen(0, 1, color(c));
@@ -239,6 +229,8 @@ fn round_fill(hdc: HDC, r: RECT, c: (u8, u8, u8), radius: i32) {
 
 fn round_stroke(hdc: HDC, r: RECT, c: (u8, u8, u8), radius: i32) {
     unsafe {
+        // 圆角统一给 ROUND；控件比它还小时按短边夹一下，否则 GDI 会把圆角画成畸形。
+        let radius = radius.min((r.right - r.left).min(r.bottom - r.top)).max(1);
         let br = CreateSolidBrush(color(C_PANEL));
         let old = SelectObject(hdc, br);
         let pen = CreatePen(0, 1, color(c));
@@ -334,7 +326,7 @@ fn item_rects(n: usize, w: i32) -> Vec<(usize, RECT)> {
 fn draw(hwnd: HWND, inner: &mut Inner) {
     let mut r = RECT::default();
     unsafe {
-        if !GetWindowRect(hwnd, &mut r) {
+        if GetWindowRect(hwnd, &mut r) == 0 {
             return;
         }
     }
@@ -354,12 +346,12 @@ fn draw(hwnd: HWND, inner: &mut Inner) {
         let bmp = CreateCompatibleBitmap(screen, w, h);
         let old = SelectObject(mem, bmp);
 
-        round_fill(mem, rect(0, 0, w, h), C_PANEL, RADIUS);
-        round_stroke(mem, rect(1, 1, w - 2, h - 2), C_BORDER, RADIUS - 1);
+        round_fill(mem, rect(0, 0, w, h), C_PANEL, ROUND);
+        round_stroke(mem, rect(1, 1, w - 2, h - 2), C_BORDER, ROUND - 1);
 
         for (i, item) in item_rects(inner.items.len(), w) {
             if matches!(inner.hover, Some(hv) if hv == i) {
-                round_fill(mem, item, C_SURFACE, 6);
+                round_fill(mem, item, C_SURFACE, ROUND);
             }
             let cur = inner.current == Some(i);
             if cur {
@@ -493,7 +485,7 @@ impl SpeedMenu {
     pub fn new(parent: HWND) -> Option<Self> {
         unsafe {
             let instance = GetModuleHandleW(null());
-            let class_name = wide_cstr("subtrans_speed_menu");
+            let class_name = wide_cstr("subplayer_speed_menu");
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: 0,
@@ -610,7 +602,7 @@ impl SpeedMenu {
                 h,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
-            let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, RADIUS * 2, RADIUS * 2);
+            let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, ROUND, ROUND);
             SetWindowRgn(self.hwnd, rgn, true);
             ShowWindow(self.hwnd, SW_SHOWNA);
         }
@@ -642,7 +634,7 @@ impl SpeedMenu {
         };
         let mut p = POINT::default();
         unsafe {
-            if !GetCursorPos(&mut p) {
+            if GetCursorPos(&mut p) == 0 {
                 return false;
             }
         }
@@ -694,7 +686,7 @@ impl SpeedMenu {
     pub fn rect(&self) -> Option<(i32, i32, i32, i32)> {
         let mut r = RECT::default();
         unsafe {
-            if !GetWindowRect(self.hwnd, &mut r) {
+            if GetWindowRect(self.hwnd, &mut r) == 0 {
                 return None;
             }
         }

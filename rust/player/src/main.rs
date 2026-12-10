@@ -1,5 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-//! subtrans 桌面播放器（M1：egui 自建界面）
+//! SubPlayer 桌面播放器（egui 自建界面）
 //!
 //! 发布构建走 GUI 子系统：console 子系统双击时，Windows 10/11 的「默认终端」
 //! （Windows Terminal / ConPTY）会接管并弹一个终端窗口，运行时 ShowWindow
@@ -378,7 +378,7 @@ struct Args {
     mute: bool,
     start: Option<f64>,
     pause: bool,
-    /// 工作台模式：跟本机的 subtrans 工作台联动
+    /// 工作台模式：跟本机的 SubPlayer 工作台联动
     workbench: Option<String>,
     /// 工作台后端地址
     workbench_url: String,
@@ -725,7 +725,7 @@ struct PlayerApp {
     pl_drag: Option<usize>,
     /// 这一次按住真的挪过位置了吗（松手时用来压掉误报的「点了标题」）
     pl_moved: bool,
-    /// 直播列表：地址 + 名字 + 自动录制；落盘在 `%APPDATA%\subtrans\live.txt`
+    /// 直播列表：地址 + 名字 + 自动录制；落盘在 session_dir()（work/ui）下的 live.txt
     live_list: live_list::LiveList,
     /// 直播列表右键菜单指向第几条（浮窗和时间轴菜单共用同一个原生窗口）
     live_menu_target: Option<usize>,
@@ -1215,7 +1215,7 @@ impl PlayerApp {
                 let _ = p.seek(p.position() + 5.0);
             }
             Key::Named(NamedKey::ArrowUp) => {
-                let _ = p.set_volume((p.volume() + 5.0).min(130.0));
+                let _ = p.set_volume((p.volume() + 5.0).min(100.0));
             }
             Key::Named(NamedKey::ArrowDown) => {
                 let _ = p.set_volume((p.volume() - 5.0).max(0.0));
@@ -1389,7 +1389,7 @@ impl PlayerApp {
     fn ocr_video_inner(&self, video: egui::Rect, ppp: f32) -> (f32, f32, f32, f32) {
         self.video_host
             .as_ref()
-            .and_then(|h| crate::win_util::window_screen_rect(h.hwnd() as isize))
+            .and_then(|h| crate::win_util::window_screen_rect(h.hwnd()))
             .filter(|(_, _, w, h)| *w > 32.0 && *h > 32.0)
             .unwrap_or_else(|| {
                 (

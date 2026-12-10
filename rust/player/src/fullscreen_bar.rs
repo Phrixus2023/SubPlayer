@@ -9,9 +9,14 @@
 
 #![allow(non_snake_case)]
 
+use crate::win_util::{RECT};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
+
+/// 内部圆角取主框架那一档的一半：Win11 给窗口的半径 8、内部一律 4。GDI 的 `RoundRect` /
+/// `CreateRoundRectRgn` 收的是椭圆宽高，所以这里是 4 * 2。
+const ROUND: i32 = 8;
 
 type HWND = *mut c_void;
 type HINSTANCE = *mut c_void;
@@ -48,7 +53,6 @@ const MONITOR_DEFAULTTONEAREST: u32 = 2;
 
 const W: i32 = 150;
 const H: i32 = 40;
-const RADIUS: i32 = 20;
 /// 贴右下角放：字幕在画面中间偏下，摆在中间会压到字幕
 const RIGHT_GAP: i32 = 26;
 const BOTTOM_GAP: i32 = 40;
@@ -67,15 +71,6 @@ fn wide(s: &str) -> Vec<u16> {
     let mut v: Vec<u16> = s.encode_utf16().collect();
     v.push(0);
     v
-}
-
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct RECT {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
 }
 
 #[repr(C)]
@@ -144,7 +139,7 @@ extern "system" {
     fn EndPaint(hwnd: HWND, ps: *const PAINTSTRUCT) -> bool;
     fn InvalidateRect(hwnd: HWND, rect: *const RECT, erase: bool) -> bool;
     fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> bool;
-    fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> bool;
+    fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> i32;
     fn GetWindowLongPtrW(hwnd: HWND, index: i32) -> isize;
     fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, w: i32, h: i32, flags: u32) -> bool;
     fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
@@ -222,6 +217,7 @@ fn round_frame(
     radius: i32,
 ) {
     unsafe {
+        let radius = radius.min((r - l).min(b - t)).max(1);
         let br = CreateSolidBrush(rgb(fill));
         let old = SelectObject(hdc, br);
         let pen = CreatePen(0, 1, rgb(border));
@@ -259,9 +255,7 @@ unsafe fn paint(hwnd: HWND, hdc: HDC) {
         w,
         h,
         if hot { C_BG_HOT } else { C_BG },
-        C_BORDER,
-        36,
-    );
+        C_BORDER, ROUND);
     SetBkMode(mem, TRANSPARENT);
     SelectObject(mem, font);
     SetTextColor(mem, rgb(C_TEXT));
@@ -333,7 +327,7 @@ impl Bar {
     pub fn new(parent: HWND) -> Option<Self> {
         unsafe {
             let instance = GetModuleHandleW(null());
-            let class_name = wide("subtrans_fullscreen_bar");
+            let class_name = wide("subplayer_fullscreen_bar");
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: 0,
@@ -422,7 +416,7 @@ impl Bar {
                     H,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
-                let rgn = CreateRoundRectRgn(0, 0, W + 1, H + 1, RADIUS * 2, RADIUS * 2);
+                let rgn = CreateRoundRectRgn(0, 0, W + 1, H + 1, ROUND, ROUND);
                 SetWindowRgn(self.hwnd, rgn, true);
                 ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                 let _ = InvalidateRect(self.hwnd, null(), false);
@@ -456,7 +450,7 @@ impl Bar {
     pub fn contains(&self, screen: (i32, i32)) -> bool {
         unsafe {
             let mut r = RECT::default();
-            if !GetWindowRect(self.hwnd, &mut r) {
+            if GetWindowRect(self.hwnd, &mut r) == 0 {
                 return false;
             }
             screen.0 >= r.left && screen.0 < r.right && screen.1 >= r.top && screen.1 < r.bottom

@@ -10,7 +10,7 @@ import os
 
 from .asr_ext import Qwen3Asr, model_label
 
-log = logging.getLogger("subtrans.asr")
+log = logging.getLogger("subplayer.asr")
 
 DEFAULT_ENGINE = "qwen3"
 

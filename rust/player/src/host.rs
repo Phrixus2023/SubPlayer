@@ -185,7 +185,7 @@ impl VideoHost {
             let hinstance = GetModuleHandleW(std::ptr::null());
 
             // 类名注册一次就够：同名重复注册会失败，忽略即可
-            let class_name: Vec<u16> = "SubtransVideoHost\0".encode_utf16().collect();
+            let class_name: Vec<u16> = "SubPlayerVideoHost\0".encode_utf16().collect();
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: 0,

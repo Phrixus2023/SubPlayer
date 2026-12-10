@@ -139,7 +139,7 @@ pub fn ensure(ep: &Endpoint) -> Result<Option<OwnedBackend>, String> {
 
     let exe = std::env::current_exe().map_err(|e| format!("无法取得播放器路径：{e}"))?;
     let Some(root) = find_project_root(&exe) else {
-        eprintln!("未找到 subtrans 源码目录，跳过本机后端自动启动");
+        eprintln!("未找到 SubPlayer 源码目录，跳过本机后端自动启动");
         return Ok(None);
     };
     let Some(python) = python_exe(&root) else {

@@ -103,7 +103,7 @@ pub struct UiState {
     /// 播放列表侧栏的标签页：0 视频 / 1 直播 / 2 音频
     pub playlist_tab: usize,
     /// 直播列表：地址 + 名字 + 开播状态 + 自动录制开关
-    /// （持久化在 `%APPDATA%\subtrans\live.txt`，跟只存本次运行的 live_history 不同）
+    /// （持久化在 session_dir() 下的 live.txt，跟只存本次运行的 live_history 不同）
     pub live_entries: Vec<crate::live_list::LiveEntry>,
     /// 播放列表：文件名 + 是否当前
     pub playlist: Vec<(String, bool)>,
@@ -229,6 +229,9 @@ pub enum UiAction {
     /// 收起转录设置框（取消按钮 / 点遮罩）
     CloseNewJob,
     /// 在当前音频/视频分组内移动到相邻项（使用完整列表下标）。
+    // 这几个动作目前还没接上（拖动排序和识图标注的落点在别的路径上），
+    // 先留着，别让人以为是被误删的
+    #[allow(dead_code)]
     MovePlaylist { from: usize, to: usize },
     /// 在卡片上按下：开始拖动排序（记住抓的是哪一项）
     PlaylistGrab(usize),
@@ -306,10 +309,13 @@ pub enum UiAction {
     /// 关掉识图结果的选择框
     OcrClose,
     /// 拖动画面文字：给出新的中心位置（视频区内比例 0~1）
+    #[allow(dead_code)]
     OcrNoteMove { index: usize, x: f32, y: f32 },
     /// 画面文字松手：把位置落盘
+    #[allow(dead_code)]
     OcrNotePlace,
     /// 右键删掉这一条画面文字
+    #[allow(dead_code)]
     OcrNoteRemove(usize),
     /// 停止直播，回到「没有媒体」的状态
     LiveStop,

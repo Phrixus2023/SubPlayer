@@ -476,7 +476,7 @@ def build_ass(segments: list[dict], mode: str = "bilingual", font: str | None = 
     st = _style
     font = font or st["font"]
     header = f"""[Script Info]
-Title: subtrans
+Title: SubPlayer
 ScriptType: v4.00+
 PlayResX: 1920
 PlayResY: 1080

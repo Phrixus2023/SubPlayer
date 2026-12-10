@@ -20,7 +20,7 @@ import threading
 
 import numpy as np
 
-log = logging.getLogger("subtrans.ocr")
+log = logging.getLogger("subplayer.ocr")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODEL_DIR = os.path.join(ROOT, "models", "ocr")

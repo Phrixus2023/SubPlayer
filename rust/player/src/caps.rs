@@ -94,12 +94,12 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "set_volume",
-        summary: "设置音量（0–130）",
+        summary: "设置音量（0–100）",
         params: &[Param {
             name: "volume",
             ty: "number",
             required: true,
-            desc: "音量大小（0–130）",
+            desc: "音量大小（0–100）",
         }],
         mutating: true,
     },
@@ -531,7 +531,7 @@ pub fn manifest(engine: &str) -> Value {
     let mut v = Value::object();
     v.set("name", Value::from("subplayer"));
     v.set("version", Value::from(env!("CARGO_PKG_VERSION")));
-    v.set("protocol", Value::from("subtrans-control/1"));
+    v.set("protocol", Value::from("subplayer-control/1"));
     v.set("engine", Value::from(engine));
     v.set(
         "commands",
@@ -632,7 +632,7 @@ pub fn run(app: &mut crate::PlayerApp, name: &str, args: &Value) -> Result<Value
                 .player
                 .as_mut()
                 .ok_or_else(|| "播放器还没准备好".to_string())?;
-            p.set_volume(vol.clamp(0.0, 130.0))
+            p.set_volume(vol.clamp(0.0, 100.0))
                 .map_err(|e| format!("设音量失败：{e:#}"))?;
             Ok(ok_value())
         }

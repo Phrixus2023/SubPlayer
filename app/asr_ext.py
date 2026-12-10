@@ -18,7 +18,7 @@ import urllib.error
 import urllib.request
 import wave
 
-log = logging.getLogger("subtrans.asr_ext")
+log = logging.getLogger("subplayer.asr_ext")
 
 
 def _np():

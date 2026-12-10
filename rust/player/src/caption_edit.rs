@@ -26,6 +26,7 @@
 
 #![allow(non_snake_case)]
 
+use crate::win_util::{RECT, POINT};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -139,15 +140,6 @@ pub enum ClickOutcome {
 
 type SharedCommands = Rc<RefCell<Vec<EditorCommand>>>;
 
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct RECT {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-}
-
 /// 「拆分」按钮自己画的缓冲（`BeginPaint` 的输出结构）
 #[repr(C)]
 #[derive(Default)]
@@ -158,12 +150,6 @@ struct PAINTSTRUCT {
     restore: i32,
     inc_update: i32,
     reserved: [u8; 32],
-}
-
-#[repr(C)]
-struct POINT {
-    x: i32,
-    y: i32,
 }
 
 /// GDI 量文字宽度用（`GetTextExtentPoint32W` 的输出）
@@ -261,11 +247,13 @@ extern "system" {
     fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> bool;
     /// 只有测试用来断言「子窗口落在底板里」，正式构建用不到
     #[cfg_attr(not(test), allow(dead_code))]
-    fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> bool;
+    fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> i32;
     fn GetDoubleClickTime() -> u32;
     fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
     fn GetAsyncKeyState(vk: i32) -> i16;
-    fn GetCursorPos(point: *mut POINT) -> bool;
+    // Win32 的 BOOL 是 32 位整型，声明成 Rust 的 bool（1 字节）ABI 不对，
+    // 同一个符号在 win_util.rs 里还得再声明一份——签名不一致会互相打架。
+    fn GetCursorPos(point: *mut POINT) -> i32;
     fn ScreenToClient(hwnd: HWND, point: *mut POINT) -> bool;
     fn ClientToScreen(hwnd: HWND, point: *mut POINT) -> bool;
 }
@@ -347,7 +335,7 @@ fn rgb((r, g, b): (u8, u8, u8)) -> u32 {
 pub fn cursor_screen() -> Option<(i32, i32)> {
     unsafe {
         let mut p = POINT { x: 0, y: 0 };
-        if !GetCursorPos(&mut p) {
+        if GetCursorPos(&mut p) == 0 {
             None
         } else {
             Some((p.x, p.y))
@@ -469,7 +457,9 @@ unsafe fn paint_split_button(hwnd: HWND, hdc: HDC) {
     let old_b = SelectObject(mem, br);
     let pen = CreatePen(0, 1, rgb(BTN_BORDER));
     let old_p = SelectObject(mem, pen);
-    RoundRect(mem, 0, 0, w, h, 8, 8);
+    // 内部圆角取主框架那一档的一半：半径 4（GDI 收的是椭圆宽高，所以给 8）
+    let cr = 8.min(w).min(h);
+    RoundRect(mem, 0, 0, w, h, cr, cr);
     SelectObject(mem, old_p);
     DeleteObject(pen);
     SelectObject(mem, old_b);
@@ -782,7 +772,7 @@ impl CaptionEditor {
         unsafe {
             let instance = GetModuleHandleW(null());
             let brush = CreateSolidBrush(rgb(FIELD_BG));
-            let class = wide("SubtransCaptionInline");
+            let class = wide("SubPlayerCaptionInline");
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: 0,
@@ -851,7 +841,7 @@ impl CaptionEditor {
             }
             // 「拆分」按钮：主窗口的子窗口，自己画（parent 就是主窗口，
             // 所以能摆到底板外面——它不能被底板裁掉）。
-            let btn_class = wide("SubtransSplitBtn");
+            let btn_class = wide("SubPlayerSplitBtn");
             let btn_wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: 0,
@@ -944,7 +934,7 @@ impl CaptionEditor {
                 return;
             }
             let mut point = POINT { x: 0, y: 0 };
-            if !GetCursorPos(&mut point) {
+            if GetCursorPos(&mut point) == 0 {
                 return;
             }
             if !ScreenToClient(self.parent, &mut point) {
@@ -1304,7 +1294,7 @@ mod tests {
             editor.sync(rect, style, "Microsoft YaHei UI", Some((0, &row)), true, true);
 
             let mut pr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-            assert!(GetWindowRect(editor.hwnd, &mut pr));
+            assert_ne!(GetWindowRect(editor.hwnd, &mut pr), 0);
             let w = pr.right - pr.left;
             assert!(
                 w < editor.band.2,

@@ -471,45 +471,13 @@ fn draw_with_layout(
             progress_bar(ui, st, &mut actions);
             ui.add_space(6.0);
             // 播放按钮 + 时间码 + 音量 + 全屏
-            ui.horizontal_centered(|ui| {
-                // 播放/暂停：只画图形（中文系统字体里没有 ▶/⏸ 这些字形，
-                // 塞字符会变成豆腐块，所以三角和双竖线直接画出来）
-                if play_button(ui, st.paused)
-                    .on_hover_text("播放/暂停 (空格)")
-                    .clicked()
-                {
-                    actions.push(UiAction::TogglePlay);
-                }
-
-                // 时间码：当前时间亮、总时长暗，眼睛先抓“播到哪了”。
-                // 直播没有总时长，写 0:00:00 只会让人以为卡住了。
-                if st.live_title.is_some() {
-                    ui.label(RichText::new(crate::i18n::tr("直播中")).size(13.0).color(ACCENT));
-                    if let Some(title) = &st.live_title {
-                        if !title.is_empty() {
-                            ui.label(RichText::new(title).size(11.0).color(TEXT_FAINT));
-                        }
-                    }
-                    // 直播没有进度可拖，这里放个「停止直播」比让人去右键找更直接
-                    if ui.add(theme::ghost_button(crate::i18n::tr("停止直播"))).clicked() {
-                        actions.push(UiAction::LiveStop);
-                    }
-                } else {
-                    ui.label(
-                        RichText::new(crate::hms(st.position))
-                            .monospace()
-                            .size(13.0)
-                            .color(TEXT),
-                    );
-                    ui.label(RichText::new("/").size(12.0).color(TEXT_FAINT));
-                    ui.label(
-                        RichText::new(crate::hms(st.duration))
-                            .monospace()
-                            .size(13.0)
-                            .color(TEXT_FAINT),
-                    );
-                }
-
+            // 播放按钮 + 时间码挪到整条控制栏的**正中**，
+            // 右下角那组（倍速 / 音量 / 静音）仍然靠右。
+            //
+            // 这两拨要挤在同一条横线上，普通布局办不到：
+            // 先放谁，另一个就被顶到边上。所以中间组改成浮层画——
+            // 横向位置由整条栏算出来，不受右侧组宽度影响。
+            ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     // 设置齿轮已经搬到画面左上角的悬浮按钮（settings_float），
                     // 控制栏不再放它，右下角保持「静音 / 倍速 / 音量 / 全屏」的原样。
@@ -551,7 +519,7 @@ fn draw_with_layout(
                         );
                     }
                     ui.add_space(4.0);
-                    // 音量条：自绘细轨 + 圆点手柄，右侧 100% 处有刻度（再往右是增益）。
+                    // 音量条：自绘细轨 + 圆点手柄，量程 0–100。
                     // 不用 egui::Slider：它的厚轨道和大圆点在这条栏里太抢眼。
                     if let Some(v) = volume_slider(ui, st.volume, st.muted) {
                         actions.push(UiAction::SetVolume(v));
@@ -565,6 +533,18 @@ fn draw_with_layout(
                     }
                 });
             });
+
+            // 正中：播放 / 暂停 + 时间码。
+            //
+            // 用浮层（Area）而不是布局：它不占控制栏的布局空间。
+            // 锚点是窗口底边正中，Area 的矩形由内容决定，
+            // 所以内容天然以锚点为中心——窗口多宽它都在正中。
+            egui::Area::new(egui::Id::unique("controls_center_cluster"))
+                .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -8.0))
+                .order(egui::Order::Middle)
+                .show(ui.ctx(), |ui| {
+                    center_cluster(ui, st, &mut actions);
+                });
         });
 
     // ---- 右侧把手：上半展开播放列表，下半展开字幕表 ----
@@ -669,7 +649,7 @@ fn draw_with_layout(
 
     // ---- 识图在跑：底栏上方挂一枚小胶囊，免得看起来像按钮没反应 ----
     if st.ocr_busy {
-        egui::Area::new(egui::Id::new("ocr_busy_pill"))
+        egui::Area::new(egui::Id::unique("ocr_busy_pill"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -76.0))
             .show(ui.ctx(), |ui| {
@@ -751,8 +731,11 @@ fn central_stage(ui: &mut egui::Ui, st: &UiState) -> egui::Rect {
     video_rect_points
 }
 
-/// 音量条：自绘——3px 细轨、圆点手柄（悬停/拖动时放大并标出百分比）、
-/// 100% 处一道刻度提醒「再往右是增益」。比 egui::Slider 矮、窄、安静。
+/// 音量条：自绘——3px 细轨、圆点手柄（悬停/拖动时放大并标出百分比）。
+/// 比 egui::Slider 矮、窄、安静。
+///
+/// 量程 0–100：以前做到 130，右端多出来的那截是「数字增益」——
+/// 系统音量早就 100 了，再往上只会让人以为音量没调上去，白占地方。
 fn volume_slider(ui: &mut egui::Ui, vol: f64, muted: bool) -> Option<f64> {
     let w = 96.0;
     let (rect, resp) = ui.allocate_exact_size(
@@ -762,26 +745,14 @@ fn volume_slider(ui: &mut egui::Ui, vol: f64, muted: bool) -> Option<f64> {
     let p = ui.painter();
     let hot = resp.hovered() || resp.dragged();
     let rail = egui::Rect::from_center_size(rect.center(), egui::vec2(w, 3.0));
-    let round = CornerRadius::same(1);
+    let round = CornerRadius::same(theme::R_TINY);
     p.rect_filled(
         rail,
         round,
         if hot { theme::SURFACE_HI } else { BORDER },
     );
-    let frac = (vol / 130.0) as f32;
+    let frac = (vol / 100.0) as f32;
     let hx = rail.left() + rail.width() * frac;
-    // 100% 之后的 30 是数字增益：右侧底轨压暗一档。
-    // 不用刻度线——线正好会被手柄盖住，颜色分界反而一直看得见
-    let x100 = rail.left() + rail.width() * (100.0 / 130.0);
-    p.rect_filled(
-        egui::Rect::from_min_max(egui::pos2(x100, rail.top()), rail.right_bottom()),
-        round,
-        if hot {
-            theme::SURFACE
-        } else {
-            Color32::from_rgb(32, 37, 45)
-        },
-    );
     if frac > 0.0 {
         p.rect_filled(
             egui::Rect::from_min_max(rail.left_top(), egui::pos2(hx, rail.bottom())),
@@ -808,10 +779,10 @@ fn volume_slider(ui: &mut egui::Ui, vol: f64, muted: bool) -> Option<f64> {
     if resp.clicked() || resp.dragged() {
         if let Some(ip) = resp.interact_pointer_pos() {
             let f = ((ip.x - rail.left()) / rail.width()).clamp(0.0, 1.0);
-            out = Some((f as f64 * 130.0).round());
+            out = Some((f as f64 * 100.0).round());
         }
     }
-    resp.on_hover_text("音量（右端超过 100% 是增益）");
+    resp.on_hover_text("音量（0–100）");
     out
 }
 
@@ -844,7 +815,7 @@ fn speaker_button(ui: &mut egui::Ui, muted: bool, volume: f64) -> egui::Response
             egui::pos2(c.x - 9.0, c.y - 2.6),
             egui::pos2(c.x - 5.2, c.y + 2.6),
         ),
-        CornerRadius::same(1),
+        CornerRadius::same(theme::R_TINY),
         fg,
     );
     p.add(egui::Shape::convex_polygon(
@@ -896,6 +867,54 @@ fn speaker_button(ui: &mut egui::Ui, muted: bool, volume: f64) -> egui::Response
     resp
 }
 
+/// 控制栏正中那一组：播放 / 暂停 + 时间码。
+///
+/// 以前这一组在左下角，右下角是音量那一堆。现在整组挪到控制栏正中，
+/// 用浮层画（见 draw 里的 Area），所以单独抽成一个函数。
+fn center_cluster(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>) {
+    // 横着排：播放键在左，时间码在右。
+    // 竖排的话整组会撑到进度条上面去。
+    ui.horizontal(|ui| {
+        // 播放/暂停：只画图形（中文系统字体里没有 ▶/⏸ 这些字形，
+        // 塞字符会变成豆腐块，所以三角和双竖线直接画出来）
+        if play_button(ui, st.paused)
+            .on_hover_text("播放/暂停 (空格)")
+            .clicked()
+        {
+            actions.push(UiAction::TogglePlay);
+        }
+
+        // 时间码：当前时间亮、总时长暗，眼睛先抓“播到哪了”。
+        // 直播没有总时长，写 0:00:00 只会让人以为卡住了。
+        if st.live_title.is_some() {
+            ui.label(RichText::new(crate::i18n::tr("直播中")).size(13.0).color(ACCENT));
+            if let Some(title) = &st.live_title {
+                if !title.is_empty() {
+                    ui.label(RichText::new(title).size(11.0).color(TEXT_FAINT));
+                }
+            }
+            // 直播没有进度可拖，这里放个「停止直播」比让人去右键找更直接
+            if ui.add(theme::ghost_button(crate::i18n::tr("停止直播"))).clicked() {
+                actions.push(UiAction::LiveStop);
+            }
+        } else {
+            ui.label(
+                RichText::new(crate::hms(st.position))
+                    .monospace()
+                    .size(13.0)
+                    .color(TEXT),
+            );
+            ui.label(RichText::new("/").size(12.0).color(TEXT_FAINT));
+            ui.label(
+                RichText::new(crate::hms(st.duration))
+                    .monospace()
+                    .size(13.0)
+                    .color(TEXT_FAINT),
+            );
+        }
+    });
+}
+
 /// 控制栏的播放 / 暂停：强调色圆角块 + 白色图形，不带文字。
 ///
 /// 为什么画而不是写字符：中文系统字体的回退链里没有 `▶`/`⏸`，
@@ -943,7 +962,7 @@ fn play_button(ui: &mut egui::Ui, paused: bool) -> egui::Response {
                     egui::pos2(c.x + dx - 1.5, c.y - 6.5),
                     egui::pos2(c.x + dx + 1.5, c.y + 6.5),
                 ),
-                CornerRadius::same(1),
+                CornerRadius::same(theme::R_TINY),
                 fg,
             );
         }
@@ -1243,7 +1262,7 @@ fn tiny_button(text: impl Into<String>) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.into()).size(10.5).color(TEXT_DIM))
         .fill(Color32::TRANSPARENT)
         .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(4))
+        .corner_radius(CornerRadius::same(theme::R_CTRL))
         .min_size(egui::vec2(0.0, 18.0))
 }
 
@@ -1279,7 +1298,7 @@ fn sidebar_tab(ui: &mut egui::Ui, label: &str, count: usize, on: bool) -> egui::
                     egui::pos2(rect.center().x, rect.bottom() - 1.0),
                     egui::vec2(w, 2.0),
                 ),
-                CornerRadius::same(1),
+                CornerRadius::same(theme::R_TINY),
                 if on { ACCENT } else { ACCENT.gamma_multiply(0.45) },
             );
         }
@@ -1461,10 +1480,10 @@ fn media_list(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>, audi
                                 egui::Sense::hover(),
                             );
                             let painter = ui.painter();
-                            painter.rect_filled(rect, CornerRadius::same(1), BG);
+                            painter.rect_filled(rect, CornerRadius::same(theme::R_TINY), BG);
                             let mut fill = rect;
                             fill.set_width(rect.width() * t.progress.clamp(0.0, 1.0));
-                            painter.rect_filled(fill, CornerRadius::same(1), ACCENT);
+                            painter.rect_filled(fill, CornerRadius::same(theme::R_TINY), ACCENT);
                         }
                     }
                     ui.add_space(2.0);
@@ -1957,10 +1976,10 @@ fn progress_bar(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>) {
         );
         let rail = egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), 6.0));
         let painter = ui.painter();
-        painter.rect_filled(rail, CornerRadius::same(3), theme::RAIL);
+        painter.rect_filled(rail, CornerRadius::same(theme::R_TINY), theme::RAIL);
         painter.rect_filled(
             egui::Rect::from_min_size(rail.left_top(), egui::vec2(56.0, rail.height())),
-            CornerRadius::same(3),
+            CornerRadius::same(theme::R_TINY),
             ACCENT_DEEP,
         );
         return;
@@ -2010,7 +2029,7 @@ fn progress_bar(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>) {
     } else {
         egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), rail_h))
     };
-    let round = CornerRadius::same((rail_h / 2.0) as u8);
+    let round = CornerRadius::same(theme::R_TINY);
     let painter = ui.painter().clone();
 
     // 时间轴底色用近乎纯黑的 BG：波形要在它上面才看得清，
@@ -2180,7 +2199,7 @@ fn progress_bar(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>) {
         if !timeline {
             painter.rect_filled(
                 block,
-                CornerRadius::same(1),
+                CornerRadius::same(theme::R_TINY),
                 if past { theme::TICK } else { theme::RAIL_LIGHT },
             );
             continue;
@@ -2255,7 +2274,7 @@ fn progress_bar(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>) {
                         egui::pos2(gx, block.center().y),
                         egui::vec2(3.0, block.height() - 10.0),
                     );
-                    painter.rect_filled(grip, CornerRadius::same(1), Color32::WHITE.gamma_multiply(0.6));
+                    painter.rect_filled(grip, CornerRadius::same(theme::R_TINY), Color32::WHITE.gamma_multiply(0.6));
                 }
             }
         }
@@ -2683,7 +2702,7 @@ fn ocr_pick_modal(ui: &mut egui::Ui, lines: &[(String, f32)], actions: &mut Vec<
     let screen = ui.ctx().content_rect();
     let scrim = ui.interact(
         screen,
-        egui::Id::new("ocr_pick_scrim"),
+        egui::Id::unique("ocr_pick_scrim"),
         egui::Sense::click(),
     );
     ui.painter()
@@ -2787,7 +2806,7 @@ fn transcribe_modal(
     let screen = ui.ctx().content_rect();
     let scrim = ui.interact(
         screen,
-        egui::Id::new("transcribe_scrim_hit"),
+        egui::Id::unique("transcribe_scrim_hit"),
         egui::Sense::click(),
     );
     ui.painter()
@@ -2820,7 +2839,7 @@ fn transcribe_modal(
     // 卡片本身也要吃掉点击，别让点在表单上的手势穿到遮罩上去关框
     ui.interact(
         card,
-        egui::Id::new("transcribe_card_hit"),
+        egui::Id::unique("transcribe_card_hit"),
         egui::Sense::click(),
     );
     let inner = card.shrink(16.0);
@@ -3735,7 +3754,7 @@ fn time_handle(
         TEXT_DIM
     };
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(3), bg);
+    p.rect_filled(rect, CornerRadius::same(theme::R_TINY), bg);
     p.text(
         rect.center(),
         egui::Align2::CENTER_CENTER,

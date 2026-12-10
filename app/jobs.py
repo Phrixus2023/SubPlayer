@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 
 from .errors import JobCancelled
 
-log = logging.getLogger("subtrans.jobs")
+log = logging.getLogger("subplayer.jobs")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK_DIR = os.path.join(ROOT, "work")

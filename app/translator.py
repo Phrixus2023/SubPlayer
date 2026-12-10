@@ -18,7 +18,7 @@ import urllib.request
 
 from .errors import JobCancelled
 
-log = logging.getLogger("subtrans.mt")
+log = logging.getLogger("subplayer.mt")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LLAMA_BIN = os.path.join(ROOT, "vendor", "llama", "llama-server.exe")
