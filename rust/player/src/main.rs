@@ -2152,8 +2152,13 @@ impl PlayerApp {
     /// 播放列表与字幕表在右侧互斥：右侧一次只容一栏宽度。
     fn set_playlist_visible(&mut self, on: bool) {
         self.show_playlist = on;
-        if on && self.edit_mode == SubtitleEditMode::Table {
-            self.set_edit_mode(SubtitleEditMode::Off);
+        if on {
+            // 面板一打开就要最新的一份任务状态：卡片上的「已完成 / 已保存」
+            // 只能是刚问过后端的，不能是几分钟前的快照。
+            self.jobs.request_refresh(&self.backend, true);
+            if self.edit_mode == SubtitleEditMode::Table {
+                self.set_edit_mode(SubtitleEditMode::Off);
+            }
         }
     }
 
@@ -2313,18 +2318,15 @@ impl PlayerApp {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| job.saved_path.clone());
         let created = job.created_label();
-        let meta = format!(
-            "{} · {} {} · {}{}",
-            job.id,
-            job.segments,
-            crate::i18n::tr("句"),
-            crate::hms(job.duration),
-            if created.is_empty() {
-                String::new()
-            } else {
-                format!(" · {created}")
-            },
-        );
+        // 卡面第二行只放用户看得懂的东西：句数、时长、建任务的时间。
+        // 任务 id 是排查用的，占着宽度反倒把「40 句」挤没了。
+        let mut meta = format!("{} {}", job.segments, crate::i18n::tr("句"));
+        if job.duration > 0.5 {
+            meta.push_str(&format!(" · {}", crate::hms(job.duration)));
+        }
+        if !created.is_empty() {
+            meta.push_str(&format!(" · {created}"));
+        }
         Some(ui_types::PlaylistTask {
             job_id: job.id.clone(),
             status: job.status.clone(),
@@ -5432,6 +5434,10 @@ impl PlayerApp {
                             _ => SubtitleEditMode::Table,
                         }
                     };
+                    // 走统一入口：右栏「一次只容一栏」的互斥在这里面。
+                    // 以前是直接改字段，从播放列表右键「转录」把任务表载进来之后，
+                    // 播放列表还开着，两栏就并排挤在一起了。
+                    self.set_edit_mode(mode);
                     self.caption_editing = false;
                 }
                 Err(e) => {
@@ -7785,7 +7791,14 @@ impl ApplicationHandler for PlayerApp {
         self.poll_exports();
         self.poll_job_mutations();
         self.poll_jobs();
-        if self.jobs.status.languages.is_empty() {
+        // 卡片上的任务状态、阶段、进度全来自这份列表，它不刷新卡片就是死的：
+        // 只看「语言还没拿到」时拉一次，等于启动那一刻的快照定终身——
+        // 转录跑完、字幕存好，卡片还停在旧状态（或者干脆一片空白）。
+        // 现在只要有人可能在看就周期性拉（request_refresh 自带 3 秒节流）。
+        let watching = self.show_playlist
+            || self.jobs.creating
+            || self.jobs.jobs.iter().any(|j| j.is_running());
+        if self.jobs.status.languages.is_empty() || watching {
             // 语言清单只有 /api/status 有：字幕表和转录表单都要用，
             // 拿不到就退回内置的几种语言。
             self.jobs.request_refresh(&self.backend, false);

@@ -1343,9 +1343,18 @@ fn media_list(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>, audi
             // Sense::click 占位，否则会比内部按钮后注册、把左键全抢走。
             let mut card_rect = egui::Rect::NOTHING;
             let mut card_top = 0.0f32;
-            egui::Frame::new()
-                .fill(if *is_cur { ROW_CUR } else { SURFACE })
-                .stroke(Stroke::new(1.0, if *is_cur { ACCENT } else { BORDER }))
+            let card_frame = egui::Frame::new()
+                .fill(if *is_cur {
+                    ROW_CUR
+                } else if st.playlist_drag == Some(i) {
+                    // 被拎起来的那张：底色提一档，光靠一圈描边不够显眼
+                    SURFACE_HI
+                } else {
+                    SURFACE
+                })
+                // 当前播放那张：只靠底色（ROW_CUR）和标题的强调色区分。
+                // 原来还套一圈蓝色描边，三种提示叠在一张卡上，看着太吵。
+                .stroke(Stroke::new(1.0, BORDER))
                 .corner_radius(CornerRadius::same(theme::R_CTRL))
                 .inner_margin(egui::Margin::symmetric(6, 4))
                 .show(ui, |ui| {
@@ -1398,9 +1407,27 @@ fn media_list(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>, audi
                             });
                         }
                     });
-                    // 第二行：字幕 / 阶段 / 错误 / 已保存 / 元信息压成一条，
-                    // 用 · 分隔、超宽截断；悬停能看全文。
+                    // 第二行：这一条最关键的信息压成一条，用 · 分隔、超宽截断，
+                    // 悬停能看全文。顺序按「丢了最可惜」排：先阶段/错误，
+                    // 再句数时长、成品文件名，最后才是字幕（标题里已有片名）。
                     let mut parts: Vec<(String, Color32)> = Vec::new();
+                    if let Some(t) = task {
+                        if t.active && !t.stage.is_empty() {
+                            parts.push((t.stage.clone(), TEXT_FAINT));
+                        }
+                        if !t.error.is_empty() {
+                            parts.push((t.error.clone(), DANGER));
+                        }
+                        if !t.meta.is_empty() {
+                            parts.push((t.meta.clone(), TEXT_FAINT));
+                        }
+                        if !t.saved_name.is_empty() {
+                            parts.push((
+                                format!("{}：{}", crate::i18n::tr("已保存"), t.saved_name),
+                                OK,
+                            ));
+                        }
+                    }
                     if let Some(sub) = st.playlist_subs.get(i).and_then(|s| s.as_ref()) {
                         let subname = std::path::Path::new(sub)
                             .file_name()
@@ -1411,24 +1438,6 @@ fn media_list(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>, audi
                             format!("{}：{subname}", crate::i18n::tr("字幕")),
                             TEXT_FAINT,
                         ));
-                    }
-                    // 任务状态也进这一条：阶段 / 错误 / 已保存 / 元信息
-                    if let Some(t) = task {
-                        if t.active && !t.stage.is_empty() {
-                            parts.push((t.stage.clone(), TEXT_FAINT));
-                        }
-                        if !t.error.is_empty() {
-                            parts.push((t.error.clone(), DANGER));
-                        }
-                        if !t.saved_name.is_empty() {
-                            parts.push((
-                                format!("{}：{}", crate::i18n::tr("已保存"), t.saved_name),
-                                OK,
-                            ));
-                        }
-                        if !t.meta.is_empty() {
-                            parts.push((t.meta.clone(), TEXT_FAINT));
-                        }
                     }
                     if !parts.is_empty() {
                         // 一条多色文本：错误红、成品绿、其余灰；超宽截断
@@ -1528,10 +1537,13 @@ fn media_list(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>, audi
                     );
                     rects.push((i, card_rect));
                 });
+            // 描边画在整张卡的外框上（和 Frame 自己那条描边同一条线）。
+            // 画在内容矩形上会变成内外两圈，拖动时尤其明显。
+            let card_outer = card_frame.response.rect;
             // 正在被拖着的那张卡：描一圈强调色，说明「就是它」
             if st.playlist_drag == Some(i) {
                 ui.painter().rect_stroke(
-                    card_rect,
+                    card_outer,
                     CornerRadius::same(theme::R_CTRL),
                     Stroke::new(1.0, ACCENT),
                     egui::StrokeKind::Inside,
@@ -4285,6 +4297,7 @@ mod tests {
             always_on_top: false,
             playlist_tab: 0,
             live_entries: Vec::new(),
+            live_current: None,
             show_playlist: false,
             playlist: Vec::new(),
             playlist_subs: Vec::new(),
