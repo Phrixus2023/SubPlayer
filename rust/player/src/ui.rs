@@ -2029,7 +2029,7 @@ fn progress_bar(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>) {
 
     let timeline = st.edit_mode == SubtitleEditMode::Timeline;
     // 方案 2：16px 刻度带 + 一整条块轨，块能拖
-    let row_h = if timeline { TIMELINE_ROW_H } else { 20.0 };
+    let row_h = if timeline { TIMELINE_ROW_H } else { PROGRESS_ROW_H };
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), row_h),
         egui::Sense::click_and_drag(),
@@ -2077,6 +2077,16 @@ fn progress_bar(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>) {
     // 时间轴底色用近乎纯黑的 BG：波形要在它上面才看得清，
     // 普通进度条仍用亮一点的 RAIL（细条上不需要层次）。
     painter.rect_filled(rail, round, if timeline { theme::BG } else { theme::RAIL });
+    if timeline {
+        // 轨道一圈 1px 内描边：块轨和刻度带、底边之间有个明确的边界，
+        // 不然近黑底色直接融进底栏，看着像「块浮在空气里」。
+        painter.rect_stroke(
+            rail,
+            round,
+            Stroke::new(1.0, theme::BORDER),
+            egui::StrokeKind::Inside,
+        );
+    }
 
     // ---- 波形：直接铺在时间轴轨上当背景 ----
     // 数据是后端算的峰值（每 20ms 一个 min/max，见 app/waveform.py），
@@ -2088,12 +2098,15 @@ fn progress_bar(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>) {
         if let Some(w) = &st.waveform {
             if !w.is_empty() {
                 let wave = egui::Rect::from_min_max(
-                    egui::pos2(rail.left(), rail.top() + 2.0),
-                    egui::pos2(rail.right(), rail.bottom() - 2.0),
+                    egui::pos2(rail.left(), rail.top() + 3.0),
+                    egui::pos2(rail.right(), rail.bottom() - 3.0),
                 );
                 let wpx = wave.width().max(1.0) as usize;
                 let half = (wave.height() * 0.5 - 1.0).max(1.0);
                 let mid = wave.center().y;
+                // 波形压暗一档：它是背景参照，不该和字幕块抢视线。
+                // 块里的原文小字也要压在它上面看得清。
+                let wave_col = theme::WAVE.gamma_multiply(0.5);
                 for i in 0..wpx {
                     let t0 = view_start + i as f64 / wpx as f64 * view_span;
                     let t1 = view_start + (i + 1) as f64 / wpx as f64 * view_span;
@@ -2146,8 +2159,9 @@ fn progress_bar(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>) {
         );
     }
 
-    // 放大之后才画刻度：全片时所有标签会糊成一条黑
-    if timeline && view_span < dur * 0.999 {
+    // 时间轴模式下刻度带常驻：步长按「相邻标签至少隔 78px」挑，
+    // 全片视图也不会糊成一条；不给刻度的话块轨上没有任何时间参照。
+    if timeline {
         paint_time_ticks(&painter, rect, rail, view_start, view_span, x_of);
     }
 
@@ -2216,6 +2230,8 @@ fn progress_bar(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>) {
     } else {
         st.timeline_cue
     };
+    // 悬停信息牌的内容（块中心 x + 文案）。循环里只记，循环后统一画在最上层。
+    let mut hover_chip: Option<(f32, String)> = None;
     for (i, (start, end)) in st.cue_spans.iter().enumerate() {
         let x0 = x_of(*start);
         let x1 = x_of(*end);
@@ -2564,7 +2580,10 @@ fn cue_drag_id(ui: &egui::Ui) -> egui::Id {
     ui.make_persistent_id("timeline_cue_drag")
 }
 
-/// 时间轴刻度：按可见宽度挑步长（1s→1h），保证两个标签之间至少 ~78px。
+/// 时间轴刻度带：主刻度（带时间标签）+ 次刻度（每格五等分）+ 底部分隔线。
+///
+/// 步长按「相邻标签至少隔 78px」挑（1s→1h），全片视图和放大后是同一套规则，
+/// 不会因为放大突然多出一堆标签；次刻度只在够稀（≥6px）时才画。
 fn paint_time_ticks(
     painter: &egui::Painter,
     band: egui::Rect,
@@ -2585,20 +2604,49 @@ fn paint_time_ticks(
         }
     }
     let mut t = (view_start / step).ceil() * step;
+    // 刻度带和块轨之间的分隔线：两块明暗不同，再给一条线才像「刻度在上、轨道在下」
+    painter.line_segment(
+        [
+            egui::pos2(band.left(), rail.top() - 0.5),
+            egui::pos2(band.right(), rail.top() - 0.5),
+        ],
+        Stroke::new(1.0, theme::BORDER),
+    );
+    // 次刻度：每格五等分。落在主刻度位置上的不画，免得叠成一根粗线。
+    let minor = step / 5.0;
+    if minor / view_span * width >= 6.0 {
+        let mut tm = (view_start / minor).ceil() * minor;
+        while tm <= view_start + view_span {
+            if tm >= 0.0 {
+                let k = tm / step;
+                if (k - k.round()).abs() > 1e-6 {
+                    let x = x_of(tm);
+                    painter.line_segment(
+                        [
+                            egui::pos2(x, rail.top() - 4.0),
+                            egui::pos2(x, rail.top() - 1.0),
+                        ],
+                        Stroke::new(1.0, theme::BORDER),
+                    );
+                }
+            }
+            tm += minor;
+        }
+    }
     while t <= view_start + view_span {
         if t >= 0.0 {
             let x = x_of(t);
             // 只画在顶部刻度带里：整条竖线会穿过字幕块，拖动时看着很乱
             painter.line_segment(
                 [egui::pos2(x, band.top()), egui::pos2(x, rail.top())],
-                Stroke::new(1.0, theme::BORDER),
+                Stroke::new(1.0, theme::TICK),
             );
             painter.text(
                 egui::pos2(x + 3.0, band.top() + 1.0),
                 egui::Align2::LEFT_TOP,
                 clock(t),
                 egui::FontId::proportional(10.0),
-                TEXT_FAINT,
+                theme::TEXT_DIM,
             );
         }
         t += step;
@@ -4244,6 +4292,7 @@ mod tests {
             playlist_drag: None,
             transcribe_open: false,
             cue_spans: Vec::new(),
+            cue_texts: Vec::new(),
             timeline_view: (0.0, 0.0),
             waveform: None,
             toast: None,

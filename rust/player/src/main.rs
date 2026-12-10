@@ -6357,6 +6357,12 @@ impl PlayerApp {
                 .collect(),
         };
 
+        // 原文跟着区间一起给界面：时间轴上的块够宽就直接把句子画在块里。
+        let cue_texts: Vec<String> = match self.table.as_ref() {
+            Some(t) => t.rows.iter().map(|r| r.text.clone()).collect(),
+            None => self.subtitles.cues.iter().map(|c| c.text.clone()).collect(),
+        };
+
         // ---- render API 模式：先把画面画进纹理，再让 egui 贴上去 ----
         // 顺序很重要：egui 采样的是纹理，纹理里得已经有画面。
         let video_img = self.prepare_video();
@@ -6466,6 +6472,7 @@ impl PlayerApp {
             // 转录设置框：右键「转录」/设置菜单入口都会置 show_new，UI 据此画模态
             transcribe_open: self.jobs.show_new,
             cue_spans,
+            cue_texts,
             timeline_view: (self.timeline_view_start, self.timeline_view_span),
             waveform: self.waveform.clone(),
             toast,

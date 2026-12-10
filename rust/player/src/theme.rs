@@ -51,6 +51,8 @@ pub const ROW_HIT: Color32 = Color32::from_rgb(26, 32, 41);
 pub const ROW_HIT_CUR: Color32 = Color32::from_rgb(34, 48, 63);
 /// 斑马纹（偶数行），比透明只深一点点
 pub const ROW_ZEBRA: Color32 = Color32::from_rgb(26, 30, 36);
+/// 行悬停底色：比斑马纹亮一档、比控件底色暗一档，鼠标落在哪一行一眼看得出
+pub const ROW_HOVER: Color32 = Color32::from_rgb(31, 36, 44);
 /// 进度条轨道
 pub const RAIL: Color32 = Color32::from_rgb(38, 43, 52);
 /// 进度条上的字幕刻度
