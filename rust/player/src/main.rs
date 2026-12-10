@@ -980,6 +980,8 @@ struct PlayerApp {
     media_loaded: bool,
     /// 正在看的抖音直播（None = 普通媒体）
     live: Option<live::Resolved>,
+    /// 正在看的那场直播在列表里的地址（直播列表高亮那一行用）；没在看直播是 None
+    live_url: Option<String>,
     /// 「添加直播」弹窗开着吗（弹窗本体在 live_add.rs，是独立原生窗口）
     live_open: bool,
     /// 最近一次提交的地址（开始观看成功后用它进直播列表）
@@ -2376,6 +2378,7 @@ impl PlayerApp {
         self.clear_workbench_binding();
         // 打开本地文件就等于离开直播：直播态不清掉，进度条会一直写「直播中」
         self.live = None;
+        self.live_url = None;
         // 直接打开的文件不再由列表当前项代表；play_index 成功后会重新设置。
         self.playlist.clear_current();
         // FileLoaded 可能晚于切换才到，先作废旧任务的待挂载字幕。
@@ -3612,6 +3615,12 @@ impl PlayerApp {
         };
         let name = r.label();
         self.live = Some(r);
+        // 直播列表里高亮「正在看的这一场」用；和 live_list.add 用的是同一个地址
+        self.live_url = if addr.is_empty() {
+            None
+        } else {
+            Some(addr.clone())
+        };
         if !addr.is_empty() {
             self.live_list.add(&addr, &name);
             // 看过的这一场立刻探一次，列表上的状态点不用等满 30 秒
@@ -3628,6 +3637,7 @@ impl PlayerApp {
         if self.live.take().is_none() {
             return;
         }
+        self.live_url = None;
         if let Some(p) = self.player.as_mut() {
             let _ = p.stop();
         }
@@ -8659,6 +8669,7 @@ fn run() -> Result<()> {
         plan_fallback: String::new(),
         media_loaded: false,
         live: None,
+        live_url: None,
         live_open: false,
         live_input: String::new(),
         live_busy: false,
@@ -8888,6 +8899,7 @@ impl PlayerApp {
             plan_fallback: String::new(),
             media_loaded: false,
             live: None,
+            live_url: None,
             live_open: false,
             live_input: String::new(),
             live_busy: false,

@@ -583,7 +583,7 @@ fn draw_with_layout(
                         (1, "直播", st.live_entries.len()),
                         (2, "音频", audio_n),
                     ] {
-                        if sidebar_tab(ui, label, count, tab == i).clicked() && tab != i {
+                        if sidebar_tab(ui, label, count, tab == i, 11.5).clicked() && tab != i {
                             actions.push(UiAction::SetPlaylistTab(i));
                         }
                     }
@@ -1644,12 +1644,68 @@ fn live_list(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>) {
                 continue;
             }
             let hovered = resp.hovered();
+            // 正在看的那一场：和播放列表卡同一套语言（底色提一档 + 强调色描边 + 强调色名字）
+            let is_cur = st.live_current.as_deref() == Some(e.url.as_str());
+
+            // 右侧小字：录制中优先（红），否则只是「自动」开着（灰）
+            let (tag, tag_color) = if e.recording {
+                ("录制中", DANGER)
+            } else if e.auto_record {
+                ("自动", TEXT_DIM)
+            } else {
+                ("", TEXT_FAINT)
+            };
+
+            // 名字优先；没解析到名字就显示地址（去掉协议头，省地方）
+            let shown = if e.name.is_empty() {
+                e.url
+                    .trim_start_matches("https://")
+                    .trim_start_matches("http://")
+                    .to_string()
+            } else {
+                e.name.clone()
+            };
+            let name_color = if is_cur { ACCENT } else { TEXT };
+
+            // 量字要 &mut fonts，先量完再拿画笔（painter() 是借用 ui 的）
+            let tag_galley = (!tag.is_empty()).then(|| {
+                ui.fonts_mut(|f| {
+                    f.layout_no_wrap(tag.to_string(), FontId::proportional(10.5), tag_color)
+                })
+            });
+            let tag_w = tag_galley.as_ref().map(|g| g.size().x).unwrap_or(0.0);
+            // 名字超宽就截断带省略号（原来用裁剪矩形硬切，会在字中间切一刀）；
+            // 右边只在真有标签时让位，没标签就写满，不白留一截。
+            let name_w = (rect.width()
+                - 20.0
+                - 8.0
+                - if tag_w > 0.0 { tag_w + 6.0 } else { 0.0 })
+            .max(40.0);
+            let mut job =
+                egui::text::LayoutJob::simple_singleline(shown, FontId::proportional(11.5), name_color);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(name_w);
+            let name_galley = ui.fonts_mut(|f| f.layout_job(job));
+
             let p = ui.painter();
             p.rect_filled(
                 rect,
                 CornerRadius::same(theme::R_CTRL),
-                if hovered { ROW_HIT } else { SURFACE },
+                if is_cur {
+                    ROW_CUR
+                } else if hovered {
+                    ROW_HOVER
+                } else {
+                    SURFACE
+                },
             );
+            if is_cur {
+                p.rect_stroke(
+                    rect,
+                    CornerRadius::same(theme::R_CTRL),
+                    Stroke::new(1.0, ACCENT),
+                    egui::StrokeKind::Inside,
+                );
+            }
 
             // 状态点：绿=在播、灰=明确没在播/还没探过、黄=探不通（网络/解析失败）。
             // 注意「没在播」后端也会带一句原因，那是正常状态，不能画成黄。
@@ -1665,51 +1721,37 @@ fn live_list(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>) {
                 dot,
             );
 
-            // 名字优先；没解析到名字就显示地址（去掉协议头，省地方）
-            let shown = if e.name.is_empty() {
-                e.url
-                    .trim_start_matches("https://")
-                    .trim_start_matches("http://")
-                    .to_string()
-            } else {
-                e.name.clone()
-            };
-            // 名字可能很长（房间标题），裁到右侧标签之前，别糊到「自动」上面
-            let text_clip = egui::Rect::from_min_max(
-                egui::pos2(rect.left() + 20.0, rect.top()),
-                egui::pos2(rect.right() - 40.0, rect.bottom()),
+            p.galley(
+                egui::pos2(
+                    rect.left() + 20.0,
+                    rect.center().y - name_galley.size().y * 0.5,
+                ),
+                name_galley,
+                name_color,
             );
-            p.with_clip_rect(text_clip).text(
-                egui::pos2(rect.left() + 20.0, rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                &shown,
-                FontId::proportional(11.5),
-                TEXT,
-            );
-
-            // 右侧小字：录制中优先（红），否则只是「自动」开着（灰）
-            let (tag, color) = if e.recording {
-                ("录制中", DANGER)
-            } else if e.auto_record {
-                ("自动", TEXT_DIM)
-            } else {
-                ("", TEXT_FAINT)
-            };
-            if !tag.is_empty() {
-                p.text(
-                    egui::pos2(rect.right() - 8.0, rect.center().y),
-                    egui::Align2::RIGHT_CENTER,
-                    tag,
-                    FontId::proportional(10.5),
-                    color,
+            if let Some(g) = tag_galley {
+                p.galley(
+                    egui::pos2(
+                        rect.right() - 8.0 - tag_w,
+                        rect.center().y - g.size().y * 0.5,
+                    ),
+                    g,
+                    tag_color,
                 );
             }
 
-            let resp = if e.note.is_empty() {
-                resp.on_hover_text(e.url.as_str())
-            } else {
-                resp.on_hover_text(format!("{}\n{}", e.url, e.note))
-            };
+            // 悬停给全名 + 地址 + 备注：卡面上的名字会被截断，只给地址不够
+            let mut tip = String::new();
+            if !e.name.is_empty() {
+                tip.push_str(&e.name);
+                tip.push('\n');
+            }
+            tip.push_str(&e.url);
+            if !e.note.is_empty() {
+                tip.push('\n');
+                tip.push_str(&e.note);
+            }
+            let resp = resp.on_hover_text(tip);
             if resp.clicked() {
                 actions.push(UiAction::PlayLive(e.url.clone()));
             }

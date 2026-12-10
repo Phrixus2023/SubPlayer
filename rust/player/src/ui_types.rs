@@ -105,6 +105,8 @@ pub struct UiState {
     /// 直播列表：地址 + 名字 + 开播状态 + 自动录制开关
     /// （持久化在 session_dir() 下的 live.txt，跟只存本次运行的 live_history 不同）
     pub live_entries: Vec<crate::live_list::LiveEntry>,
+    /// 正在看的那场直播在列表里的地址（直播列表高亮那一行用）；没在看直播是 None
+    pub live_current: Option<String>,
     /// 播放列表：文件名 + 是否当前
     pub playlist: Vec<(String, bool)>,
     /// 播放列表每一项的字幕文件名
