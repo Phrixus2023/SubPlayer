@@ -661,6 +661,16 @@ struct LocalTranslateResult {
     result: Result<Vec<String>, String>,
 }
 
+/// 画面文字那一条的译文：`index` 是 `ocr_notes` 里的下标，`expect` 是送去翻译时
+/// 那一条的原文。回来时只补还空着的译文；`expect` 对不上（那条已经被改过、
+/// 删过，或换了一份字幕）就丢——旧译文套上去比不翻更糟。
+struct OcrTranslateResult {
+    generation: u64,
+    index: usize,
+    expect: String,
+    result: Result<String, String>,
+}
+
 /// 后台启动本机后端的结果。上次任务是否存在也在后台探测，避免阻塞首窗。
 struct BackendStartup {
     owned: Option<backend::OwnedBackend>,
@@ -673,6 +683,24 @@ struct BackendStartup {
 }
 
 /// 整个应用状态
+/// 画面文字图层显示什么：这条翻了就是译文，没翻先显示认出来的原文。
+fn note_shown(n: &ocr::Note) -> &str {
+    if n.translation.trim().is_empty() {
+        n.text.as_str()
+    } else {
+        n.translation.as_str()
+    }
+}
+
+/// 两个路径是不是同一个文件：先按规范化后的真路径比；目标还没落盘（另存为
+/// 刚选好的名字）就按原样忽略大小写比。
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
+    }
+}
+
 /// 画面文字在 mpv OSD 里的固定图层 id（只我们一家用这个 id）
 const OCR_OSD_ID: i64 = 1;
 
@@ -817,13 +845,21 @@ struct PlayerApp {
     ocr_pick: Option<Vec<ocr::OcrLine>>,
     /// 上一帧截图的像素尺寸（识别框折算画面位置用）
     ocr_frame_size: (u32, u32),
+    /// 画面文字的译文回填：认出来的原文只是中间产物，要的是译文，
+    /// 所以记进画面文字轨之后顺手送一次翻译，回来按下标 + 原文校验后写进这条。
+    ocr_translate_tx: mpsc::Sender<OcrTranslateResult>,
+    ocr_translate_rx: mpsc::Receiver<OcrTranslateResult>,
     /// 画面文字层：OCR 认出的字按自己的时间窗和位置挂在画面上，
-    /// 与对白字幕完全分开（不进 ASS、不占对白轨）。
+    /// 与对白字幕完全分开（不进 ASS、不占对白轨、不写对白表）。
     ocr_notes: Vec<ocr::Note>,
     /// 上面那份记录的落盘文件（跟字幕文件同名 `.ocr.tsv`）
     ocr_notes_file: Option<std::path::PathBuf>,
     ocr_notes_dirty: bool,
     ocr_notes_at: Option<std::time::Instant>,
+    /// 换字幕/换任务时 +1：还在路上的译文按它作废（那份画面文字已经换了）
+    ocr_notes_generation: u64,
+    /// 字幕表抽屉当前看的是「画面文字」轨（true）还是对白表（false）
+    notes_tab: bool,
     /// 画面文字叠层：mpv OSD 的固定 id + 上一次内容的签名 + 现在是否挂着
     ocr_osd_sig: u64,
     ocr_osd_live: bool,
@@ -1271,8 +1307,8 @@ impl PlayerApp {
             self.toast("先打开一个视频");
             return;
         };
-        if !self.table.as_ref().map(|t| t.editable()).unwrap_or(false) {
-            self.toast("识图结果要落成一句字幕：先打开一份字幕，或右键视频转录一份");
+        if !self.table.as_ref().map(|t| t.editable()).unwrap_or(false) && self.subtitle.is_none() {
+            self.toast("先打开一份字幕：画面文字要跟着字幕文件落盘");
             return;
         }
         let at = p.position();
@@ -1293,6 +1329,8 @@ impl PlayerApp {
 
     /// 每帧收一次识图结果。后台线程同一时刻只飞一个，这里不会堆积。
     fn tick_ocr(&mut self) {
+        // 画面文字那一条的译文也是后台回来的，顺手一起收
+        self.poll_note_translate();
         // 画面文字的拖动是每帧更新的，停手半秒再落盘，别把磁盘拖着走
         if self.ocr_notes_dirty
             && self
@@ -1327,15 +1365,139 @@ impl PlayerApp {
         }
     }
 
-    /// 识别框（帧内像素）→ 视频区内的比例位置。没有框就落在画面偏下居中。
+    /// 把一句画面文字送一次翻译（走 `/api/translate`，和本地字幕翻译同一个口），
+    /// 回来写进 `ocr_notes[index]` 的译文。
+    ///
+    /// 后台线程跑：本地模型翻一句要一两秒，不能卡住画面。
+    fn spawn_note_translate(&mut self, index: usize, src: String) {
+        if src.trim().is_empty() {
+            return;
+        }
+        if cfg!(test) {
+            // 测试里不真去连后端：译文由测试自己往通道里塞，结果才可预期
+            return;
+        }
+        let lang = self
+            .table
+            .as_ref()
+            .map(|t| t.target_lang.clone())
+            .unwrap_or_else(|| "zh".to_string());
+        let ep = self.backend.clone();
+        let tx = self.ocr_translate_tx.clone();
+        let generation = self.ocr_notes_generation;
+        std::thread::spawn(move || {
+            let mut body = json::Value::object();
+            body.set("lines", json::Value::Arr(vec![json::Value::from(src.clone())]));
+            body.set("target_lang", json::Value::from(lang));
+            let result = translate_local_text(&ep, &body.to_json())
+                .map(|mut v| v.pop().unwrap_or_default());
+            let _ = tx.send(OcrTranslateResult { generation, index, expect: src, result });
+        });
+    }
+
+    /// 一次把这轨里还没译文的条目翻完。
+    ///
+    /// 顺序发，不并发：本地模型一次只吃得下一个请求，抢并发只会互相拖慢；
+    /// 每条回来都走 `poll_note_translate` 那套「只在还空着时写入」的判定。
+    fn spawn_notes_translate_all(&mut self) {
+        let todo: Vec<(usize, String)> = self
+            .ocr_notes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.translation.trim().is_empty() && !n.text.trim().is_empty())
+            .map(|(i, n)| (i, n.text.clone()))
+            .collect();
+        if todo.is_empty() {
+            self.toast("画面文字的译文本就齐了");
+            return;
+        }
+        if cfg!(test) {
+            // 测试里不真去连后端
+            return;
+        }
+        let lang = self
+            .table
+            .as_ref()
+            .map(|t| t.target_lang.clone())
+            .unwrap_or_else(|| "zh".to_string());
+        let ep = self.backend.clone();
+        let tx = self.ocr_translate_tx.clone();
+        let generation = self.ocr_notes_generation;
+        self.toast(format!("正在翻 {} 条画面文字…", todo.len()));
+        std::thread::spawn(move || {
+            for (index, src) in todo {
+                let mut body = json::Value::object();
+                body.set("lines", json::Value::Arr(vec![json::Value::from(src.clone())]));
+                body.set("target_lang", json::Value::from(lang.clone()));
+                let result = translate_local_text(&ep, &body.to_json())
+                    .map(|mut v| v.pop().unwrap_or_default());
+                let _ = tx.send(OcrTranslateResult { generation, index, expect: src, result });
+            }
+        });
+    }
+
+    /// 收画面文字的译文：只补还空着的那一条；那条被改过/删过/换过字幕就丢弃。
+    fn poll_note_translate(&mut self) {
+        while let Ok(r) = self.ocr_translate_rx.try_recv() {
+            if r.generation != self.ocr_notes_generation {
+                continue;
+            }
+            match r.result {
+                Ok(t) => {
+                    let t = t.trim().to_string();
+                    if t.is_empty() {
+                        self.toast("译文是空的，没写进去");
+                        continue;
+                    }
+                    let wrote = self.ocr_notes.get_mut(r.index).map(|n| {
+                        let ok = n.text == r.expect && n.translation.trim().is_empty();
+                        if ok {
+                            n.translation = t.clone();
+                        }
+                        ok
+                    });
+                    match wrote {
+                        Some(true) => {
+                            self.ocr_notes_dirty = true;
+                            self.ocr_notes_at = Some(std::time::Instant::now());
+                            self.toast(format!("译文补上了：{t}"));
+                        }
+                        Some(false) => self.toast("那条已经被改过，译文没写进去"),
+                        None => {}
+                    }
+                }
+                Err(e) => {
+                    eprintln!("画面文字译文失败：{e}");
+                    self.toast(format!("译文没拿到：{e}"));
+                }
+            }
+        }
+    }
+
+    /// 识别框（帧内像素）→ 视频区内的比例位置。没有框就落在画面中部偏下。
+    ///
+    /// 画面文字和对白是两轨，各画各的：认出来的字要是正好落在底部对白带上，
+    /// 图层就压在对白字幕上（原文被盖住，看着像被替换了）。所以新记一条时默认
+    /// 把位置抬到对白带上方——只管新记的，手动拖到哪儿是用户的事，不再干预。
     fn ocr_note_pos(&self, box_xy: Option<(f32, f32, f32, f32)>) -> (f32, f32) {
+        /// 框中心低于这个比例就算落在对白带里
+        const BOTTOM: f32 = 0.78;
+        /// 对白带上方那条线：落在带里的字抬到这儿
+        const ABOVE: f32 = 0.70;
+        /// 框中心离左右边缘至少这么远才算对白带（招牌、角标常贴边，不抬）
+        const SIDE: f32 = 0.18;
         let (w, h) = self.ocr_frame_size;
-        match box_xy {
+        let (x, y) = match box_xy {
             Some((x0, y0, x1, y1)) if w > 0 && h > 0 => (
                 (((x0 + x1) / 2.0) / w as f32).clamp(0.05, 0.95),
                 (((y0 + y1) / 2.0) / h as f32).clamp(0.05, 0.95),
             ),
-            _ => (0.5, 0.86),
+            _ => (0.5, ABOVE),
+        };
+        if y >= BOTTOM && (SIDE..=1.0 - SIDE).contains(&x) {
+            (x, ABOVE)
+        } else {
+            (x, y)
         }
     }
 
@@ -1363,6 +1525,8 @@ impl PlayerApp {
         self.ocr_notes_file = key;
         self.ocr_notes_dirty = false;
         self.ocr_notes_at = None;
+        // 换了一份画面文字，还在路上那些译文就对不上号了
+        self.ocr_notes_generation = self.ocr_notes_generation.wrapping_add(1);
     }
 
     fn save_ocr_notes(&mut self) {
@@ -1493,8 +1657,13 @@ impl PlayerApp {
             }
             let cx = n.x * res.0 as f32;
             let cy = n.y * res.1 as f32;
+            // 认出来的原文只是中间产物：这条翻了就在原位显示译文
+            let shown = note_shown(n);
+            // 译文和原文长短不一，命中框跟着字数伸缩，不然拖不到字的边上
+            let stretch = (shown.chars().count() as f32 / n.text.chars().count().max(1) as f32)
+                .clamp(0.6, 2.5);
             if self.ocr_hover == Some(i) || self.ocr_drag == Some(i) {
-                let bw = (n.w * res.0 as f32).max(24.0);
+                let bw = (n.w * res.0 as f32 * stretch).max(24.0);
                 let bh = (n.h * res.1 as f32).max(18.0);
                 let (x0, y0) = (cx - bw * 0.5, cy - bh * 0.5);
                 // 注意：mpv 的 ass-events 是「一行只有 Text 部分」，
@@ -1525,76 +1694,54 @@ impl PlayerApp {
         }
     }
 
-    /// 把识别出来的文字单独加成一个字幕块（原来那句一个字都不改）。
+    /// 把识别出来的文字记进「画面文字」轨——独立一轨，对白表一个字都不碰。
     ///
-    /// `box_xy` 是这一行在原画面里的像素框：识别结果顺手在画面上按原位挂一份
-    /// 「画面文字」，它走自己的图层，不进对白字幕、也不受双语顺序影响。
+    /// `box_xy` 是这一行在原画面里的像素框：图层按原位挂，落在底部对白带上的
+    /// 抬到对白带上方（见 `ocr_note_pos`）。时间窗优先跟着盖住播放头的那句对白
+    /// 走——画面上那行字停多久，这条就该显示多久；没有对白就按 2 秒兜底。
     ///
-    /// 以前是「覆盖播放头所在那一句」：识图取的是画面招牌，落在对白中间，
-    /// 一按就把原对白顶掉了。现在改成新开一块，时间允许与对白重叠——两块
-    /// 各自显示，原文留着。
+    /// 认出来的原文只是中间产物：记下来就顺手送一次翻译，回来写进这条的译文，
+    /// 图层优先显示译文。
     fn insert_ocr_line(&mut self, text: &str, box_xy: Option<(f32, f32, f32, f32)>) {
         const DUR: f64 = 2.0;
-        let at = self.ocr_at;
-        let mut msg;
-        let mut inserted = false;
-        // 画面上那一份的时间窗：默认新块长度
-        let mut span = (at, at + DUR);
-        // 本地 ASS 是按源行号回写的，新块进不了文件（保存时跳过），
-        // 画面上的字只能靠「画面文字」图层显示；任务表则会走后端字幕，
-        // 再加一份图层就重复了。
-        let mut note_layer = false;
-        if let Some(t) = self.table.as_mut() {
-            if !t.editable() {
-                msg = "这张表正在跑任务，暂时不能编辑".to_string();
-            } else if let Some(row) = t.insert_ocr_block(at, DUR) {
-                if let Some(r) = t.rows.get_mut(row) {
-                    r.text = text.to_string();
-                    span = (r.start, r.end);
-                }
-                // insert_ocr_block 已经记过一次编辑；改文本要再记一次，
-                // 否则撤销栈里那一步还是空句
-                t.note_edit();
-                t.sel = Some(row);
-                t.scroll_to = Some(row);
-                inserted = true;
-                note_layer = t.local && !t.local_source_lines.is_empty();
-                msg = format!("已单独加了一个字幕块：{text}（原来那句没动）");
-            } else {
-                msg = "这里加不进新块（字幕表不可编辑）".to_string();
-            }
-        } else {
-            msg = "还没有字幕表".to_string();
+        let text = text.trim();
+        if text.is_empty() {
+            return;
         }
-        if inserted {
-            // 插完直接切到列表视图，让人看得见刚加的这一句
-            self.edit_mode = SubtitleEditMode::Table;
-            self.ocr_pick = None;
-            if note_layer {
-                // 只有本地 ASS 需要这份图层（新块进不了文件）。任务表的
-                // 新块会照常生成字幕，再叠一份字就是同一句显示两遍。
-                let (x, y) = self.ocr_note_pos(box_xy);
-                let (fw, fh) = self.ocr_frame_size;
-                let (w, h) = match box_xy {
-                    Some((x0, y0, x1, y1)) if fw > 0 && fh > 0 => (
-                        ((x1 - x0).abs() / fw as f32).clamp(0.02, 1.0),
-                        ((y1 - y0).abs() / fh as f32).clamp(0.02, 1.0),
-                    ),
-                    _ => (0.22, 0.09),
-                };
-                self.ocr_notes.push(ocr::Note {
-                    start: span.0,
-                    end: span.1.max(span.0 + 0.2),
-                    text: text.to_string(),
-                    x,
-                    y,
-                    w,
-                    h,
-                });
-                self.ocr_notes_dirty = true;
-                self.ocr_notes_at = Some(std::time::Instant::now());
-                msg.push_str(" · 画面上也摆好了位置（可拖动）");
-            }
+        let at = self.ocr_at;
+        let span = self
+            .table
+            .as_ref()
+            .and_then(|t| t.row_covering(at).and_then(|i| t.rows.get(i)))
+            .map(|r| (r.start, r.end))
+            .unwrap_or((at, at + DUR));
+        let (x, y) = self.ocr_note_pos(box_xy);
+        let (fw, fh) = self.ocr_frame_size;
+        let (w, h) = match box_xy {
+            Some((x0, y0, x1, y1)) if fw > 0 && fh > 0 => (
+                ((x1 - x0).abs() / fw as f32).clamp(0.02, 1.0),
+                ((y1 - y0).abs() / fh as f32).clamp(0.02, 1.0),
+            ),
+            _ => (0.22, 0.09),
+        };
+        let index = self.ocr_notes.len();
+        self.ocr_notes.push(ocr::Note {
+            start: span.0,
+            end: span.1.max(span.0 + 0.2),
+            text: text.to_string(),
+            translation: String::new(),
+            x,
+            y,
+            w,
+            h,
+        });
+        self.ocr_notes_dirty = true;
+        self.ocr_notes_at = Some(std::time::Instant::now());
+        self.ocr_pick = None;
+        self.spawn_note_translate(index, text.to_string());
+        let mut msg = format!("已记进「画面文字」轨 · 正在翻译：{text}");
+        if self.ocr_notes_file.is_none() {
+            msg.push_str("（没有字幕文件，这份关掉就不留了）");
         }
         self.toast(msg);
     }
@@ -5749,9 +5896,36 @@ impl PlayerApp {
             }
             self.prefs.set("save_fmt", file_fmt);
             self.prefs.save();
-            match self.table.as_ref().map(|t| t.export_to(&path)) {
-                Some(Ok(())) => {
-                    self.toast(format!("已导出到 {}", path.display()));
+            // 画面文字轨并进导出的同一个文件。导出的要是当前这份字幕本身就不并：
+            // mpv 正渲染着它，播放器里再叠一层会同一句显示两遍。
+            let same_as_loaded = self
+                .table
+                .as_ref()
+                .and_then(|t| t.local_path.as_ref())
+                .map(|p| same_path(p, &path))
+                .unwrap_or(false);
+            let notes: &[ocr::Note] = if same_as_loaded { &[] } else { &self.ocr_notes };
+            match self.table.as_ref().map(|t| t.export_to(&path, notes)) {
+                Some(Ok(wrote)) => {
+                    let total = self.ocr_notes.len();
+                    let mut msg = format!("已导出到 {}", path.display());
+                    if total > 0 {
+                        if same_as_loaded {
+                            msg.push_str(" · 导出的就是当前字幕文件，画面文字轨没并进去（会显示两遍）");
+                        } else if wrote == 0 && !matches!(file_fmt, "ass" | "ssa") {
+                            msg.push_str(&format!(
+                                " · {file_fmt} 带不了位置，画面文字轨 {total} 条没写进去"
+                            ));
+                        } else if wrote < total {
+                            msg.push_str(&format!(
+                                " · 画面文字轨并进去 {wrote} 条（{} 条还没译文）",
+                                total - wrote
+                            ));
+                        } else {
+                            msg.push_str(&format!(" · 画面文字轨 {wrote} 条并进同一个文件"));
+                        }
+                    }
+                    self.toast(msg);
                 }
                 Some(Err(e)) => self.toast(format!("导出失败：{e}")),
                 None => {}
@@ -5785,6 +5959,8 @@ impl PlayerApp {
     fn spawn_export(&mut self, job_id: String, kind: String, fmt: String, path: PathBuf) {
         let ep = self.backend.clone();
         let tx = self.export_tx.clone();
+        // 画面文字轨跟着一起走：后端只管对白，这一轨由播放器并进同一个文件
+        let notes = self.ocr_notes.clone();
         let req = {
             let mut v = json::Value::object();
             v.set("kind", json::Value::from(kind));
@@ -5803,6 +5979,17 @@ impl PlayerApp {
                     if let Err(e) = std::fs::write(&path, &resp.body) {
                         Err(format!("写入 {} 失败：{e}", path.display()))
                     } else {
+                        // 只有 ASS 带得了位置；SRT/VTT 这一轨写不进去
+                        let ext = path
+                            .extension()
+                            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                            .unwrap_or_default();
+                        if matches!(ext.as_str(), "ass" | "ssa") {
+                            if let Ok(text) = std::fs::read_to_string(&path) {
+                                let (out, _) = table::merge_notes_into_ass(&text, &notes);
+                                let _ = std::fs::write(&path, out);
+                            }
+                        }
                         Ok(path)
                     }
                 }
@@ -6332,12 +6519,19 @@ impl PlayerApp {
                 self.current_caption(position)
             },
             live_title: self.live.as_ref().map(|l| l.label()),
+            live_current: self.live_url.clone(),
             ocr_busy: self.ocr_in_flight,
             ocr_lines: self
                 .ocr_pick
                 .as_ref()
                 .map(|lines| lines.iter().map(|l| (l.text.clone(), l.score)).collect()),
-            // 画面文字：只挑此刻在时间窗里的那几条（最多 4 条，画面别糊满）
+            // 画面文字轨：整轨交给界面（时间窗 / 原文 / 译文），它自己挑要不要显示
+            ocr_notes: self
+                .ocr_notes
+                .iter()
+                .map(|n| (n.start, n.end, n.text.clone(), n.translation.clone()))
+                .collect(),
+            notes_tab: self.notes_tab,
         };
 
         // 画 UI，拿到交互动作和视频区矩形
@@ -6622,7 +6816,7 @@ impl PlayerApp {
                         .and_then(|lines| lines.get(i))
                         .map(|l| (l.text.clone(), l.box_xy));
                     match pick {
-                        // 位置带着走：画面文字就贴回它原来在画面上的那块地方
+                        // 位置带着走：这条记进画面文字轨，贴回它原来那块地方
                         Some((t, xy)) => self.insert_ocr_line(&t, xy),
                         None => self.ocr_pick = None,
                     }
@@ -6646,6 +6840,56 @@ impl PlayerApp {
                         self.toast("已删掉这条画面文字");
                     }
                 }
+                // 画面文字轨：改译文（表里直接编辑）、跳过去看一眼
+                UiAction::OcrNoteTranslation { index, text } => {
+                    if let Some(n) = self.ocr_notes.get_mut(index) {
+                        if n.translation != text {
+                            n.translation = text;
+                            self.ocr_notes_dirty = true;
+                            self.ocr_notes_at = Some(std::time::Instant::now());
+                        }
+                    }
+                }
+                // 改原文：画面上显示的是译文，但翻译和导出都用原文，
+                // OCR 认错的字得能改回来（译文不动，别把人工改的译文冲掉）
+                UiAction::OcrNoteSource { index, text } => {
+                    if let Some(n) = self.ocr_notes.get_mut(index) {
+                        if n.text != text {
+                            n.text = text;
+                            self.ocr_notes_dirty = true;
+                            self.ocr_notes_at = Some(std::time::Instant::now());
+                        }
+                    }
+                }
+                UiAction::TranslateOcrNotes => self.spawn_notes_translate_all(),
+                UiAction::OcrNoteSeek(index) => {
+                    if let Some(n) = self.ocr_notes.get(index) {
+                        let target = n.start.max(0.0);
+                        self.seek_to(target, false, false);
+                    }
+                }
+                UiAction::OcrNoteSeekEnd(index) => {
+                    if let Some(n) = self.ocr_notes.get(index) {
+                        // 直接跳到 end 会正好看到这条消失，提前 0.3 秒
+                        let target = (n.end - 0.3).max(n.start).max(0.0);
+                        self.seek_to(target, false, false);
+                    }
+                }
+                // 拖时间把手：改这一条的起止。夹在 start < end（至少留 0.2 秒），
+                // 起点不早于 0；改完和拖动位置一样走防抖落盘。
+                UiAction::OcrNoteTime { index, start, end } => {
+                    if let Some(n) = self.ocr_notes.get_mut(index) {
+                        let s = start.max(0.0);
+                        let e = end.max(s + 0.2);
+                        if (n.start - s).abs() > 1e-9 || (n.end - e).abs() > 1e-9 {
+                            n.start = s;
+                            n.end = e;
+                            self.ocr_notes_dirty = true;
+                            self.ocr_notes_at = Some(std::time::Instant::now());
+                        }
+                    }
+                }
+                UiAction::ToggleNotesTab => self.notes_tab = !self.notes_tab,
                 UiAction::SetEditMode(mode) => self.set_edit_mode(mode),
                 UiAction::SetSubVisible(on) => {
                     // 总开关：只碰 mpv 的 sub-visibility。字幕表、编辑、导出都不动。
@@ -8334,10 +8578,14 @@ fn run() -> Result<()> {
         ocr_at: 0.0,
         ocr_pick: None,
         ocr_frame_size: (0, 0),
+        ocr_translate_tx,
+        ocr_translate_rx,
         ocr_notes: Vec::new(),
         ocr_notes_file: None,
         ocr_notes_dirty: false,
         ocr_notes_at: None,
+        ocr_notes_generation: 0,
+        notes_tab: false,
         ocr_osd_sig: 0,
         ocr_osd_live: false,
         ocr_drag: None,
@@ -8559,10 +8807,14 @@ impl PlayerApp {
             ocr_at: 0.0,
             ocr_pick: None,
             ocr_frame_size: (0, 0),
+            ocr_translate_tx,
+            ocr_translate_rx,
             ocr_notes: Vec::new(),
             ocr_notes_file: None,
             ocr_notes_dirty: false,
             ocr_notes_at: None,
+            ocr_notes_generation: 0,
+            notes_tab: false,
             ocr_osd_sig: 0,
             ocr_osd_live: false,
             ocr_drag: None,
@@ -8699,38 +8951,139 @@ mod tests {
         assert_eq!(model_hint("打开任务失败：任务不存在"), "打开任务失败：任务不存在");
     }
 
-    /// 画面识图的结果单独开一块：播放头所在那一句的原文和译文都不许动。
+    /// 画面识图的结果只进「画面文字」轨：对白表一个字都不动——不新开块、
+    /// 不改原文、不改译文、也不把表标脏。时间窗跟着盖住播放头的那句对白走。
     #[test]
-    fn ocr_line_goes_into_a_new_block_without_touching_original() {
+    fn ocr_line_goes_into_its_own_track_without_touching_dialogue() {
         let mut app = PlayerApp::test_app();
         app.table = Some(test_table("j"));
         app.ocr_at = 1.5;
         app.insert_ocr_line("画面上的字", None);
         let t = app.table.as_ref().unwrap();
-        assert_eq!(t.rows.len(), 2, "原文之外要单独多一块");
-        assert_eq!(t.rows[0].text, "表里的原文", "原句不能被覆盖");
-        assert_eq!(t.rows[0].translation, "表里的译文");
-        assert_eq!(t.rows[1].text, "画面上的字");
-        assert!((t.rows[1].start - 1.5).abs() < 1e-6);
-        assert!(t.rows[1].end > t.rows[1].start);
-        assert!(t.dirty);
-        assert_eq!(t.sel, Some(1));
-        // 任务表走后端字幕，不再叠「画面文字」图层（否则同一句显示两遍）
-        assert!(app.ocr_notes.is_empty());
+        assert_eq!(t.rows.len(), 1, "对白表不该多出块");
+        assert_eq!(t.rows[0].text, "表里的原文", "原文不能被覆盖");
+        assert_eq!(t.rows[0].translation, "表里的译文", "译文也不能被覆盖");
+        assert!(!t.dirty, "对白表不该被标脏");
+        assert_eq!(app.ocr_notes.len(), 1, "要记进画面文字轨");
+        let n = &app.ocr_notes[0];
+        assert_eq!(n.text, "画面上的字");
+        assert!(n.translation.is_empty(), "译文要等后台回来");
+        // 盖住播放头的那句是 1.0~2.0：画面上那行字停多久，这条就显示多久
+        assert!((n.start - 1.0).abs() < 1e-6);
+        assert!((n.end - 2.0).abs() < 1e-6);
+        assert!(app.ocr_notes_dirty);
     }
 
-    /// 播放头落在空档里（没有句子盖住）时，同样新开一块，起点在播放位置。
+    /// 播放头落在对白空档里（没有句子盖住）：没有句子可跟，按 2 秒兜底。
     #[test]
-    fn ocr_line_creates_a_cue_in_a_gap() {
+    fn ocr_note_in_a_gap_gets_a_two_second_window() {
         let mut app = PlayerApp::test_app();
         app.table = Some(test_table("j"));
         app.ocr_at = 5.0;
         app.insert_ocr_line("补一句", None);
-        let t = app.table.as_ref().unwrap();
-        assert_eq!(t.rows.len(), 2);
-        assert_eq!(t.rows[1].text, "补一句");
-        assert!((t.rows[1].start - 5.0).abs() < 1e-6);
-        assert!(t.dirty);
+        assert_eq!(app.ocr_notes.len(), 1);
+        let n = &app.ocr_notes[0];
+        assert!((n.start - 5.0).abs() < 1e-6);
+        assert!((n.end - 7.0).abs() < 1e-6);
+    }
+
+    /// 认出来的字落在底部对白带里：新记的这条要抬到对白带上方——不然图层会压在
+    /// 对白字幕上，看着像把原文替换了。画面中间的招牌、贴边的角标原位不动。
+    #[test]
+    fn ocr_note_position_avoids_the_dialogue_band() {
+        let mut app = PlayerApp::test_app();
+        app.table = Some(test_table("j"));
+        app.ocr_frame_size = (1920, 1080);
+        // 底部居中：落在对白带里 → 抬到对白带上方
+        assert_eq!(app.ocr_note_pos(Some((700.0, 900.0, 1200.0, 960.0))).1, 0.70);
+        // 画面中间：原位不动
+        assert!((app.ocr_note_pos(Some((700.0, 300.0, 1200.0, 360.0))).1 - 0.3056).abs() < 1e-3);
+        // 贴边的角标：不算对白带，原位不动
+        assert!(app.ocr_note_pos(Some((10.0, 1000.0, 200.0, 1040.0))).1 > 0.9);
+        // 没有识别框：默认落在对白带上方
+        assert_eq!(app.ocr_note_pos(None).1, 0.70);
+    }
+
+    /// 画面文字的译文回来：写进那一条；那条被改过、或换了一份字幕，就不写。
+    #[test]
+    fn ocr_translation_lands_in_the_note() {
+        let mut app = PlayerApp::test_app();
+        app.table = Some(test_table("j"));
+        app.ocr_at = 1.5;
+        app.insert_ocr_line("画面上的字", None);
+        app.ocr_translate_tx
+            .send(OcrTranslateResult {
+                generation: app.ocr_notes_generation,
+                index: 0,
+                expect: "画面上的字".into(),
+                result: Ok("  译出来的字  ".into()),
+            })
+            .unwrap();
+        app.poll_note_translate();
+        assert_eq!(app.ocr_notes[0].translation, "译出来的字");
+
+        // 原文被改过：旧译文不套上去
+        app.ocr_notes[0].text = "已经改过了".into();
+        app.ocr_translate_tx
+            .send(OcrTranslateResult {
+                generation: app.ocr_notes_generation,
+                index: 0,
+                expect: "画面上的字".into(),
+                result: Ok("旧译文".into()),
+            })
+            .unwrap();
+        app.poll_note_translate();
+        assert_eq!(app.ocr_notes[0].translation, "译出来的字");
+
+        // 换了一份字幕（generation 对不上）：还在路上的译文直接作废
+        app.ocr_translate_tx
+            .send(OcrTranslateResult {
+                generation: app.ocr_notes_generation + 1,
+                index: 0,
+                expect: "已经改过了".into(),
+                result: Ok("别的字幕的译文".into()),
+            })
+            .unwrap();
+        app.poll_note_translate();
+        assert_eq!(app.ocr_notes[0].translation, "译出来的字");
+    }
+
+    /// 画面文字图层：这条翻了显示译文，没翻显示认出来的原文。
+    #[test]
+    fn ocr_note_shows_translation_when_there_is_one() {
+        let mut n = ocr::Note {
+            start: 1.0,
+            end: 3.0,
+            text: "画面上的字".into(),
+            translation: String::new(),
+            x: 0.5,
+            y: 0.5,
+            w: 0.2,
+            h: 0.1,
+        };
+        assert_eq!(note_shown(&n), "画面上的字");
+        n.translation = "翻译好的字".into();
+        assert_eq!(note_shown(&n), "翻译好的字");
+        n.translation = "   ".into();
+        assert_eq!(note_shown(&n), "画面上的字", "空译文当没翻");
+    }
+
+    /// 字幕表和播放列表在右侧互斥：不管从哪个入口进字幕表，播放列表都得让开。
+    ///
+    /// 这条守的是「任务表载入后自动进字幕表」那条路——它以前直接改 edit_mode 字段，
+    /// 从播放列表右键「转录」回来时两栏会并排；现在统一走 set_edit_mode。
+    #[test]
+    fn table_mode_closes_the_playlist_drawer() {
+        let mut app = PlayerApp::test_app();
+        app.table = Some(test_table("job-1"));
+        app.show_playlist = true;
+        app.set_edit_mode(SubtitleEditMode::Table);
+        assert!(!app.show_playlist, "进字幕表时播放列表必须收起");
+        assert_eq!(app.edit_mode, SubtitleEditMode::Table);
+        // 反过来：退出字幕表不该顺手把播放列表也关了
+        app.show_playlist = true;
+        app.set_edit_mode(SubtitleEditMode::Off);
+        assert!(app.show_playlist, "退出字幕表不该关掉播放列表");
     }
 
     fn test_table(job_id: &str) -> table::SegTable {

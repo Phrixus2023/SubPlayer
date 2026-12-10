@@ -34,15 +34,19 @@ pub struct OcrHit {
 
 pub type OcrResult = Result<OcrHit, String>;
 
-/// 一条「画面文字」记录：OCR 认出来的字，按自己的时间窗和位置挂在画面上。
+/// 一条「画面文字」记录：OCR 认出来的字，**独立成一轨**——不进对白字幕、
+/// 不写进 ASS、不占对白轨，也不受「显示哪种语言」影响。
 ///
-/// 它不进对白字幕：不写进 ASS、不占对白轨，也不受「显示哪种语言」影响。
-/// 位置存的是视频区内的比例（0~1，按文字块中心算），窗口大小变了也照样贴得住。
+/// 认出来的原文只是中间产物，要的是译文：`translation` 回来之后图层优先显示
+/// 译文，没翻之前先显示原文。位置存的是视频区内的比例（0~1，按文字块中心算），
+/// 窗口大小变了也照样贴得住。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Note {
     pub start: f64,
     pub end: f64,
     pub text: String,
+    /// 这一条的译文（自动翻译回来写这里；空着就还没有）
+    pub translation: String,
     /// 文字块中心（视频区内比例）
     pub x: f32,
     pub y: f32,
@@ -89,7 +93,11 @@ pub fn save_notes(path: &Path, notes: &[Note]) -> Result<(), String> {
     for n in notes {
         // TSV：一行一条，文本里的制表符/换行换成空格
         let text: String = n.text.replace(['\t', '\n', '\r'], " ");
-        out.push_str(&format!("{:.3}\t{:.3}\t{:.4}\t{:.4}\t{}\t{:.4}\t{:.4}\n", n.start, n.end, n.x, n.y, text, n.w, n.h));
+        let translation: String = n.translation.replace(['\t', '\n', '\r'], " ");
+        out.push_str(&format!(
+            "{:.3}\t{:.3}\t{:.4}\t{:.4}\t{}\t{:.4}\t{:.4}\t{}\n",
+            n.start, n.end, n.x, n.y, text, n.w, n.h, translation
+        ));
     }
     std::fs::write(path, out).map_err(|e| format!("画面文字保存失败：{e}"))
 }

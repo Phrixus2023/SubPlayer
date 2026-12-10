@@ -170,6 +170,12 @@ pub struct UiState {
     pub ocr_busy: bool,
     /// 识图认出的多行文本（文本, 置信度），等着用户点一行
     pub ocr_lines: Option<Vec<(String, f32)>>,
+    /// 「画面文字」轨的全部记录：(起, 止, 认出的原文, 译文)
+    ///
+    /// 独立一轨，不进对白表：字幕表抽屉里有个切换能单独看它、改译文、删条。
+    pub ocr_notes: Vec<(f64, f64, String, String)>,
+    /// 字幕表抽屉当前看的是「画面文字」轨（true）还是对白表（false）
+    pub notes_tab: bool,
 }
 
 /// UI 上要响应的事件
@@ -315,8 +321,21 @@ pub enum UiAction {
     #[allow(dead_code)]
     OcrNotePlace,
     /// 右键删掉这一条画面文字
-    #[allow(dead_code)]
     OcrNoteRemove(usize),
+    /// 表里改了某一条画面文字的译文
+    OcrNoteTranslation { index: usize, text: String },
+    /// 表里改了某一条画面文字的原文（OCR 认错时改）
+    OcrNoteSource { index: usize, text: String },
+    /// 一次把这轨里还没译文的条目翻完
+    TranslateOcrNotes,
+    /// 表里点某一条画面文字的时间：跳过去看一眼
+    OcrNoteSeek(usize),
+    /// 点结尾那把手的「跳到结尾」（落在 end 上看不到这条，所以提前一点）
+    OcrNoteSeekEnd(usize),
+    /// 拖把手改这一条的起止时间（秒）
+    OcrNoteTime { index: usize, start: f64, end: f64 },
+    /// 字幕表抽屉在「对白表 / 画面文字轨」之间切换
+    ToggleNotesTab,
     /// 停止直播，回到「没有媒体」的状态
     LiveStop,
 }

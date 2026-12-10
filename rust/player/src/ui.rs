@@ -2574,16 +2574,30 @@ fn clock(t: f64) -> String {
     }
 }
 
+/// 秒 → 带百分秒的标签：校对字幕要对到小数位，`clock` 的 mm:ss 不够用
+fn clock_precise(t: f64) -> String {
+    // 先整体换算成百分秒再拆分，避免 1.999 秒被四舍五入成「1 秒 + 100 厘」
+    let total = (t.max(0.0) * 100.0).round() as u64;
+    let (secs, cs) = (total / 100, total % 100);
+    let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}.{cs:02}")
+    } else {
+        format!("{m}:{s:02}.{cs:02}")
+    }
+}
+
 /// 字幕样式面板：一行四个滑杆 + 恢复默认。
 ///
 /// 只负责「拖」：拖动时把整份样式交给 main，落盘由 main 防抖处理
 /// （每拖一格发一次请求会把后端刷爆）。
 /// 右侧字幕边栏。返回面板矩形，便于无窗口测试验证最大化/还原时的宽度稳定性。
+///
+/// 抽屉里可能是两张表：默认是对白表，切到「画面文字」轨时整块换成那一轨的列表。
 fn subtitle_sidebar(
     ui: &mut egui::Ui,
+    st: &UiState,
     tbl: &mut SegTable,
-    languages: &[(String, String)],
-    mode: SubtitleEditMode,
     actions: &mut Vec<UiAction>,
 ) -> egui::Rect {
     let panel = egui::Panel::right("segtbl")
@@ -2694,9 +2708,10 @@ fn side_grip(ui: &mut egui::Ui, on: bool, hint: &str, h: f32) -> egui::Response 
     resp.on_hover_text(hint)
 }
 
-/// 识图结果选择框：认出多行时列出来，点哪行就把哪行插到当前时间点。
+/// 识图结果选择框：认出多行时列出来，点哪行就用哪行。
 ///
-/// 只有一行时不弹这个框——main 直接插进去，少一次点击。
+/// 只有一行时不弹这个框——main 直接用掉它，少一次点击。
+/// 选中的那一行记进「画面文字」轨（独立一轨，不碰对白表），并按原位挂在画面上。
 /// 和转录浮层同一套画法：铺在 root ui 上，排在所有面板之后。
 fn ocr_pick_modal(ui: &mut egui::Ui, lines: &[(String, f32)], actions: &mut Vec<UiAction>) {
     let screen = ui.ctx().content_rect();
@@ -2747,7 +2762,7 @@ fn ocr_pick_modal(ui: &mut egui::Ui, lines: &[(String, f32)], actions: &mut Vec<
         );
         ui.add_space(2.0);
         ui.label(
-            RichText::new("点一行放进当前播放位置；Esc 关闭")
+            RichText::new("点一行记进「画面文字」轨（不碰对白字幕）· Esc 关闭")
                 .size(10.5)
                 .color(TEXT_FAINT),
         );
@@ -2988,13 +3003,373 @@ fn draw_arrow_glyph(ui: &egui::Ui, rect: egui::Rect, right: bool, color: egui::C
 ///
 /// 只画可见的那些行（`show_rows`）——一部片子几百到上千句，
 /// 全量建控件会让每一帧都在给看不见的行排版。
-fn table_ui(
+/// 「画面文字」轨：OCR 认出来的字单独成一轨，不和对白混在一张表里。
+///
+/// 排布照抄对白表：一行一条，序号 / 时间 / 原文 / 译文四列，斑马纹 + 当前行高亮，
+/// 没有卡片框。这一轨要的是译文，所以译文列最宽；删除收进右键，行上不放按钮。
+fn notes_panel(
     ui: &mut egui::Ui,
-    tbl: &mut SegTable,
-    languages: &[(String, String)],
-    mode: SubtitleEditMode,
+    st: &UiState,
+    target_lang: &mut String,
     actions: &mut Vec<UiAction>,
 ) {
+    // ---- 操作行：识图排最左（这一轨唯一的「往里加东西」），翻译跟在后面 ----
+    ui.horizontal_wrapped(|ui| {
+        // 有底有边的正式按钮，左边仍让出一点，别和抽屉边线挤在一起
+        ui.add_space(4.0);
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(crate::i18n::tr("识图"))
+                        .size(13.0)
+                        .strong()
+                        .color(TEXT),
+                )
+                .fill(SURFACE)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(CornerRadius::same(theme::R_CTRL)),
+            )
+            .on_hover_text("认出当前这一帧上的字（不碰对白字幕）\n快捷键 O")
+            .clicked()
+        {
+            actions.push(UiAction::OcrFrame);
+        }
+        let label = ui_lang_label(lang_label_in(target_lang.as_str(), &st.languages));
+        if ui
+            .add_enabled(
+                !st.ocr_notes.is_empty(),
+                theme::primary_button(format!("{} {}", crate::i18n::tr("翻译成"), label)),
+            )
+            .on_hover_text("把这轨里还没译文的条目一次翻完（已有译文的跳过）")
+            .clicked()
+        {
+            actions.push(UiAction::TranslateOcrNotes);
+        }
+        egui::ComboBox::from_id_salt("note_lang")
+            .selected_text(RichText::new(label).size(12.0))
+            .width(96.0)
+            // 102 种语言，必须限高，否则下拉顶出屏幕（和字幕表同一个理由）
+            .height(360.0)
+            .show_ui(ui, |ui| {
+                if st.languages.is_empty() {
+                    for code in ["zh", "en", "ja"] {
+                        ui.selectable_value(
+                            target_lang,
+                            code.to_string(),
+                            ui_lang_label(lang_label(code)),
+                        );
+                    }
+                } else {
+                    for (code, name) in &st.languages {
+                        ui.selectable_value(target_lang, code.clone(), ui_lang_label(name));
+                    }
+                }
+            });
+    });
+    ui.add_space(4.0);
+
+    if st.ocr_notes.is_empty() {
+        ui.add_space(18.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("这一轨还是空的").size(12.0).color(TEXT_DIM));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("播放到有字的画面，点右上「识图」认一次")
+                    .size(10.5)
+                    .color(TEXT_FAINT),
+            );
+        });
+        return;
+    }
+
+    // ---- 列宽：和对白表同一套序号/时间列，只省掉时间两侧的 ±0.1 按钮 ----
+    // 40 + 8 + (62 + 2 + 8 + 2 + 62) + 8 + 原文 + 8 + 译文 = 抽屉宽
+    let avail = ui.available_width();
+    let idx_w = 40.0;
+    let time_w = HANDLE_W * 2.0 + ARROW_W + 4.0;
+    let gap = 8.0;
+    let rest = (avail - idx_w - time_w - gap * 2.0).max(140.0);
+    // 译文比原文更常读，多分一点
+    let src_w = (rest * 0.42).floor();
+    let dst_w = rest - src_w;
+
+    // 表头：浅色带 + 逐格占位手绘，和字幕表同一套画法（居中不受 item_spacing 影响）
+    egui::Frame::new()
+        .fill(SURFACE)
+        .corner_radius(CornerRadius::same(theme::R_CTRL))
+        .inner_margin(egui::Margin::symmetric(0, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let hdr = |ui: &egui::Ui, rect: egui::Rect, s: &str, center: bool| {
+                    let g = ui.painter().layout_no_wrap(
+                        s.to_string(),
+                        egui::FontId::proportional(11.0),
+                        TEXT_DIM,
+                    );
+                    let x = if center {
+                        rect.center().x - g.size().x * 0.5
+                    } else {
+                        // 数据是左对齐的文本，列名也贴左边：一列空着的时候
+                        // 居中的列名会飘在中间，看着像错列
+                        rect.left() + 10.0
+                    };
+                    ui.painter().galley(
+                        egui::pos2(x, rect.center().y - g.size().y * 0.5),
+                        g,
+                        TEXT_DIM,
+                    );
+                };
+                let (r, _) = ui.allocate_exact_size(egui::vec2(idx_w, 14.0), egui::Sense::hover());
+                // 序号列右对齐，跟数据行走同一条右边线
+                let g = ui.painter().layout_no_wrap(
+                    "#".to_string(),
+                    egui::FontId::proportional(11.0),
+                    TEXT_DIM,
+                );
+                ui.painter().galley(
+                    egui::pos2(r.right() - 10.0 - g.size().x, r.center().y - g.size().y * 0.5),
+                    g,
+                    TEXT_DIM,
+                );
+                // 时间列居中：它下面是两个把手，合起来正好居中
+                let (r, _) = ui.allocate_exact_size(egui::vec2(time_w, 14.0), egui::Sense::hover());
+                hdr(ui, r, crate::i18n::tr("时间"), true);
+                for (w, name) in [
+                    (src_w, crate::i18n::tr("原文")),
+                    (dst_w, crate::i18n::tr("译文")),
+                ] {
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(w, 14.0), egui::Sense::hover());
+                    hdr(ui, r, name, false);
+                }
+            });
+        });
+    ui.add_space(2.0);
+
+    let cur = st.position;
+    let fine = ui.input(|i| i.modifiers.shift);
+    // 和对白表同处一个抽屉：滚动区必须是两个 id，否则切页签会互相带走滚动量
+    egui::ScrollArea::vertical()
+        .id_salt("note-scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            // 行距压到 2px，和表格一样密
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for (i, (start, end, text, translation)) in st.ocr_notes.iter().enumerate() {
+                // 画面上正显示的那条：底色 + 左边一条强调，和表格的当前行同一套
+                let is_cur = cur >= *start && cur < *end;
+                // 行高是固定的（内容都塞在 ROW_H 里），矩形能在画之前算出来，
+                // 底色和悬停判定都用它；不能用 max_rect（那是剩余空间，会算进下面几行）
+                let top = ui.cursor().top();
+                let row_rect = egui::Rect::from_min_size(
+                    egui::pos2(ui.max_rect().left(), top),
+                    egui::vec2(ui.max_rect().width(), ROW_H),
+                );
+                let hovered = ui.rect_contains_pointer(row_rect);
+                let row = egui::Frame::new()
+                    .fill(if is_cur {
+                        ROW_CUR
+                    } else if hovered {
+                        ROW_HOVER
+                    } else if i % 2 == 1 {
+                        ROW_ZEBRA
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .inner_margin(egui::Margin::ZERO)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (idx_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(idx_w, ROW_H),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().text(
+                                egui::pos2(idx_rect.right() - 10.0, idx_rect.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                format!("{}", i + 1),
+                                egui::FontId::monospace(12.0),
+                                if is_cur {
+                                    ACCENT
+                                } else if hovered {
+                                    TEXT
+                                } else {
+                                    TEXT_DIM
+                                },
+                            );
+                            ui.scope(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                // 起止两个把手：拖这一端改这一端，点一下跳到那一端
+                                let t0 =
+                                    time_handle(ui, &clock_precise(*start), HANDLE_W, true, is_cur)
+                                        .on_hover_text(
+                                            "开头：拖动改起点（按住 Shift 更精细）\n点一下跳到开头",
+                                        );
+                                ui.add_sized(
+                                    [ARROW_W, ROW_H],
+                                    egui::Label::new(
+                                        RichText::new("→").size(9.0).color(TEXT_FAINT),
+                                    ),
+                                );
+                                let t1 =
+                                    time_handle(ui, &clock_precise(*end), HANDLE_W, true, is_cur)
+                                        .on_hover_text(
+                                            "结尾：拖动改终点（按住 Shift 更精细）\n点一下跳到结尾",
+                                        );
+                                if t0.dragged() {
+                                    let d = drag_secs(t0.drag_delta().x, fine);
+                                    if d != 0.0 {
+                                        actions.push(UiAction::OcrNoteTime {
+                                            index: i,
+                                            start: *start + d,
+                                            end: *end,
+                                        });
+                                    }
+                                }
+                                if t1.dragged() {
+                                    let d = drag_secs(t1.drag_delta().x, fine);
+                                    if d != 0.0 {
+                                        actions.push(UiAction::OcrNoteTime {
+                                            index: i,
+                                            start: *start,
+                                            end: *end + d,
+                                        });
+                                    }
+                                }
+                                if t0.clicked() {
+                                    actions.push(UiAction::OcrNoteSeek(i));
+                                }
+                                if t1.clicked() {
+                                    // 跳到结尾前一点：正好落在 end 上会看不到这条
+                                    actions.push(UiAction::OcrNoteSeekEnd(i));
+                                }
+                            });
+                            // 原文：OCR 会认错，所以也能改；只是中间产物，灰一档
+                            let mut src_buf = text.clone();
+                            let src = ui.add_sized(
+                                [src_w, ROW_H],
+                                egui::TextEdit::singleline(&mut src_buf)
+                                    .id(ui.make_persistent_id(("note-src", i)))
+                                    .frame(egui::Frame::NONE)
+                                    .margin(egui::Margin::symmetric(4, 2))
+                                    .text_color(TEXT_DIM)
+                                    .desired_width(src_w),
+                            );
+                            if src.changed() {
+                                actions.push(UiAction::OcrNoteSource { index: i, text: src_buf });
+                            }
+                            // 译文：真正要的那一列，能直接改
+                            let mut dst_buf = translation.clone();
+                            let dst = ui.add_sized(
+                                [dst_w, ROW_H],
+                                egui::TextEdit::singleline(&mut dst_buf)
+                                    .id(ui.make_persistent_id(("note-dst", i)))
+                                    .frame(egui::Frame::NONE)
+                                    .margin(egui::Margin::symmetric(4, 2))
+                                    .hint_text("待翻译")
+                                    .desired_width(dst_w),
+                            );
+                            if dst.changed() {
+                                actions.push(UiAction::OcrNoteTranslation {
+                                    index: i,
+                                    text: dst_buf,
+                                });
+                            }
+                        });
+                    });
+                if is_cur {
+                    let fr = row.response.rect;
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(fr.left_top(), egui::vec2(2.0, fr.height())),
+                        0.0,
+                        ACCENT,
+                    );
+                }
+                // 删除收进右键：行上不再摆按钮（连着画面上的图层一起撤掉）
+                row.response.container_context_menu(|ui| {
+                    if ui.button(crate::i18n::tr("删除这条")).clicked() {
+                        actions.push(UiAction::OcrNoteRemove(i));
+                        ui.close();
+                    }
+                });
+            }
+        });
+}
+
+fn table_ui(
+    ui: &mut egui::Ui,
+    st: &UiState,
+    tbl: &mut SegTable,
+    actions: &mut Vec<UiAction>,
+) {
+    let languages = &st.languages;
+    let mode = st.edit_mode;
+
+    // ---- 表头：两个页签（字幕 / 画面文字）+ 收起 ----
+    //
+    // 页签只换下面这块内容，抽屉本身留着：以前点「画面文字」是整块替换，
+    // 看着像字幕表被关掉了，回来还得再点一次。
+    // 两个页签常驻，条数写在名字后面，和播放列表抽屉里那排页签是同一套。
+    ui.horizontal_wrapped(|ui| {
+        // 这两个页签比对白表里的字号大一号：抽屉里它们是最顶上的"位置"，
+        // 显示这块内容属于哪一轨，比工具栏按钮更值得占视觉重量
+        if sidebar_tab(ui, crate::i18n::tr("字幕"), tbl.rows.len(), !st.notes_tab, 13.0)
+            .clicked()
+            && st.notes_tab
+        {
+            actions.push(UiAction::ToggleNotesTab);
+        }
+        if sidebar_tab(
+            ui,
+            crate::i18n::tr("画面文字"),
+            st.ocr_notes.len(),
+            st.notes_tab,
+            13.0,
+        )
+        .clicked()
+            && !st.notes_tab
+        {
+            actions.push(UiAction::ToggleNotesTab);
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            // 收起贴在这行最右：它管的是整张表，不该跟工具栏里的导出动作混排
+            if ui
+                .add(theme::plain_button(crate::i18n::tr("收起")))
+                .on_hover_text(crate::i18n::tr("收起字幕表 (T)"))
+                .clicked()
+            {
+                actions.push(UiAction::SetEditMode(SubtitleEditMode::Off));
+            }
+            // 保存失败的重试只属于对白表；只读提示仍统一在顶栏显示
+            if !st.notes_tab
+                && tbl.dirty
+                && !tbl.saving
+                && tbl.editable()
+                && ui
+                    .add(theme::plain_button(crate::i18n::tr("重试保存")))
+                    .clicked()
+            {
+                actions.push(UiAction::RetrySave);
+            }
+            // 切到时间轴编辑：入口就摆在表头上，不用翻设置菜单。
+            // 时间轴拖的是对白块，画面文字那一页没有它。
+            if !st.notes_tab
+                && mode != SubtitleEditMode::Timeline
+                && ui
+                    .add(theme::plain_button(crate::i18n::tr("时间轴")))
+                    .on_hover_text("切到时间轴编辑：拖色块改每句的起止")
+                    .clicked()
+            {
+                actions.push(UiAction::SetEditMode(SubtitleEditMode::Timeline));
+            }
+        });
+    });
+
+    // 画面文字页签：下面整块换成那一轨的列表，对白表的工具栏/查找/撤销都不沾
+    // （语言共用对白表选的那个，省得同一部片子设两次）
+    if st.notes_tab {
+        notes_panel(ui, st, &mut tbl.target_lang, actions);
+        return;
+    }
+
     // Ctrl+F 开查找栏并聚焦到输入框（Esc 收起）。
     // 快捷键放在 egui 里而不是主循环：主循环那套在看输入框时会被让开。
     let qid = egui::Id::unique("find-query");
@@ -3014,43 +3389,7 @@ fn table_ui(
     {
         actions.push(UiAction::Undo);
     }
-    // ---- 表头：句数、保存状态；收起挂在最右 ----
-    // 右边栏比底部抽屉窄，状态和操作分成两行，错误信息允许换行。
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(crate::i18n::tr("字幕表")).size(14.0).strong().color(TEXT));
-        theme::chip(
-            ui,
-            format!("{} {}", tbl.rows.len(), crate::i18n::tr("句")),
-            TEXT_DIM,
-            SURFACE,
-        );
-
-        // 保存状态、只读提示一律不在这里重复：状态只在顶栏右上角显示一处。
-        // 只有「重试保存」是操作按钮，需要时留在表头。
-        if tbl.dirty && !tbl.saving && tbl.editable() && ui.add(theme::plain_button(crate::i18n::tr("重试保存"))).clicked()
-        {
-            actions.push(UiAction::RetrySave);
-        }
-        // 收起贴在这一行最右：它管的是整张表，不该跟工具栏里的导出动作混排
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .add(theme::plain_button(crate::i18n::tr("收起")))
-                .on_hover_text(crate::i18n::tr("收起字幕表 (T)"))
-                .clicked()
-            {
-                actions.push(UiAction::SetEditMode(SubtitleEditMode::Off));
-            }
-            // 切到时间轴编辑：入口就摆在表头上，不用翻设置菜单
-            if mode != SubtitleEditMode::Timeline
-                && ui
-                    .add(theme::plain_button(crate::i18n::tr("时间轴")))
-                    .on_hover_text("切到时间轴编辑：拖色块改每句的起止")
-                    .clicked()
-            {
-                actions.push(UiAction::SetEditMode(SubtitleEditMode::Timeline));
-            }
-        });
-    });
+    // ---- 表头之后的旧位置留空：句数 / 画面文字入口 / 收起都已挪到上面那行页签里 ----
 
     // ---- 工具栏：按「翻译 / 查找 / 时间与导出 / 编辑视图」分组 ----
     // 每组独占一行，组内允许换行；避免偏移数值框夹在翻译和查找之间。
@@ -3887,6 +4226,8 @@ mod tests {
             live_title: None,
             ocr_busy: false,
             ocr_lines: None,
+            ocr_notes: Vec::new(),
+            notes_tab: false,
         }
     }
 

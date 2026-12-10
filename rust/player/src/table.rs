@@ -964,7 +964,10 @@ impl SegTable {
     /// 把当前内容按目标扩展名写出一份副本（本地表的「另存为」）。
     ///
     /// 不建 .bak、不改原文件、不动 `local_original`：这是导出，不是保存。
-    pub fn export_to(&self, path: &Path) -> Result<(), String> {
+    ///
+    /// 「画面文字」轨一并写进这份文件（一个字幕文件装两轨）；只有 ASS 带得了
+    /// 位置，SRT/VTT 写不了这一轨。返回写进去的画面文字条数。
+    pub fn export_to(&self, path: &Path, notes: &[crate::ocr::Note]) -> Result<usize, String> {
         if self.rows.is_empty() {
             return Err("字幕表为空，没有可导出的内容".to_string());
         }
@@ -992,18 +995,20 @@ impl SegTable {
                     rows: self.rows.clone(),
                     source_lines: self.local_source_lines.clone(),
                 };
-                update_ass(&save.original, &save)?
+                let merged = update_ass(&save.original, &save)?;
+                merge_notes_into_ass(&merged, notes)
             }
             "vtt" => {
                 let bom = original.starts_with('\u{feff}');
-                generate_plain(&self.rows, Format::Vtt, bom)
+                (generate_plain(&self.rows, Format::Vtt, bom), 0)
             }
             _ => {
                 let bom = original.starts_with('\u{feff}');
-                generate_plain(&self.rows, Format::Srt, bom)
+                (generate_plain(&self.rows, Format::Srt, bom), 0)
             }
         };
-        std::fs::write(path, out.as_bytes()).map_err(|e| format!("写入字幕失败：{e}"))
+        std::fs::write(path, out.as_bytes()).map_err(|e| format!("写入字幕失败：{e}"))?;
+        Ok(wrote)
     }
 
 
@@ -1220,6 +1225,10 @@ impl SegTable {
     ///
     /// ASS 按源行号回写，新块没有源行号：保存时跳过它（见 `update_ass`），
     /// 所以不会把 ASS 写坏；这一块的时间轴显示与保存机制由调用方决定。
+    ///
+    /// 识图现在只进「画面文字」轨，不再往对白表插块，所以眼下没有调用方；
+    /// 留着给「把一条画面文字转成一句对白」这类后续需求。
+    #[allow(dead_code)]
     pub fn insert_ocr_block(&mut self, at: f64, dur: f64) -> Option<usize> {
         if !self.editable() {
             return None;
@@ -1665,6 +1674,138 @@ fn ass_escape(text: &str) -> String {
         .replace("\r\n", "\n")
         .replace('\r', "\n")
         .replace('\n', "\\N")
+}
+
+/// 「画面文字」轨在 ASS 里的样式名。
+///
+/// 导出时这一轨用独立样式 + Layer 1：和对白（Layer 0）各画各的，位置按识别框
+/// 走 `\pos`——所以同一个文件里就装下了两轨，不用另开一个字幕文件。
+pub const SCREEN_TEXT_STYLE: &str = "ScreenText";
+
+/// 把「画面文字」轨并进一份 ASS 文本，返回（并完的文本, 写进去的条数）。
+///
+/// - 只写译文：认出来的原文只是中间产物；
+/// - 位置按视频区比例换算成 PlayRes 坐标，落在识别到的那块地方；
+/// - 文件里要是已经有一轨（上次导出的），先清掉再写，不会堆一摞；
+/// - 样式不存在就补一条，字体跟着文件里已有的样式走。
+pub fn merge_notes_into_ass(ass: &str, notes: &[crate::ocr::Note]) -> (String, usize) {
+    let (res_x, res_y) = ass_playres(ass);
+    let fs = (res_y as f32 * 0.045).round().max(14.0);
+    let mut lines: Vec<String> = Vec::new();
+    let mut in_events = false;
+    for line in ass.split('\n') {
+        let trimmed = line.trim_start_matches('\u{feff}').trim();
+        if trimmed.starts_with('[') {
+            in_events = trimmed.eq_ignore_ascii_case("[events]");
+        }
+        // 旧的一轨先清掉：往同一个文件里再导一次不会堆一摞
+        if in_events && is_screen_text_event(trimmed) {
+            continue;
+        }
+        lines.push(line.to_string());
+    }
+    if !lines
+        .iter()
+        .any(|l| ass_style_name(l).as_deref() == Some(SCREEN_TEXT_STYLE))
+    {
+        let style = format!(
+            "Style: {SCREEN_TEXT_STYLE},{},{fs:.0},&H00FFFFFF,&H00FFFFFF,&H00101010,&H00000000,0,0,0,0,100,100,0,0,1,2.5,0,5,10,10,10,1",
+            ass_first_font(ass)
+        );
+        let at = lines
+            .iter()
+            .position(|l| l.trim().eq_ignore_ascii_case("[events]"))
+            .unwrap_or(lines.len());
+        lines.insert(at, style);
+    }
+    let mut events: Vec<String> = Vec::new();
+    for n in notes {
+        let text = n.translation.trim();
+        if text.is_empty() {
+            continue;
+        }
+        events.push(format!(
+            "Dialogue: 1,{},{},{SCREEN_TEXT_STYLE},,0,0,0,,{{\\an5\\pos({:.0},{:.0})\\fs{fs:.0}\\bord2.5\\shad0\\c&HFFFFFF&\\3c&H101010&}}{}",
+            ass_time(n.start),
+            ass_time(n.end),
+            n.x * res_x as f32,
+            n.y * res_y as f32,
+            ass_escape(text)
+        ));
+    }
+    let wrote = events.len();
+    // 插进 [Events] 段里最后一条事件之后：文件末尾可能还有 [Fonts] 之类的段，
+    // 直接追加到最末会掉到段外面去。
+    let mut in_events = false;
+    let mut at = lines.len();
+    for (i, l) in lines.iter().enumerate() {
+        let t = l.trim();
+        if t.starts_with('[') {
+            in_events = t.eq_ignore_ascii_case("[events]");
+        } else if in_events && (t.starts_with("Dialogue:") || t.starts_with("Format:")) {
+            at = i + 1;
+        }
+    }
+    for (k, e) in events.into_iter().enumerate() {
+        lines.insert(at + k, e);
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    (out, wrote)
+}
+
+/// ASS 的 PlayRes（没写就按 384x288 兜底）：`\pos` 的坐标是按它算的。
+fn ass_playres(ass: &str) -> (u32, u32) {
+    let mut res = (384u32, 288u32);
+    for line in ass.lines() {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix("PlayResX:") {
+            if let Ok(n) = v.trim().parse::<u32>() {
+                if n > 0 {
+                    res.0 = n;
+                }
+            }
+        } else if let Some(v) = line.strip_prefix("PlayResY:") {
+            if let Ok(n) = v.trim().parse::<u32>() {
+                if n > 0 {
+                    res.1 = n;
+                }
+            }
+        }
+    }
+    res
+}
+
+/// 一行 `Style:` 的字段（不是样式行就 None）
+fn ass_style_fields(line: &str) -> Option<Vec<&str>> {
+    let rest = line.trim().strip_prefix("Style:")?;
+    Some(rest.split(',').map(str::trim).collect())
+}
+
+fn ass_style_name(line: &str) -> Option<&str> {
+    ass_style_fields(line).and_then(|f| f.first().copied())
+}
+
+/// 文件里第一条样式的字体名：新补的样式跟着它走，免得凭空换一套字体。
+fn ass_first_font(ass: &str) -> String {
+    ass.lines()
+        .find_map(ass_style_fields)
+        .and_then(|f| f.get(1).map(|s| s.to_string()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Arial".to_string())
+}
+
+/// 这一行是不是「画面文字」轨的事件（样式名对得上）
+fn is_screen_text_event(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("Dialogue:") else {
+        return false;
+    };
+    let mut it = rest.trim_start().splitn(5, ',');
+    // Layer / Start / End 跳过，第四段是样式名
+    let _ = (it.next(), it.next(), it.next());
+    it.next().map(|s| s.trim() == SCREEN_TEXT_STYLE).unwrap_or(false)
 }
 
 /// 把后端的错误响应变成一句人话。
@@ -2499,6 +2640,87 @@ mod tests {
         let out = update_ass(original, &save).expect("不该因为新块拒绝保存");
         assert_eq!(out.trim_end(), original.trim_end(), "原文件内容不该被改");
         assert!(!out.contains("画面上的字"), "新块不进 ASS 文件");
+    }
+
+    /// 画面文字轨并进同一个 ASS：独立样式 + Layer 1 + 按识别位置 `\pos`，
+    /// 只写译文；再并一次不会堆一摞。
+    #[test]
+    fn screen_text_track_merges_into_the_same_ass() {
+        let original = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Main,Microsoft YaHei,36\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Main,,0,0,0,,原句\n";
+        let notes = vec![
+            crate::ocr::Note {
+                start: 158.08,
+                end: 160.60,
+                text: "木曽アキラ".into(),
+                translation: "木曾明".into(),
+                x: 0.5,
+                y: 0.7,
+                w: 0.25,
+                h: 0.04,
+            },
+            // 还没译出来的不写：原文只是中间产物
+            crate::ocr::Note {
+                start: 167.3,
+                end: 167.65,
+                text: "伊集院ナ才下".into(),
+                translation: String::new(),
+                x: 0.4,
+                y: 0.6,
+                w: 0.2,
+                h: 0.04,
+            },
+        ];
+        let (out, wrote) = merge_notes_into_ass(original, &notes);
+        assert_eq!(wrote, 1, "只写有译文的那条");
+        assert!(out.contains("Dialogue: 0,0:00:01.00,0:00:02.00,Main,,0,0,0,,原句"), "对白不动");
+        assert!(
+            out.contains("Dialogue: 1,0:02:38.08,0:02:40.60,ScreenText,,0,0,0,,{\\an5\\pos(960,756)"),
+            "位置要按 PlayRes 换算：{out}"
+        );
+        assert!(out.contains("木曾明"), "只写译文");
+        assert!(!out.contains("伊集院"), "没译文的不写");
+        assert!(out.contains("Style: ScreenText,Microsoft YaHei"), "样式跟着原文件的字体");
+
+        // 往并过的文件里再并一次：旧的一轨先清掉，不会堆一摞
+        let (again, wrote_again) = merge_notes_into_ass(&out, &notes);
+        assert_eq!(wrote_again, 1);
+        assert_eq!(
+            again.matches("木曾明").count(),
+            1,
+            "重复并入不该堆出第二条：{again}"
+        );
+    }
+
+    /// 导出：画面文字轨跟着写进同一份文件；SRT 带不了位置，一条都不写。
+    #[test]
+    fn export_carries_the_screen_text_track_in_one_file() {
+        let dir = std::env::temp_dir().join(format!("subtrans_export_notes_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let original = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Main,Microsoft YaHei,36\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Main,,0,0,0,,原句\n";
+        let src = dir.join("src.ass");
+        std::fs::write(&src, original).unwrap();
+        let subs = crate::subs::Subtitles::load(&src);
+        let t = SegTable::from_local_cues(src.clone(), original.to_string(), None, &subs.cues);
+        let notes = vec![crate::ocr::Note {
+            start: 1.0,
+            end: 2.0,
+            text: "招牌".into(),
+            translation: "招牌译文".into(),
+            x: 0.5,
+            y: 0.5,
+            w: 0.2,
+            h: 0.05,
+        }];
+
+        let ass = dir.join("out.ass");
+        assert_eq!(t.export_to(&ass, &notes).unwrap(), 1);
+        let text = std::fs::read_to_string(&ass).unwrap();
+        assert!(text.contains("原句"), "对白要在");
+        assert!(text.contains("招牌译文"), "画面文字轨要在同一个文件里");
+
+        let srt = dir.join("out.srt");
+        assert_eq!(t.export_to(&srt, &notes).unwrap(), 0, "SRT 带不了位置");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 真连后端跑一遍「载入 → 落盘 → 再载入」。
