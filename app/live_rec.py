@@ -24,7 +24,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-log = logging.getLogger("subtrans.live-rec")
+log = logging.getLogger("subplayer.live-rec")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT_DIR = os.path.join(ROOT, "work", "recordings")
@@ -129,6 +129,10 @@ def _loop(job: dict[str, Any]) -> None:
     """录制主循环：连上 → 一直写到流断 → 等一会儿再连，直到被停或连续失败太多。"""
     from . import live
 
+    if job.get("hls"):
+        _loop_hls(job)
+        return
+
     fails = 0
     while not job["stop"].is_set() and fails < MAX_FAILS:
         try:
@@ -154,6 +158,71 @@ def _loop(job: dict[str, Any]) -> None:
             if job["stop"].wait(RETRY):
                 break
     # 先换壳再记结束时间：前端以 `ended` 为准判断「这场录完了」
+    job["finalizing"] = True
+    try:
+        _finalize(job)
+    finally:
+        job["finalizing"] = False
+        job["ended"] = time.time()
+
+
+def _loop_hls(job: dict[str, Any]) -> None:
+    """HLS 录制：让 ffmpeg 读本机中转地址，边拉边写成 TS。
+
+    为什么不让 Python 自己下 m3u8：分片、密钥、相对路径、鉴权头都在
+    StreamGet/HLS 中转层处理，ffmpeg 读本机 `/api/live/stream/{token}`
+    最省事，也不会把上游签名散落在录制代码里。
+    """
+    from .jobs import FFMPEG
+
+    fails = 0
+    while not job["stop"].is_set() and fails < MAX_FAILS:
+        cmd = [
+            FFMPEG, "-y", "-hide_banner", "-loglevel", "error",
+            "-i", job["input"], "-c", "copy", "-f", "mpegts", job["tmp"],
+        ]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception as e:  # noqa: BLE001
+            job["hint"] = f"启动 ffmpeg 失败：{e}"
+            fails += 1
+            if job["stop"].wait(RETRY):
+                break
+            continue
+        job["proc"] = proc
+        while proc.poll() is None:
+            if job["stop"].wait(1.0):
+                proc.terminate()
+                try:
+                    proc.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                break
+            try:
+                job["bytes"] = os.path.getsize(job["tmp"])
+            except OSError:
+                pass
+        job["proc"] = None
+        rc = proc.poll()
+        try:
+            job["bytes"] = os.path.getsize(job["tmp"])
+        except OSError:
+            pass
+        if job["stop"].is_set():
+            break
+        if rc == 0:
+            fails = 0
+        else:
+            fails += 1
+            job["hint"] = f"ffmpeg 录制中断（退出码 {rc}）"
+            log.warning("HLS 录制中断（%s）：退出码 %s", job["url"], rc)
+        if job["stop"].wait(RETRY):
+            break
     job["finalizing"] = True
     try:
         _finalize(job)
@@ -195,10 +264,17 @@ def _finalize(job: dict[str, Any]) -> None:
         job["path"] = src
 
 
-def record_start(url: str, name: str = "", dir: str = "", fmt: str = "flv") -> dict:
+def record_start(
+    url: str,
+    name: str = "",
+    dir: str = "",
+    fmt: str = "flv",
+    local_base: str = "",
+) -> dict:
     """开始录一个地址。已经录着/正在启动就返回现状；没在播会抛 `live.LiveError`。
 
     `dir` 空则落默认 `work/recordings`；`fmt` 取 `FORMATS` 之一。
+    `local_base` 是本机后端 origin；HLS 平台让 ffmpeg 读本机中转地址。
     """
     from . import live
 
@@ -240,6 +316,8 @@ def record_start(url: str, name: str = "", dir: str = "", fmt: str = "flv") -> d
     try:
         info = live.resolve(url)  # 没在播：抛给调用方，前端显示原因
         room = str(info.get("room_id") or url)
+        stream_url = str(info.get("url") or "")
+        hls = ".m3u8" in stream_url or bool(info.get("hls"))
         title = (name or "").strip() or str(info.get("title") or info.get("anchor") or "直播")
         out_dir = (dir or "").strip() or OUT_DIR
         try:
@@ -248,7 +326,9 @@ def record_start(url: str, name: str = "", dir: str = "", fmt: str = "flv") -> d
             raise live.LiveError(f"录制目录不可用：{out_dir}（{e.strerror or e}）") from e
         base = os.path.join(out_dir, f"{_safe(title)}_{_ts()}")
         final = f"{base}.{fmt}"
-        tmp = final if fmt == "flv" else f"{base}.flv"
+        # HLS 先落 TS（断流时 TS 也能直接放），收工再换壳；FLV 平台维持原路径。
+        tmp = f"{base}.ts" if hls else (final if fmt == "flv" else f"{base}.flv")
+        input_url = f"{local_base.rstrip('/')}/api/live/stream/{room}" if hls and local_base else stream_url
 
         job: dict[str, Any] = {
             "url": url,
@@ -257,11 +337,14 @@ def record_start(url: str, name: str = "", dir: str = "", fmt: str = "flv") -> d
             "path": final,
             "tmp": tmp,
             "fmt": fmt,
+            "hls": hls,
+            "input": input_url,
             "stop": threading.Event(),
             "bytes": 0,
             "started": time.time(),
             "hint": "",
             "resp": None,
+            "proc": None,
             "ended": None,
             "finalizing": False,
         }
@@ -290,6 +373,12 @@ def record_stop(url: str) -> dict:
     if resp is not None:
         try:
             resp.close()
+        except Exception:  # noqa: BLE001
+            pass
+    proc = job.get("proc")
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
         except Exception:  # noqa: BLE001
             pass
     job["thread"].join(timeout=20.0)

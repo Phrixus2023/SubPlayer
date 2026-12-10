@@ -365,6 +365,46 @@ ok("直播地址：不是地址就明确报错",
    _raises(lambda: _live.parse_room("今晚八点开播")) and
    _raises(lambda: _live.parse_room("")))
 
+# 首批 9 个平台的域名分派：缺一个就会在「添加直播」里报暂不支持。
+for _url, _key in (
+    ("https://live.douyin.com/123", "douyin"),
+    ("https://live.kuaishou.com/u/abc", "kuaishou"),
+    ("https://www.huya.com/123", "huya"),
+    ("https://www.douyu.com/123", "douyu"),
+    ("https://live.bilibili.com/123", "bilibili"),
+    ("https://www.yy.com/123", "yy"),
+    ("https://www.tiktok.com/@abc/live", "tiktok"),
+    ("https://www.twitch.tv/abc", "twitch"),
+    ("https://www.youtube.com/watch?v=abc", "youtube"),
+):
+    ok(f"平台识别：{_key}", _live.detect_platform(_url)["key"] == _key)
+ok("平台识别：不认识的域名明确报错",
+   "暂不支持" in str(_raises_msg(lambda: _live.detect_platform("https://example.com/live"))))
+
+# 非抖音平台也必须能走通 resolve；返回的 room_id 是会话 token，不是 URL。
+_live._cache.clear()
+_live._sessions.clear()
+_saved_sg = _live._via_streamget
+
+
+def _fake_twitch(target, room_id):
+    return {"title": "t", "anchor": "a", "quality": "原画 HLS",
+            "url": "https://cdn.example/live.m3u8", "hls": "https://cdn.example/live.m3u8",
+            "source": "streamget"}
+
+
+_live._via_streamget = _fake_twitch
+try:
+    _r = _live.resolve("https://www.twitch.tv/abc")
+    ok("非抖音平台走 StreamGet，且 room_id 是 token",
+       _r["platform"] == "twitch" and _r["room_id"] and "twitch.tv" not in _r["room_id"])
+    ok("会话 token 能重新解析回原地址",
+       _live.resolve(_r["room_id"])["url"] == "https://cdn.example/live.m3u8")
+finally:
+    _live._via_streamget = _saved_sg
+    _live._cache.clear()
+_live._sessions.clear()
+
 _STREAM = {
     "flv_pull_url": {"SD1": "http://cdn/sd.flv", "HD1": "http://cdn/hd.flv",
                      "FULL_HD1": "http://cdn/full.flv"},

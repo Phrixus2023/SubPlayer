@@ -673,7 +673,7 @@ def live_stream(room: str, request: Request):
     from . import live
 
     resolved = live.resolve(room)
-    if ".m3u8" in str(resolved.get("url") or ""):
+    if ".m3u8" in str(resolved.get("url") or "") or resolved.get("hls"):
         return _live_hls_room(room, request)
 
     # 先连上 CDN 再回响应头：连不上时能给个 502 + 中文原因，
@@ -700,12 +700,12 @@ def _live_hls_room(room: str, request: Request):
     from . import live
 
     try:
-        cdn_url, upstream = live.open_hls_room(room)
+        cdn_url, upstream, headers = live.open_hls_room(room)
         # m3u8 很小，先完整读入再重写；不能一边流式输出一边替换 URI。
         text = upstream.read(2 * 1024 * 1024).decode("utf-8-sig", "replace")
         upstream.close()
         local_origin = str(request.base_url).rstrip("/")
-        playlist = live.rewrite_playlist(text, cdn_url, local_origin)
+        playlist = live.rewrite_playlist(text, cdn_url, local_origin, headers=headers)
     except live.LiveError as e:
         raise HTTPException(502, str(e)) from e
     except Exception as e:  # noqa: BLE001
@@ -738,8 +738,9 @@ def live_hls_resource(token_with_suffix: str, request: Request):
     if is_playlist:
         try:
             text = upstream.read(2 * 1024 * 1024).decode("utf-8-sig", "replace")
+            headers = live.take_hls_url(token)[1]
             playlist = live.rewrite_playlist(
-                text, cdn_url, str(request.base_url).rstrip("/")
+                text, cdn_url, str(request.base_url).rstrip("/"), headers=headers
             )
         finally:
             upstream.close()
@@ -791,17 +792,20 @@ def live_status(req: LiveStatusReq):
 
 
 @app.post("/api/live/record")
-def live_record(req: LiveRecordReq):
+def live_record(req: LiveRecordReq, request: Request):
     """开始 / 停止后台录制。
 
-    录的是 CDN 原始 FLV，不转码；`fmt` 非 flv 时收尾自动换壳。
+    录的是 CDN 原始流；HLS 平台让 ffmpeg 读本机中转地址，收尾再换壳。
     默认落在 `work/recordings/主播名_时间.扩展名`，`dir` 可以改。
     """
     from . import live, live_rec
 
     try:
         if req.action == "start":
-            return live_rec.record_start(req.url, req.name, req.dir, req.fmt)
+            return live_rec.record_start(
+                req.url, req.name, req.dir, req.fmt,
+                local_base=str(request.base_url).rstrip("/"),
+            )
         return live_rec.record_stop(req.url)
     except live.LiveError as e:
         raise HTTPException(400, str(e)) from e

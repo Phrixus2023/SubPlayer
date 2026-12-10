@@ -1,6 +1,6 @@
-//! 抖音直播（播放侧）：只负责解析后端给的那份 JSON 和记状态。
+//! 直播（播放侧）：只负责解析后端给的那份 JSON 和记状态。
 //!
-//! 真正的地址解析在后端 `app/live.py`——那边要拿 ttwid、过风控，用 Python 写
+//! 真正的地址解析在后端 `app/live.py`——那边要过各平台的风控，用 Python 写
 //! 比在 Rust 里重新做一遍划算得多；播放器这边只关心「直链 + 标题」两件事。
 //!
 //! 直链带签名和有效期，所以这里不缓存、不写盘：每次点「观看直播」都重新解析。
@@ -21,7 +21,7 @@ pub struct Resolved {
     pub quality: String,
     /// CDN 直链（诊断用，玩家不直接放它：见 play）
     pub url: String,
-    /// 走本机后端的播放地址 `/api/live/stream/<房间号>`。
+    /// 走本机后端的播放地址 `/api/live/stream/<会话 token>`。
     ///
     /// 不直接把 CDN 直链交给 mpv：抖音 CDN 对 mpv 的 HTTP 客户端一律回 403
     /// （同一个地址用 Python 拉是 200，换 UA/Referer 也没用）。由后端中转后，
@@ -70,7 +70,7 @@ impl Resolved {
         match (self.anchor.is_empty(), self.title.is_empty()) {
             (false, true) => self.anchor.clone(),
             (true, false) => self.title.clone(),
-            (true, true) => "抖音直播".to_string(),
+            (true, true) => "直播".to_string(),
             // 两个都有：主播名和标题一样时不重复写两遍
             (false, false) if self.anchor == self.title => self.title.clone(),
             (false, false) => format!("{} · {}", self.anchor, self.title),
@@ -153,7 +153,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(only_anchor.label(), "主播");
-        assert_eq!(Resolved::default().label(), "抖音直播");
+        assert_eq!(Resolved::default().label(), "直播");
         // 主播名和标题一样时别写成「A · A」
         let same = Resolved {
             anchor: "A".into(),
