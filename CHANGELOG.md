@@ -4,7 +4,17 @@ All notable changes to SubPlayer are recorded here. Dates use the local build da
 
 **English** · [中文](CHANGELOG.zh-CN.md)
 
-## Unreleased
+## 0.7.0 — 2026-12-11
+
+### Added
+
+- **On-picture text gets its own track.** OCR results no longer land in the dialogue table: the subtitle drawer now has two tabs, **Subtitles** and **Screen text**, and screen text gets its own page. That page is a table — index, time, original, translation; a misread original can be edited in place, and so can the translation. Drag the time handles to change where a record starts and ends (0.01 s), click the time to jump to that frame, right-click a row to delete it. Text that falls in a gap between lines gets a 2 s window; text that sits on top of a line is pushed clear of the subtitle band.
+- **Screen-text translation.** Each captured record is translated as it lands; the **Translate to X** button at the top of the tab fills every still-empty translation in one pass, using the same target language as the dialogue table.
+- **Exports carry the screen-text track.** Exporting ASS merges the track into the same file under its own style instead of shipping dialogue only.
+- **Speed menu.** The speed control in the bottom-right corner is now a hand-drawn menu with ten steps from 0.5× to 2.0×.
+- **Add-live grew to nine platforms.** It used to be Douyin only, behind a single drop-down; the window behind the **+** now lays nine platforms (Douyin, Kuaishou, Huya, Douyu, Bilibili, YY, TikTok, Twitch, YouTube) out 3×3, with the platform name and the input sharing one container split by a vertical divider. Picking a platform pre-fills the link template without dropping the ID or room number already typed.
+- **Live addresses resolve to an anchor name and room title.** The backend now pulls streams through StreamGet: paste a room link and it returns the real playback address together with the anchor name and room title, so the list shows a name instead of a URL and only falls back to the link when nothing resolves.
+- **The live list marks the stream you are watching.** Same visual language as the playlist: a lifted background and an accent-coloured name. Each row carries "recording" or "auto" on the right, long names are ellipsised, and hover gives the full name, address and note.
 
 ### Changed
 
@@ -12,9 +22,26 @@ All notable changes to SubPlayer are recorded here. Dates use the local build da
 - **Rounded corners are now half as tight.** Every rounded surface inside the player uses half the previous radius: egui cards, buttons and inputs, plus the GDI-drawn floating windows. The main window keeps its original corner radius, which it shares with the OS frame.
 - **Volume tops out at 100.** The bottom-right slider and the `set_volume` command both stop at 100; the extra gain range above 100% is gone.
 - **Playback controls moved to the bottom centre.** The play/pause button and the time counter now sit in the middle of the bottom bar instead of the far left. Speed, volume and mute stay in the bottom-right corner.
+- **The playlist and the subtitle table share the right side and never open together.** Entering the table by any route now folds the playlist away.
+- **The second line of a task card was reordered.** Segment count, duration and the output file name come first, the subtitle name last; the job id no longer eats card width — hover for the full path.
+- **No more blue outline on the playing card**; the tinted background and the accent-coloured title carry that job on their own.
+- **Drawer tabs got one size bigger** — Subtitles / Screen text now sit above the playlist's own three tabs.
+- **The OCR button became a proper button**, and only appears on the Screen text tab (the O shortcut still works).
+- **New-transcription dialog**: the Cancel button is gone (close it from the corner or with Esc), and Start sits in the bottom-right with the hint line above it.
+
+### Improved
+
+- **Finer timeline ruler.** Main ticks now carry four evenly spaced minor ticks (dropped automatically below 6 px spacing), and the main step is picked between 1 s and 1 h so that neighbouring labels stay at least 78 px apart — zooming in no longer drops a wall of labels. A divider was added between the ruler and the block track, and the track itself moved to a near-black fill with a 1 px inner stroke, so "ruler on top, track below" reads as two bands instead of one smear.
+- **The timeline reports numbers.** Dragging the playhead carries a small time plate along the ruler showing the second under the pointer (or the mouse); hovering a line pops a plate with start, end, duration and the full text, so a too-narrow block no longer needs opening.
+- **Lines are written inside their blocks.** When a block is wide enough the original text is drawn on it, so proofreading does not require clicking to see which line it is.
+- **Export messages say what happened.** ASS reports "N screen-text records merged into the same file" and how many still lack a translation; position-less formats such as SRT state outright that N records were left out; exporting over the current subtitle file warns that the screen-text track was not merged (it would show twice).
+- **OCR and translation answer back.** Capturing a record says "added to the Screen text track · translating"; a bulk translation starts with "translating N screen-text records…" and ends with a confirmation; with no subtitle file loaded it says the record goes away when the window closes.
 
 ### Fixed
 
+- **A finished transcription left its playlist card blank.** The job list was only fetched once at startup, so jobs created later — and their finished state — never reached the card, which showed nothing but a file name. The list is now fetched as soon as it opens, and every 3 seconds while it is open or a task is running.
+- **Coming back from Transcribe on a playlist card left the playlist and the table side by side.** The path that loads the job table and switches to it bypassed the mutual-exclusion check.
+- **The dialogue table jumped back to the first line after switching tabs.** The Screen text page and the table shared one scroll state.
 - The player builds warning-free again, and twelve conflicting Win32 `BOOL` declarations that disagreed with the real ABI were unified.
 
 ## 0.6.0 — 2026-12-10

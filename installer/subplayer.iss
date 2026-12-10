@@ -8,7 +8,7 @@
 ; 路径都相对本脚本，换一台机器也能直接编。
 
 #define AppName "SubPlayer"
-#define AppVer "0.6.0"
+#define AppVer "0.7.0"
 #define SrcDir "..\dist\SubPlayer"
 #define IconFile "..\rust\player\assets\icon.ico"
 

@@ -8,7 +8,7 @@ Your media never leaves its original path — nothing is copied, nothing is uplo
 
 Windows 10/11 · Rust + egui + libmpv for the UI · Python backend bound to `127.0.0.1` only · llama.cpp for local inference
 
-**Download:** [SubPlayer 0.6.0 installer](https://github.com/Phrixus2023/SubPlayer/releases/download/v0.6.0/SubPlayer-0.6.0-Setup.exe) (Windows, runtime included; model weights download in-app).
+**Download:** [SubPlayer 0.7.0 installer](https://github.com/Phrixus2023/SubPlayer/releases/download/v0.7.0/SubPlayer-0.7.0-Setup.exe) (Windows, runtime included; model weights download in-app).
 
 **English** · [中文](README.zh-CN.md)
 
