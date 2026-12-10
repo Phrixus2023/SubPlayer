@@ -627,8 +627,13 @@ impl SpeedMenu {
         })
     }
 
-    /// 点了菜单外面吗（左键或右键刚按下，且光标不在卡片上）
-    pub fn away_click(&self) -> bool {
+    /// 点了菜单外面吗（左键或右键刚按下，且光标不在卡片上）。
+    ///
+    /// `ignore` 是「打开这张卡片的那个按钮」的屏幕矩形（物理像素）：
+    /// 按在它上面不算点外面——那是「再点一下收起」，得留给 Toggle 去判。
+    /// 否则按下这一帧先被当成点了外面关掉，松手又当成没开过重新打开，
+    /// 结果就是第二次点击永远收不起来。
+    pub fn away_click(&self, ignore: Option<(i32, i32, i32, i32)>) -> bool {
         let Some(r) = self.rect() else {
             return false;
         };
@@ -648,6 +653,20 @@ impl SpeedMenu {
             p.x,
             p.y,
         );
+        let on_button = ignore
+            .map(|(l, t, rr, b)| {
+                contains(
+                    RECT {
+                        left: l,
+                        top: t,
+                        right: rr,
+                        bottom: b,
+                    },
+                    p.x,
+                    p.y,
+                )
+            })
+            .unwrap_or(false);
         let mut away = false;
         with_inner(|i| {
             let ld = unsafe { GetAsyncKeyState(VK_LBUTTON) } < 0;
@@ -656,7 +675,7 @@ impl SpeedMenu {
             let redge = rd && !i.r_down;
             i.l_down = ld;
             i.r_down = rd;
-            if !inside && (ledge || redge) {
+            if !inside && !on_button && (ledge || redge) {
                 away = true;
             }
         });

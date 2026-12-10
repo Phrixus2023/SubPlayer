@@ -28,16 +28,31 @@ use crate::find::Scope;
 use crate::table::{self, Edge, SegTable};
 use crate::theme::{
     self, ACCENT, ACCENT_DEEP, BG, BORDER, DANGER, OK, PANEL, ROW_CUR, ROW_HIT, ROW_HIT_CUR,
-    ROW_ZEBRA, SURFACE, TEXT, TEXT_DIM, TEXT_FAINT, WARN,
+    ROW_HOVER, ROW_ZEBRA, SURFACE, SURFACE_HI, TEXT, TEXT_DIM, TEXT_FAINT, WARN,
 };
 use crate::ui_types::{SubtitleEditMode, UiAction, UiState};
 
 /// 底部控制栏高度（外框，点）
 ///
-/// 构成：上下内边距 8+8 + 进度条 20 + 间距 6 + 按钮行 30 = 72，留 2px 余量。
-/// 进度条挪到了按钮上面（常见播放器的排列），所以比上一版略高一点点；
+/// 构成：上内边距 4 + 进度条 14 + 间距 4 + 按钮行 30 + 下内边距 16 ≈ 68，
+/// 剩下几像素落在底部当余量（面板高度是固定的，多出来的不会把行顶上去）。
+///
+/// 上下内边距**故意不对称**：进度条可见的只有中间 6px，占的 14px 里大半是空，
+/// 所以上面少留、下面多留——按钮行才落在栏的中线上，不贴住窗口底边。
 /// 改这里的数字时，`draw()` 里的行高要跟着对，不然会挤或留空。
 pub const CONTROLS_H: f32 = 74.0;
+/// 控制栏里进度条占的高度（时间轴模式另算，见 `TIMELINE_ROW_H`）。
+///
+/// 可见的轨道只有 6px（悬停 8、手柄直径 9），所以不用给到 20：
+/// 那 20 里大半是空，白占的高度会把下面那行按钮挤到栏底去。
+const PROGRESS_ROW_H: f32 = 14.0;
+/// 控制栏下内边距。底部比顶部多留，按钮行才不贴住窗口底边。
+const CONTROLS_PAD_BOTTOM: f32 = 16.0;
+/// 音量组（喇叭 + 滑块）和倍速按钮之间的间隔（逻辑点）。
+///
+/// 原来是 4，两边挤在一起；滑块又长了 96，喇叭被推到倍速跟前。
+/// 现在滑块缩到 76，这里给到 32：音量组整体往左让出 8px，两组控件分开。
+const VOL_SPEED_GAP: f32 = 32.0;
 /// 方案 2 的进度条要加高到一整条时间轴（上面刻度、中间字幕块、下面音频波形），
 /// 控制栏跟着长这一截。
 ///
@@ -451,7 +466,13 @@ fn draw_with_layout(
         .frame(
             egui::Frame::new()
                 .fill(PANEL)
-                .inner_margin(egui::Margin::symmetric(12, 8)),
+                // 上下不对称：上面 4、下面 16，按钮行才落在栏的中线上
+                .inner_margin(egui::Margin {
+                    left: 12,
+                    right: 12,
+                    top: 2,
+                    bottom: CONTROLS_PAD_BOTTOM as i8,
+                }),
         )
         .show(ui, |ui| {
             // 控制栏空白 = 第二条拖动条：整块先挂一个拖动热区，后面的播放键、
@@ -469,15 +490,13 @@ fn draw_with_layout(
             theme::top_line(ui, ui.max_rect(), BORDER);
             // 进度条在上、按钮在下：和常见播放器一致，手指扫过时先碰到进度
             progress_bar(ui, st, &mut actions);
-            ui.add_space(6.0);
-            // 播放按钮 + 时间码 + 音量 + 全屏
-            // 播放按钮 + 时间码挪到整条控制栏的**正中**，
-            // 右下角那组（倍速 / 音量 / 静音）仍然靠右。
+            ui.add_space(4.0);
+            // 播放按钮 + 时间码挪到整条控制栏的**正中**，            // 右下角那组（倍速 / 音量 / 静音）仍然靠右。
             //
             // 这两拨要挤在同一条横线上，普通布局办不到：
             // 先放谁，另一个就被顶到边上。所以中间组改成浮层画——
             // 横向位置由整条栏算出来，不受右侧组宽度影响。
-            ui.horizontal(|ui| {
+            let row = ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     // 设置齿轮已经搬到画面左上角的悬浮按钮（settings_float），
                     // 控制栏不再放它，右下角保持「静音 / 倍速 / 音量 / 全屏」的原样。
@@ -512,13 +531,16 @@ fn draw_with_layout(
                         if btn.clicked() {
                             actions.push(UiAction::ToggleSpeedMenu {
                                 at: btn.rect.right_top(),
+                                btn: btn.rect,
                             });
                         }
                         btn.on_hover_text(
                             "播放速度：[ / ] 逐级调整，0 恢复 1×（仅在未输入文字时）",
                         );
                     }
-                    ui.add_space(4.0);
+                    // 音量组（喇叭 + 滑块）和倍速之间留宽一点：
+                    // 右边这两个是「改东西」的控件，挤在一起容易点错
+                    ui.add_space(VOL_SPEED_GAP);
                     // 音量条：自绘细轨 + 圆点手柄，量程 0–100。
                     // 不用 egui::Slider：它的厚轨道和大圆点在这条栏里太抢眼。
                     if let Some(v) = volume_slider(ui, st.volume, st.muted) {
@@ -539,8 +561,13 @@ fn draw_with_layout(
             // 用浮层（Area）而不是布局：它不占控制栏的布局空间。
             // 锚点是窗口底边正中，Area 的矩形由内容决定，
             // 所以内容天然以锚点为中心——窗口多宽它都在正中。
+            //
+            // 纵向偏移按**按钮行自己的底边**算（不是写死的内边距）：
+            // 内边距和 item_spacing 加起来多少、时间轴模式下栏变高多少，
+            // 都不用在这里再对一遍数，中间这组永远和音量/倍速同一条中线。
+            let off_y = row.response.rect.bottom() - ui.ctx().viewport_rect().bottom();
             egui::Area::new(egui::Id::unique("controls_center_cluster"))
-                .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -8.0))
+                .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, off_y))
                 .order(egui::Order::Middle)
                 .show(ui.ctx(), |ui| {
                     center_cluster(ui, st, &mut actions);
@@ -737,7 +764,9 @@ fn central_stage(ui: &mut egui::Ui, st: &UiState) -> egui::Rect {
 /// 量程 0–100：以前做到 130，右端多出来的那截是「数字增益」——
 /// 系统音量早就 100 了，再往上只会让人以为音量没调上去，白占地方。
 fn volume_slider(ui: &mut egui::Ui, vol: f64, muted: bool) -> Option<f64> {
-    let w = 96.0;
+    // 96 太长了：滑块一占宽，喇叭那颗按钮就被顶到倍速跟前去。
+    // 缩到五分之四，和倍速之间再留 VOL_SPEED_GAP 的空，音量组整体左移一截。
+    let w = 76.0;
     let (rect, resp) = ui.allocate_exact_size(
         egui::vec2(w, 20.0),
         egui::Sense::click_and_drag(),
@@ -2024,7 +2053,7 @@ fn progress_bar(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>) {
             egui::vec2(ui.available_width(), if st.edit_mode == SubtitleEditMode::Timeline {
                 TIMELINE_ROW_H
             } else {
-                20.0
+                PROGRESS_ROW_H
             }),
             egui::Sense::hover(),
         );
@@ -2131,7 +2160,7 @@ fn progress_bar(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>) {
                     painter.rect_filled(
                         egui::Rect::from_min_max(egui::pos2(x, y0), egui::pos2(x + 1.0, y1)),
                         CornerRadius::ZERO,
-                        theme::WAVE,
+                        wave_col,
                     );
                 }
             }

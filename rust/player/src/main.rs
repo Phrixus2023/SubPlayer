@@ -1013,6 +1013,9 @@ struct PlayerApp {
     settings_btn_x: Option<f32>,
     /// 控制栏的倍速菜单（同一套路的原生浮窗，见 speed_menu.rs）
     speed_menu: Option<speed_menu::SpeedMenu>,
+    /// 倍速按钮的屏幕矩形（物理像素）：菜单开着时点这里算「点的是按钮」，
+    /// 不算「点了外面」，否则第二次点击收不起来。
+    speed_btn_rect: Option<(i32, i32, i32, i32)>,
     /// 时间轴右键菜单（同上，见 timeline_menu.rs）：新建 / 拆分 / 删除字幕块
     timeline_menu: Option<timeline_menu::TimelineMenu>,
     /// 时间轴菜单弹出时记下的「指针时间 + 指针下的行号」。
@@ -3926,13 +3929,19 @@ impl PlayerApp {
         if !menu.is_open() {
             return;
         }
+        // 这一帧点的是倍速按钮本身：由 ToggleSpeedMenu 去收，别在这儿先关一次。
+        // 否则顺序会变成「先当成点了外面关掉 → 再当成没开过又打开」，
+        // 于是第二次点击永远收不起来。
+        let toggling = actions
+            .iter()
+            .any(|a| matches!(a, UiAction::ToggleSpeedMenu { .. }));
         if let Some(i) = menu.poll() {
             if let Some(v) = ui::SPEED_STEPS.get(i) {
                 actions.push(UiAction::SetSpeed(*v));
             }
             return;
         }
-        if menu.away_click() {
+        if !toggling && menu.away_click(self.speed_btn_rect) {
             menu.close();
         }
     }
@@ -3943,7 +3952,7 @@ impl PlayerApp {
     /// 所以能盖住画面；egui 的 ComboBox 下拉层做不到这一点——它的
     /// 绘制内容落在画面矩形里，会被 mpv 的子窗口整块吞掉。
     #[cfg(windows)]
-    fn toggle_speed_menu(&mut self, at: egui::Pos2) {
+    fn toggle_speed_menu(&mut self, at: egui::Pos2, btn: egui::Rect) {
         let ppp = self
             .gui
             .as_ref()
@@ -3968,6 +3977,17 @@ impl PlayerApp {
             owner,
             ((at.x * ppp).round() as i32, (at.y * ppp).round() as i32),
         );
+        // 记下按钮在屏幕上的位置：菜单开着时点这里要算「点的是按钮」，
+        // 由 toggle 去收，不能当成点了外面
+        let (l, t) = crate::caption_edit::client_to_screen(
+            owner,
+            ((btn.left() * ppp).round() as i32, (btn.top() * ppp).round() as i32),
+        );
+        let (r, b) = crate::caption_edit::client_to_screen(
+            owner,
+            ((btn.right() * ppp).round() as i32, (btn.bottom() * ppp).round() as i32),
+        );
+        self.speed_btn_rect = Some((l, t, r, b));
         let items: Vec<String> = ui::SPEED_STEPS
             .iter()
             .map(|v| format!("{}×", ui::format_speed(*v)))
@@ -6633,11 +6653,11 @@ impl PlayerApp {
                         self.toast(e);
                     }
                 }
-                UiAction::ToggleSpeedMenu { at } => {
+                UiAction::ToggleSpeedMenu { at, btn } => {
                     #[cfg(windows)]
-                    self.toggle_speed_menu(at);
+                    self.toggle_speed_menu(at, btn);
                     #[cfg(not(windows))]
-                    let _ = at;
+                    let _ = (at, btn);
                 }
                 UiAction::ToggleFullscreen => self.toggle_fullscreen(),
                 // 自绘标题栏的三个窗口按钮：走 winit 的窗口命令，
@@ -8703,6 +8723,7 @@ fn run() -> Result<()> {
         settings_anchor: None,
             relay_pending: None,
         speed_menu: None,
+        speed_btn_rect: None,
         last_click_at: None,
         positions: Positions::load_default(),
         prefs,
@@ -8934,6 +8955,7 @@ impl PlayerApp {
             relay_pending: None,
         settings_btn_x: None,
         speed_menu: None,
+        speed_btn_rect: None,
         last_click_at: None,
             startup_live: None,
             positions: Positions::default(),
