@@ -2960,6 +2960,13 @@ fn transcribe_modal(
     if scrim.clicked() {
         actions.push(UiAction::CloseNewJob);
     }
+    // 只剩「点空白」一条路显得单薄，Esc 也给一条（不占界面，和点遮罩等价）
+    if ui
+        .ctx()
+        .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        actions.push(UiAction::CloseNewJob);
+    }
 
     let card = egui::Rect::from_center_size(screen.center(), egui::vec2(470.0, 470.0));
     let painter = ui.painter();
@@ -2991,16 +2998,9 @@ fn transcribe_modal(
     let inner = card.shrink(16.0);
     ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
         ui.set_width(inner.width());
+        // 没有「取消」按钮：点卡片外面那层遮罩就关（Esc 也关），
+        // 摆一个和这层遮罩重复的按钮只是多占一行
         new_job_form(ui, jobs, actions);
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if ui
-                .add(theme::ghost_button(crate::i18n::tr("取消")))
-                .clicked()
-            {
-                actions.push(UiAction::CloseNewJob);
-            }
-        });
     });
 }
 
@@ -3101,16 +3101,35 @@ fn new_job_form(ui: &mut egui::Ui, jobs: &mut crate::jobs::Center, actions: &mut
     });
 
     ui.add_space(10.0);
-    let can_submit = !form.paths.is_empty() && !jobs.creating;
-    if ui.add_enabled(can_submit, theme::primary_button(if jobs.creating { crate::i18n::tr("正在创建…") } else { crate::i18n::tr("开始转录") })).clicked() {
-        actions.push(UiAction::SubmitNewJobs);
-    }
-    if jobs.creating {
-        ui.label(RichText::new(crate::i18n::tr("正在依次创建任务，请勿重复提交。")).size(11.0).color(ACCENT));
-    }
+    // 表单状态提示压在左上方，提交按钮单独贴右下角：
+    // 「填完 → 提交」的动作落在右下角是习惯位置，也和左边一堆字段分开
     if !jobs.status.asr_ready {
         ui.add(egui::Label::new(RichText::new(crate::i18n::tr("提示：后端显示识别模型尚未就绪；任务仍可创建，实际开始时可能需要加载模型。")).size(10.5).color(TEXT_FAINT)).wrap());
+        ui.add_space(6.0);
     }
+    let can_submit = !form.paths.is_empty() && !jobs.creating;
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        if ui
+            .add_enabled(
+                can_submit,
+                theme::primary_button(if jobs.creating {
+                    crate::i18n::tr("正在创建…")
+                } else {
+                    crate::i18n::tr("开始转录")
+                }),
+            )
+            .clicked()
+        {
+            actions.push(UiAction::SubmitNewJobs);
+        }
+        if jobs.creating {
+            ui.label(
+                RichText::new(crate::i18n::tr("正在依次创建任务，请勿重复提交。"))
+                    .size(11.0)
+                    .color(ACCENT),
+            );
+        }
+    });
 }
 
 /// 一支小箭头：rake 到箭头尖，靠这点笔画说清方向。
@@ -4854,7 +4873,7 @@ mod tests {
             "仅绘制不应产生任务动作"
         );
 
-        // 转录设置框：模态，字段和取消按钮都在
+        // 转录设置框：模态，字段都在（「取消」已撤，关法是点遮罩或 Esc）
         jobs.show_new = true;
         jobs.form.paths = vec![r"D:\media\a.mp4".into()];
         st.transcribe_open = true;
@@ -4875,11 +4894,30 @@ mod tests {
             "自动保存",
             "拖入文件",
             "开始转录",
-            "取消",
             r"D:\media\a.mp4",
         ] {
             assert!(modal.contains(expected), "新建表单缺少 {expected}");
         }
+        // 「取消」已经去掉：点遮罩或按 Esc 就关，再摆一个按钮是多余的。
+        // 只比整串相等：卡片上的「取消任务」是另一回事，不能算进来
+        let texts = texts_from_shapes(&out.shapes);
+        assert!(
+            !texts.iter().any(|t| t.trim() == "取消"),
+            "新建表单不该再有「取消」按钮"
+        );
+        // 提交按钮贴右下角：卡片中线在屏幕中心（640），字得落在它右边
+        let submit_x = out
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text().contains("开始转录") => Some(t.pos.x),
+                _ => None,
+            })
+            .expect("没画出「开始转录」");
+        assert!(
+            submit_x > 640.0,
+            "「开始转录」应该靠右，实际 x={submit_x}"
+        );
     }
 
 
