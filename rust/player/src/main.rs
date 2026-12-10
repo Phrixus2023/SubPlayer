@@ -1679,7 +1679,7 @@ impl PlayerApp {
             }
             data.push_str(&format!(
                 "{{\\an5\\pos({cx:.0},{cy:.0})\\fs{fs:.0}\\bord2.5\\shad0\\c&HFFFFFF&\\3c&H101010&}}{}\n",
-                ass_escape(&n.text)
+                ass_escape(shown)
             ));
         }
         let sig = {
@@ -5443,7 +5443,7 @@ impl PlayerApp {
                     eprintln!("字幕表已载入：{} 句（{}）", t.rows.len(), t.status);
                     self.replace_table(Some(t));
                     let preferred = self.prefs.get_or("edit_mode", "table");
-                    self.edit_mode = if self.force_table_mode {
+                    let mode = if self.force_table_mode {
                         // 刚建好的任务：直接进「列表编辑字幕」，右侧就是那张表
                         self.force_table_mode = false;
                         SubtitleEditMode::Table
@@ -8540,6 +8540,7 @@ fn run() -> Result<()> {
     let (job_mutation_tx, job_mutation_rx) = mpsc::channel();
     let (offset_tx, offset_rx) = mpsc::channel();
     let (local_translate_tx, local_translate_rx) = mpsc::channel();
+    let (ocr_translate_tx, ocr_translate_rx) = mpsc::channel();
     let (wave_tx, wave_rx) = mpsc::channel();
     let mut app = PlayerApp {
         window: None,
@@ -8781,6 +8782,7 @@ impl PlayerApp {
         let (export_tx, export_rx) = mpsc::channel();
         let (job_mutation_tx, job_mutation_rx) = mpsc::channel();
         let (local_translate_tx, local_translate_rx) = mpsc::channel();
+        let (ocr_translate_tx, ocr_translate_rx) = mpsc::channel();
     let (wave_tx, wave_rx) = mpsc::channel();
         let (offset_tx, offset_rx) = mpsc::channel();
         let (backend_ready_tx, backend_ready_rx) = mpsc::channel();

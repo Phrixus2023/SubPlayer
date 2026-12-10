@@ -643,7 +643,7 @@ fn draw_with_layout(
     // 这里不静默隐藏一个仍处于激活状态的面板。
     if st.edit_mode == SubtitleEditMode::Table {
         if let Some(tbl) = tbl {
-            subtitle_rect = subtitle_sidebar(ui, tbl, &st.languages, st.edit_mode, &mut actions);
+            subtitle_rect = subtitle_sidebar(ui, st, tbl, &mut actions);
         }
     }
 
@@ -1297,14 +1297,22 @@ fn tiny_button(text: impl Into<String>) -> egui::Button<'static> {
 
 /// 侧栏标签：文字 + 计数，选中时一条 2px 强调色下划线。
 /// 比三颗胶囊按钮轻——侧栏里最该抢眼的应该是列表内容本身。
-fn sidebar_tab(ui: &mut egui::Ui, label: &str, count: usize, on: bool) -> egui::Response {
+fn sidebar_tab(
+    ui: &mut egui::Ui,
+    label: &str,
+    count: usize,
+    on: bool,
+    font_size: f32,
+) -> egui::Response {
     let text = format!("{label} {count}");
     let size_galley = ui.painter().layout_no_wrap(
         text.clone(),
-        FontId::proportional(11.5),
+        FontId::proportional(font_size),
         TEXT,
     );
-    let size = egui::vec2(size_galley.size().x + 16.0, 28.0);
+    // 字号大一点时左右留白跟着放宽，否则字会贴到边上
+    let pad = if font_size > 12.0 { 18.0 } else { 16.0 };
+    let size = egui::vec2(size_galley.size().x + pad, 28.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let hot = resp.hovered();
     if ui.is_rect_visible(rect) {
@@ -1317,7 +1325,7 @@ fn sidebar_tab(ui: &mut egui::Ui, label: &str, count: usize, on: bool) -> egui::
         };
         let galley = ui
             .painter()
-            .layout_no_wrap(text, FontId::proportional(11.5), fg);
+            .layout_no_wrap(text, FontId::proportional(font_size), fg);
         let pos = rect.center() - galley.size() / 2.0 - egui::vec2(0.0, 1.0);
         ui.painter().galley(pos, galley, fg);
         if on || hot {
@@ -1580,9 +1588,9 @@ fn media_list(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>, audi
             }
             // 悬停时叠一圈半亮描边：卡片是可点的一张，鼠标上来要有点回应；
             // 当前播放那条本来就是实心强调色边，不再加重。
-            if ui.rect_contains_pointer(card_rect) && !*is_cur {
+            if ui.rect_contains_pointer(card_outer) && !*is_cur {
                 ui.painter().rect_stroke(
-                    card_rect,
+                    card_outer,
                     CornerRadius::same(theme::R_CTRL),
                     Stroke::new(1.0, ACCENT.gamma_multiply(0.55)),
                     egui::StrokeKind::Inside,
@@ -2347,6 +2355,75 @@ fn progress_bar(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>) {
                 egui::StrokeKind::Inside,
             );
         }
+        // 顶帽：块顶上一条 2px 亮线，普通块用 TICK、选中/悬停用强调色。
+        // 有了它一排块才像「一条条卡片」，而不是一片平涂的色块。
+        if shown.width() >= 3.0 {
+            let cap = egui::Rect::from_min_size(shown.min, egui::vec2(shown.width(), 2.0));
+            painter.rect_filled(
+                cap,
+                CornerRadius {
+                    nw: theme::R_TINY,
+                    ne: theme::R_TINY,
+                    sw: 0,
+                    se: 0,
+                },
+                if hot || selected { ACCENT } else { theme::TICK },
+            );
+        }
+        // 块够宽就把原文直接画进去（裁到块内）：校对时不用点开也认得出是哪一句。
+        if shown.width() >= 48.0 {
+            if let Some(txt) = st
+                .cue_texts
+                .get(i)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                let inner = egui::Rect::from_min_max(
+                    egui::pos2(shown.min.x + 6.0, shown.min.y + 2.0),
+                    egui::pos2(shown.max.x - 4.0, shown.max.y),
+                );
+                // 文字底下垫一条半透明暗带：波形是贯穿整条轨的，
+                // 不垫的话波形柱会从字里穿过去，小字根本读不清。
+                let band = egui::Rect::from_min_max(
+                    egui::pos2(shown.min.x + 2.0, shown.center().y - 7.0),
+                    egui::pos2(shown.max.x - 2.0, shown.center().y + 8.0),
+                );
+                painter.rect_filled(
+                    band,
+                    CornerRadius::same(2),
+                    theme::BG.gamma_multiply(0.72),
+                );
+                painter.with_clip_rect(inner).text(
+                    egui::pos2(inner.left(), shown.center().y + 1.0),
+                    egui::Align2::LEFT_CENTER,
+                    txt,
+                    egui::FontId::proportional(11.0),
+                    if hot || selected {
+                        theme::TEXT
+                    } else {
+                        theme::TEXT_DIM
+                    },
+                );
+            }
+        }
+        // 悬停信息牌：起止 + 时长 + 原文。块太窄看不全时靠它一次给全。
+        if under_pointer && !seek_dragging && !mine_in_hand {
+            let mut label = format!(
+                "{} → {} · {:.2}s",
+                clock_precise(*start),
+                clock_precise(*end),
+                end - start
+            );
+            if let Some(t) = st.cue_texts.get(i) {
+                let one = t.replace('\n', " ");
+                let one = one.trim();
+                if !one.is_empty() {
+                    label.push_str("  ");
+                    label.push_str(one);
+                }
+            }
+            hover_chip = Some((block.center().x, label));
+        }
         // 宽到 20px 以上才有「两端」可言：更窄的时候只做整块平移，
         // 否则 1px 的块永远只会被当成拖端点，整句挪不动。
         let grabbable = x1 - x0 >= 20.0;
@@ -2460,6 +2537,28 @@ fn progress_bar(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>) {
             CornerRadius::same(theme::R_TINY),
             ACCENT,
         );
+        // 播放头时间牌：刻度带里跟着指针走的小标签，拖动时显示的是鼠标处的时间。
+        // 没有它就只能靠刻度估位置，拖块时对不上小数位。
+        let label = clock_precise(drag_t.unwrap_or(played_to));
+        let font = egui::FontId::proportional(10.0);
+        let w = painter
+            .layout_no_wrap(label.clone(), font.clone(), theme::BG)
+            .size()
+            .x
+            + 10.0;
+        let mut cx = x_play + 6.0;
+        if cx + w > rect.right() {
+            cx = x_play - 6.0 - w;
+        }
+        let chip = egui::Rect::from_min_size(egui::pos2(cx, rect.top() + 0.5), egui::vec2(w, 14.0));
+        painter.rect_filled(chip, CornerRadius::same(theme::R_CTRL), ACCENT);
+        painter.text(
+            egui::pos2(chip.left() + 5.0, chip.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            font,
+            theme::BG,
+        );
     } else {
         // 把手：静止时是小圆点，指上去变大并带一圈光晕
         let knob = egui::pos2(x_play, rail.center().y);
@@ -2468,6 +2567,65 @@ fn progress_bar(ui: &mut egui::Ui, st: &UiState, actions: &mut Vec<UiAction>) {
             painter.circle_filled(knob, knob_r + 5.0, ACCENT.gamma_multiply(0.22));
         }
         painter.circle_filled(knob, knob_r, Color32::WHITE);
+    }
+
+    if timeline {
+        // 悬停信息牌：画在刻度带里、跟着块走。纯绘制，不建 widget，
+        // 所以不会从整条轨手里抢走按下事件（块能拖全靠整条轨那一个 widget）。
+        if let Some((cx, label)) = hover_chip {
+            let font = egui::FontId::proportional(11.0);
+            let w = (painter
+                .layout_no_wrap(label.clone(), font.clone(), theme::TEXT)
+                .size()
+                .x
+                + 14.0)
+                .min(380.0);
+            let h = 15.0;
+            let x = (cx - w * 0.5).clamp(rect.left(), (rect.right() - w).max(rect.left()));
+            let chip = egui::Rect::from_min_size(egui::pos2(x, rect.top() + 0.5), egui::vec2(w, h));
+            painter.rect_filled(chip, CornerRadius::same(theme::R_CTRL), theme::SURFACE_HI);
+            painter.rect_stroke(
+                chip,
+                CornerRadius::same(theme::R_CTRL),
+                Stroke::new(1.0, theme::BORDER),
+                egui::StrokeKind::Inside,
+            );
+            let inner = egui::Rect::from_min_max(
+                egui::pos2(chip.left() + 7.0, chip.top()),
+                egui::pos2(chip.right() - 7.0, chip.bottom()),
+            );
+            painter.with_clip_rect(inner).text(
+                egui::pos2(inner.left(), chip.center().y),
+                egui::Align2::LEFT_CENTER,
+                label,
+                font,
+                theme::TEXT,
+            );
+        }
+
+        // 底部全片视口条：放大之后能一眼看出「现在看的是全片哪一段」。
+        // 只画不碰，不新增手势（整条轨的点击/拖动已经排满了）。
+        let mini = egui::Rect::from_min_max(
+            egui::pos2(rail.left(), rail.bottom() + 1.0),
+            egui::pos2(rail.right(), rect.bottom()),
+        );
+        if mini.height() >= 1.0 {
+            painter.rect_filled(mini, CornerRadius::same(1), theme::RAIL);
+            let full = dur.max(0.001);
+            let v0 = mini.left() + (view_start / full).clamp(0.0, 1.0) as f32 * mini.width();
+            let v1 =
+                mini.left() + ((view_start + view_span) / full).clamp(0.0, 1.0) as f32 * mini.width();
+            let win = egui::Rect::from_min_max(
+                egui::pos2(v0, mini.top()),
+                egui::pos2(v1.max(v0 + 2.0), mini.bottom()),
+            );
+            let zoomed = view_span < dur * 0.999;
+            painter.rect_filled(
+                win,
+                CornerRadius::same(1),
+                if zoomed { ACCENT_DEEP } else { theme::TICK },
+            );
+        }
     }
 
     let pointer = if response.dragged() || response.drag_stopped() {
@@ -2739,7 +2897,7 @@ fn subtitle_sidebar(
                 .fill(PANEL)
                 .inner_margin(egui::Margin::symmetric(10, 6)),
         )
-        .show(ui, |ui| table_ui(ui, tbl, languages, mode, actions));
+        .show(ui, |ui| table_ui(ui, st, tbl, actions));
     let rect = panel.response.rect;
 
     // 自己画左侧 6px 拖拽条：宽度存在 SegTable 里，只响应明确的鼠标拖拽，
@@ -2905,10 +3063,10 @@ fn ocr_pick_modal(ui: &mut egui::Ui, lines: &[(String, f32)], actions: &mut Vec<
                 ui.painter()
                     .rect_filled(rect, CornerRadius::same(theme::R_CTRL), SURFACE);
             }
-            // 文本区左边、右边留出置信度的位置，长句裁掉而不是压到百分比上
+            // 文本区左边；右边留给置信度，长句裁掉而不是压上去
             let text_area = egui::Rect::from_min_max(
                 rect.left_top() + egui::vec2(8.0, 0.0),
-                egui::pos2(rect.right() - 46.0, rect.bottom()),
+                egui::pos2(rect.right() - 44.0, rect.bottom()),
             );
             ui.painter().with_clip_rect(text_area).text(
                 text_area.left_center(),
@@ -3607,18 +3765,8 @@ fn table_ui(
                 ui.ctx().memory_mut(|m| m.request_focus(qid));
             }
         }
-        // 识图：抓当前这一帧认字（画面里烙进去的外语字幕只能这么读）。
-        // 只在表可编辑时给——识别结果要落成一句字幕。
-        if ui
-            .add_enabled(
-                tbl.editable(),
-                theme::plain_button("识图"),
-            )
-            .on_hover_text("识别画面里的文字，插到当前播放位置 (O)")
-            .clicked()
-        {
-            actions.push(UiAction::OcrFrame);
-        }
+        // 识图入口只在「画面文字」页签里：认出来的字记进那一轨，不落对白表，
+        // 摆在这一排容易让人以为它给对白表用。快捷键 O 仍然哪儿都能按。
         // 两种表同一套按钮：另存为、偏移、重置偏移都在。
         // 差异只在下层——本地表的偏移是真改时间并写回文件，任务表是挂到 job 上。
         {
@@ -3726,7 +3874,20 @@ fn table_ui(
                     );
                 };
                 let (r, _) = ui.allocate_exact_size(egui::vec2(idx_w, 14.0), egui::Sense::hover());
-                text_at(ui, r, "#");
+                // 序号列右对齐，表头跟着数据行走同一条右边线
+                let g = ui.painter().layout_no_wrap(
+                    "#".to_string(),
+                    egui::FontId::proportional(11.0),
+                    TEXT_DIM,
+                );
+                ui.painter().galley(
+                    egui::pos2(
+                        r.right() - 10.0 - g.size().x,
+                        r.center().y - g.size().y * 0.5,
+                    ),
+                    g,
+                    TEXT_DIM,
+                );
                 let (r, _) = ui.allocate_exact_size(egui::vec2(time_w, 14.0), egui::Sense::hover());
                 text_at(ui, r, crate::i18n::tr("时间"));
                 // 原文/译文：列名 + 对调箭头当成一组压在列中心，箭头贴在列名右侧
@@ -3826,9 +3987,21 @@ fn table_ui(
 
     // 行距收紧到 2px：表格要的是“密”，上下各 6px 会显得稀稀拉拉
     ui.spacing_mut().item_spacing.y = 2.0;
-    let step_y = ROW_H + ui.spacing().item_spacing.y;
+    // 行高是内容撑出来的（TextEdit 比 ROW_H 高几像素），虚拟滚动必须按真实行高算：
+    // 拿 ROW_H 喂 show_rows，总高会被低估——滚动条偏长，最后几行滚不到，
+    // 「跳到第 N 行」的偏移也会算偏。行高各行一致，量上一帧的就行
+    // （Id 必须跨帧稳定，`Id::unique` 每帧都换钥匙，读不到上一帧的值）。
+    let row_h_id = ui.make_persistent_id("sub_row_h");
+    let row_h = ui
+        .data(|d| d.get_temp::<f32>(row_h_id))
+        .unwrap_or(ROW_H)
+        .clamp(ROW_H, ROW_H + 16.0);
+    let step_y = row_h + ui.spacing().item_spacing.y;
     let view_h = ui.available_height();
-    let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
+    // 和对白表共用抽屉的还有画面文字列表，两个滚动区必须分开记位置
+    let mut scroll = egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .id_salt("tbl-scroll");
     // 找下一处优先于跟随播放：用户刚按的键，得先满足它
     let jump = tbl
         .find
@@ -3858,8 +4031,20 @@ fn table_ui(
     let fine = ui.input(|i| i.modifiers.shift);
     let filtering = visible.is_some();
     let rows = &mut tbl.rows;
+    // 行高其实是内容撑出来的（TextEdit 比 ROW_H 高几像素，各行之间还可能差一两像素），
+    // 悬停带按「这一行顶到下一行顶」算：既不留死区，也不会两行同时命中。
+    // 第一行没有上一行可量，用上一帧量到的步长兜底；
+    // 这个 Id 必须跨帧稳定，`Id::unique` 每帧都换钥匙，读不到上一帧的值。
+    let step_id = ui.make_persistent_id("sub_row_step");
+    let mut step = ui.data(|d| d.get_temp::<f32>(step_id)).unwrap_or(ROW_H + 6.0);
+    let mut prev_top: Option<f32> = None;
+    // 记住第一对相邻行量出来的步长：下一帧第一行要用的就是它（自己的行高），
+    // 而不是列表末尾那对行的
+    let mut first_step: Option<f32> = None;
+    // 本帧量到的最大行高，留给下一帧的虚拟滚动用
+    let mut max_row_h = 0.0f32;
 
-    scroll.show_rows(ui, ROW_H, shown, |ui, range| {
+    scroll.show_rows(ui, row_h, shown, |ui, range| {
         for k in range {
             let i = match &visible {
                 Some(v) => v[k],
@@ -3869,13 +4054,37 @@ fn table_ui(
             let is_cur = cur == Some(i);
             let is_cur_hit = cur_hit == Some(i);
             let is_hit = !filtering && hit_rows.binary_search(&i).is_ok();
-            egui::Frame::new()
+            // 行矩形按几何算：行是虚拟滚动里固定步长排的，`ui.cursor()` 就是这一行的顶。
+            // 不能用 `max_rect()` 判断悬停——子控件加进来之前它是「剩余空间」，
+            // 会把下面几行也算成悬停。
+            let row_top = ui.cursor().top();
+            if let Some(p) = prev_top {
+                if row_top > p {
+                    step = row_top - p;
+                    if first_step.is_none() {
+                        first_step = Some(step);
+                    }
+                }
+            }
+            prev_top = Some(row_top);
+            let row_rect = egui::Rect::from_min_max(
+                egui::pos2(ui.max_rect().left(), row_top),
+                // 下沿收半像素：Rect::contains 是闭区间，不收的话
+                // 两行交界那一像素会同时命中上下两行
+                egui::pos2(ui.max_rect().right(), row_top + (step - 0.5).max(1.0)),
+            );
+            let hovered = ui.rect_contains_pointer(row_rect);
+            let row_frame = egui::Frame::new()
                 .fill(if is_cur_hit {
                     ROW_HIT_CUR
                 } else if is_cur {
                     ROW_CUR
                 } else if is_hit {
                     ROW_HIT
+                } else if hovered {
+                    // 悬停底色只给「没有更重要状态」的行：当前行/命中行已经有自己的颜色，
+                    // 再叠一层悬停色会把它们和普通行混在一起
+                    ROW_HOVER
                 } else if i % 2 == 1 {
                     // 斑马纹：行高小，纯靠间距容易看串行
                     ROW_ZEBRA
@@ -3884,37 +4093,40 @@ fn table_ui(
                 })
                 .inner_margin(egui::Margin::ZERO)
                 .show(ui, |ui| {
-                    let row_rect = ui.max_rect();
-                    if is_cur || is_cur_hit {
-                        // 左边一条强调色：当前播放行 2px，当前命中那处 3px
-                        let w = if is_cur_hit { 3.0 } else { 2.0 };
-                        ui.painter().rect_filled(
-                            egui::Rect::from_min_size(
-                                row_rect.left_top(),
-                                egui::vec2(w, row_rect.height()),
-                            ),
-                            0.0,
-                            ACCENT,
-                        );
-                    }
                     ui.horizontal(|ui| {
-                        ui.add_sized(
-                            [idx_w, ROW_H],
-                            egui::Label::new(
-                                RichText::new(format!("{}", i + 1))
-                                    .small()
-                                    .monospace()
-                                    .color(if is_cur { ACCENT } else { TEXT_DIM }),
-                            ),
+                        // 序号右对齐：个位数和两位数混在一起时，左对齐会让数字列参差不齐
+                        let (idx_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(idx_w, ROW_H), egui::Sense::hover());
+                        ui.painter().text(
+                            egui::pos2(idx_rect.right() - 10.0, idx_rect.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            format!("{}", i + 1),
+                            egui::FontId::monospace(12.0),
+                            if is_cur {
+                                ACCENT
+                            } else if hovered {
+                                TEXT
+                            } else {
+                                TEXT_DIM
+                            },
                         );
                         let _ = ui.scope(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
                             if editable {
-                                if nudge_btn(ui, "−")
-                                    .on_hover_text("整句提前 0.1 秒")
-                                    .clicked()
-                                {
-                                    nudges.push((i, -0.1));
+                                // ±0.1 秒微调按钮平时藏起来，整行干净；鼠标落到这一行才出现。
+                                // 宽度必须照旧占位，否则按钮一出现整行内容就左右跳。
+                                if hovered {
+                                    if nudge_btn(ui, "−")
+                                        .on_hover_text("整句提前 0.1 秒")
+                                        .clicked()
+                                    {
+                                        nudges.push((i, -0.1));
+                                    }
+                                } else {
+                                    ui.allocate_exact_size(
+                                        egui::vec2(18.0, ROW_H - 4.0),
+                                        egui::Sense::hover(),
+                                    );
                                 }
                             }
                             // 提示自己带换行：这一句在小字号下接近 300px，
@@ -3947,11 +4159,18 @@ fn table_ui(
                             )
                             .on_hover_text(format!("结尾 {drag_tip}"));
                             if editable {
-                                if nudge_btn(ui, "+")
-                                    .on_hover_text("整句推后 0.1 秒")
-                                    .clicked()
-                                {
-                                    nudges.push((i, 0.1));
+                                if hovered {
+                                    if nudge_btn(ui, "+")
+                                        .on_hover_text("整句推后 0.1 秒")
+                                        .clicked()
+                                    {
+                                        nudges.push((i, 0.1));
+                                    }
+                                } else {
+                                    ui.allocate_exact_size(
+                                        egui::vec2(18.0, ROW_H - 4.0),
+                                        egui::Sense::hover(),
+                                    );
                                 }
                             }
                             // 拖动：按指针位移换算成秒，夹紧在 table 里做
@@ -3991,6 +4210,12 @@ fn table_ui(
                             if src.has_focus() {
                                 focus_row = Some(i);
                             }
+                            // 文本被这一栏截断时，悬停给全文；正在输入的那一格不弹，免得挡住字
+                            if !src.has_focus() {
+                                if let Some(tip) = truncated_tip(ui, &r.text, src_w - 8.0) {
+                                    src.on_hover_text(tip);
+                                }
+                            }
                             let dst = ui.add_sized(
                                 [dst_w, ROW_H],
                                 egui::TextEdit::singleline(&mut r.translation)
@@ -4006,14 +4231,22 @@ fn table_ui(
                             if dst.has_focus() {
                                 focus_row = Some(i);
                             }
+                            if !dst.has_focus() {
+                                if let Some(tip) = truncated_tip(ui, &r.translation, dst_w - 8.0) {
+                                    dst.on_hover_text(tip);
+                                }
+                            }
                         } else {
                             // 只读态：用 Label，别让人以为能改
-                            ui.add_sized(
+                            let src = ui.add_sized(
                                 [src_w, ROW_H],
                                 egui::Label::new(RichText::new(&r.text).color(TEXT))
                                     .truncate(),
                             );
-                            ui.add_sized(
+                            if let Some(tip) = truncated_tip(ui, &r.text, src_w - 8.0) {
+                                src.on_hover_text(tip);
+                            }
+                            let dst = ui.add_sized(
                                 [dst_w, ROW_H],
                                 egui::Label::new(
                                     RichText::new(if r.translation.is_empty() {
@@ -4025,10 +4258,35 @@ fn table_ui(
                                 )
                                 .truncate(),
                             );
+                            if let Some(tip) = truncated_tip(ui, &r.translation, dst_w - 8.0) {
+                                dst.on_hover_text(tip);
+                            }
                         }
                     });
                 });
+            // 左边一条强调色：当前播放行 2px，当前命中那处 3px。
+            // 必须按这一行实际的框画——Frame 里的 max_rect 是「剩余空间」，
+            // 高度会一路伸到列表底，条就会顺着当前行往下拖一整条。
+            max_row_h = max_row_h.max(row_frame.response.rect.height());
+            if is_cur || is_cur_hit {
+                let w = if is_cur_hit { 3.0 } else { 2.0 };
+                let fr = row_frame.response.rect;
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(fr.left_top(), egui::vec2(w, fr.height())),
+                    0.0,
+                    ACCENT,
+                );
+            }
         }
+    });
+    // 这一帧量到的步长留给下一帧的第一行用
+    ui.data_mut(|d| d.insert_temp(step_id, first_step.unwrap_or(step)));
+    // 行高同样留给下一帧：虚拟滚动按它算总高和可见范围
+    ui.data_mut(|d| {
+        d.insert_temp(
+            row_h_id,
+            if max_row_h > 0.0 { max_row_h } else { row_h },
+        )
     });
 
     tbl.focus_row = focus_row;
@@ -4201,12 +4459,49 @@ fn find_bar(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
     }
 }
 
-/// 表格行里的「−」「+」小按钮：整句平移 0.1 秒
+/// 文本在 `avail` 宽度里放不下时返回全文（给悬停提示用），放得下返回 None。
+///
+/// 量宽度用 Body 字号：`TextEdit::singleline` 和 `Label` 默认都吃这一档。
+fn truncated_tip(ui: &egui::Ui, text: &str, avail: f32) -> Option<String> {
+    let t = text.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let font = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Body)
+        .cloned()
+        .unwrap_or_else(|| egui::FontId::proportional(14.0));
+    let w = ui
+        .painter()
+        .layout_no_wrap(t.to_string(), font, TEXT)
+        .size()
+        .x;
+    (w > avail).then(|| t.to_string())
+}
+
+/// 表格行里的「−」「+」小按钮：整句平移 0.1 秒。
+///
+/// 手绘，不用 `Button`：Button 的最小高度（interact_size.y + 内边距）比行高还高，
+/// 按钮一出现就把整行撑高 3px，下面所有行跟着往下跳——鼠标划过列表会抖。
+/// 这里固定占 18×(ROW_H-4)，和隐藏时的占位块一模一样，出现/消失不改变布局。
 fn nudge_btn(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    ui.add_sized(
-        [18.0, ROW_H - 4.0],
-        egui::Button::new(RichText::new(label).size(12.0)).frame(false),
-    )
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(18.0, ROW_H - 4.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(theme::R_TINY), SURFACE_HI);
+    }
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(12.0),
+        if resp.hovered() { TEXT } else { TEXT_FAINT },
+    );
+    resp
 }
 
 /// 时间列里的一个可拖把手：横向拖动它，改这一端的时间。
@@ -4739,6 +5034,7 @@ mod tests {
     fn subtitle_sidebar_drag_width_survives_window_changes() {
         let ctx = egui::Context::default();
         let mut tbl = table(vec![seg("你好")]);
+        let st = state(true);
         let frame = |ctx: &egui::Context, tbl: &mut SegTable, width: f32, events: Vec<egui::Event>| {
             let mut input = egui::RawInput::default();
             input.screen_rect = Some(egui::Rect::from_min_size(
@@ -4749,7 +5045,7 @@ mod tests {
             let mut rect = egui::Rect::NOTHING;
             let mut actions = Vec::new();
             let mut out = ctx.run_ui(input, |ui| {
-                rect = subtitle_sidebar(ui, tbl, &[], SubtitleEditMode::Table, &mut actions);
+                rect = subtitle_sidebar(ui, &st, tbl, &mut actions);
             });
             out.textures_delta.clear();
             rect

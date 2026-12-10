@@ -984,7 +984,7 @@ impl SegTable {
                 .map(|(o, _)| o)
                 .unwrap_or_default()
         };
-        let out = match ext.as_str() {
+        let (out, wrote) = match ext.as_str() {
             "ass" | "ssa" => {
                 if original.is_empty() {
                     return Err("原字幕内容已丢失，无法导出 ASS".to_string());

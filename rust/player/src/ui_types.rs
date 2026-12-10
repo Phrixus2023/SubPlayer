@@ -201,7 +201,10 @@ pub enum UiAction {
     SetSpeed(f64),
     /// 点开播放倍速菜单；`at` 是按钮的右上角（egui 点）。
     /// 菜单是原生浮窗，由 main 照着这个锚点往上弹。
-    ToggleSpeedMenu { at: egui::Pos2 },
+    ///
+    /// `btn` 是按钮自己的矩形：菜单开着时再点这个位置要算「点的是按钮」，
+    /// 不能当成点了外面（否则一按就先关，松手又被重新打开）。
+    ToggleSpeedMenu { at: egui::Pos2, btn: egui::Rect },
     ToggleFullscreen,
     /// 窗口置顶开关（始终在最前）
     ToggleAlwaysOnTop,

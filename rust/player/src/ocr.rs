@@ -78,7 +78,9 @@ pub fn load_notes(path: &Path) -> Vec<Note> {
             // 后面两列是文字块宽高；老文件只有五列，给个默认块大小
             let w: f32 = parts.next().and_then(|v| v.trim().parse().ok()).unwrap_or(0.22);
             let h: f32 = parts.next().and_then(|v| v.trim().parse().ok()).unwrap_or(0.09);
-            Some(Note { start, end, text, x, y, w, h })
+            // 第八列是译文；老文件（只有七列）没有这一列，留空
+            let translation = parts.next().unwrap_or("").to_string();
+            Some(Note { start, end, text, translation, x, y, w, h })
         })
         .collect()
 }
@@ -258,6 +260,7 @@ mod tests {
                 start: 1.0,
                 end: 2.5,
                 text: "画面上的字".into(),
+                translation: "画面上的字（译文）".into(),
                 x: 0.5,
                 y: 0.8,
                 w: 0.22,
@@ -267,6 +270,7 @@ mod tests {
                 start: 3.0,
                 end: 4.0,
                 text: "第二行\t带制表符".into(),
+                translation: String::new(),
                 x: 0.2,
                 y: 0.1,
                 w: 0.3,
@@ -277,12 +281,27 @@ mod tests {
         let back = load_notes(&path);
         assert_eq!(back.len(), 2);
         assert_eq!(back[0].text, "画面上的字");
+        assert_eq!(back[0].translation, "画面上的字（译文）");
+        assert_eq!(back[1].translation, "", "没译文就留空");
         assert_eq!(back[0].start, 1.0);
         assert!((back[0].x - 0.5).abs() < 1e-4);
         // 制表符会把 TSV 切错，落盘前必须换成空格
         assert_eq!(back[1].text, "第二行 带制表符");
         save_notes(&path, &[]).unwrap();
         assert!(!path.exists(), "空表应该把文件删掉");
+    }
+
+    #[test]
+    fn old_seven_column_notes_still_load() {
+        // 老文件只有七列（没有译文列），必须照读不误
+        let path = std::env::temp_dir().join(format!("subplayer_ocr_old_{}.tsv", std::process::id()));
+        std::fs::write(&path, "158.080\t160.600\t0.4974\t0.8653\t木曽アキラ\t0.2400\t0.0400\n").unwrap();
+        let back = load_notes(&path);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].text, "木曽アキラ");
+        assert!(back[0].translation.is_empty());
+        assert!((back[0].y - 0.8653).abs() < 1e-4);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
