@@ -12,11 +12,11 @@ Windows 10/11 · Rust + egui + libmpv for the UI · Python backend bound to `127
 
 **English** · [中文](README.zh-CN.md)
 
-![Workbench: player on the left, subtitle table on the right](docs/images/main-workbench-0.6.0.png)
+![Workbench: player on the left, subtitle table on the right](docs/images/main-workbench-0.8.0.png)
 
 The UI ships in 11 languages and you can switch at any time in Settings. The same workbench, in English:
 
-![English UI: Subtitle list · 40 lines, Time / Original / Translation in the table](docs/images/main-workbench-en-0.6.0.png)
+![English UI: Subtitle list · 40 lines, Time / Original / Translation in the table](docs/images/main-workbench-en-0.8.0.png)
 
 ## What makes it different
 
@@ -31,11 +31,11 @@ The UI ships in 11 languages and you can switch at any time in Settings. The sam
 
 The settings card pulled out by the top-bar button (native GDI popup, outside egui's paint budget):
 
-![Settings menu](docs/images/settings-menu-0.6.0.png)
+![Settings menu](docs/images/settings-menu-0.8.0.png)
 
 The model page lists every weight it *should* have; missing ones download with a single click (ModelScope → HF mirror → HuggingFace, three-source probing with resumed shards). The rows above it are this machine's runtime environment and VRAM budget:
 
-![Model settings](docs/images/model-settings-0.6.0.png)
+![Model settings](docs/images/model-settings-0.8.0.png)
 
 ## Three ways to edit subtitles
 
@@ -58,7 +58,7 @@ Subtitles aren't something you "tweak before exporting" — they are the working
 - Right-click empty space to **add a subtitle block**, right-click a block to **split this line** — that's where you patch missed lines and cut long ones
 - Best for fixing ±0.3 s ASR drift, handling overlaps, and re-timing to the cut
 
-![Timeline editing: ruler strip + block track, the highlighted block is the current line](docs/images/timeline-edit-0.6.0.png)
+![Timeline editing: ruler strip + block track, the highlighted block is the current line](docs/images/timeline-edit-0.8.0.png)
 
 You can also edit in place over the picture: click a displayed subtitle, type, press Enter — with a **Split** button next to it to turn one line into two.
 

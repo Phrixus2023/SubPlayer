@@ -228,6 +228,9 @@ const TABLE: &[(&str, [&str; 10])] = &[
     ("已置顶", ["On", "オン", "켜짐", "Вкл.", "Activé", "An", "Activado", "Ativado", "Attivo", "روشن"]),
     ("未置顶", ["Off", "オフ", "꺼짐", "Выкл.", "Désactivé", "Aus", "Desactivado", "Desativado", "Disattivo", "خاموش"]),
     ("字幕", ["Subtitles", "字幕", "자막", "Субтитры", "Sous-titres", "Untertitel", "Subtítulos", "Legendas", "Sottotitoli", "زیرنویس"]),
+    ("无字幕", ["No subtitles", "字幕なし", "자막 없음", "Без субтитров", "Sans sous-titres", "Keine Untertitel", "Sin subtítulos", "Sem legendas", "Nessun sottotitolo", "بدون زیرنویس"]),
+    ("画面文字", ["Screen text", "画面文字", "화면 글자", "Текст в кадре", "Texte à l'écran", "Bildtext", "Texto en pantalla", "Texto na tela", "Testo a schermo", "متن تصویر"]),
+    ("置顶", ["On top", "最前面", "고정", "Сверху", "Épingler", "Anheften", "Fijar", "Fixar", "Fissa", "سنجاق"]),
     ("模型", ["Models", "モデル", "모델", "Модели", "Modèles", "Modelle", "Modelos", "Modelos", "Modelli", "مدل ها"]),
     ("任务中心", ["Tasks", "タスク", "작업 센터", "Задачи", "Tâches", "Aufgaben", "Tareas", "Tarefas", "Attività", "مرکز کارها"]),
     ("界面语言", ["Language", "表示言語", "언어", "Язык интерфейса", "Langue", "Sprache", "Idioma", "Idioma", "Lingua", "زبان رابط"]),
@@ -431,6 +434,15 @@ const TABLE: &[(&str, [&str; 10])] = &[
     ("时长过长", ["Too long", "長すぎる", "너무 김", "Слишком длинно", "Trop long", "Zu lang", "Demasiado largo", "Muito longo", "Troppo lungo", "خیلی بلند"]),
     ("与上一句重复", ["Same as the line above", "前の文と同じ", "이전 줄과 같음", "Повтор предыдущей", "Identique à la ligne précédente", "Gleich wie die Zeile darüber", "Igual que la anterior", "Igual à anterior", "Uguale alla precedente", "مثل جمله بالایی"]),
     ("每秒字数过多", ["Too dense", "文字が多すぎる", "글자가 너무 많음", "Слишком плотно", "Trop dense", "Zu dicht", "Demasiado denso", "Denso demais", "Troppo denso", "متن بیش از حد فشرده"]),
+    // ---- 0.8.0 补漏：字幕表视图切换、识图轨里的右键项 ----
+    ("时间轴", ["Timeline", "タイムライン", "타임라인", "Таймлайн", "Timeline", "Zeitleiste", "Línea de tiempo", "Linha do tempo", "Timeline", "خط زمان"]),
+    ("识图", ["Read frame", "画像を読む", "화면 인식", "Распознать кадр", "Lire l'image", "Bild lesen", "Leer imagen", "Ler imagem", "Leggi immagine", "خواندن تصویر"]),
+    ("没有这条", ["No such line", "該当なし", "항목 없음", "Нет такой строки", "Aucune ligne", "Keine solche Zeile", "Sin esa línea", "Sem essa linha", "Nessuna riga", "چنین خطی نیست"]),
+    ("删除这条", ["Delete this line", "この行を削除", "이 줄 삭제", "Удалить строку", "Supprimer la ligne", "Zeile löschen", "Eliminar línea", "Excluir linha", "Elimina riga", "حذف این خط"]),
+    ("这条没翻译", ["Not translated", "未翻訳", "번역 없음", "Без перевода", "Non traduit", "Nicht übersetzt", "Sin traducir", "Sem tradução", "Non tradotto", "ترجمه نشده"]),
+    ("（没有字幕文件，这份关掉就不留了）", ["(No subtitle file — this track is gone once closed)", "（字幕ファイルがないため、閉じると残りません）", "（자막 파일이 없어 닫으면 사라집니다）", "(Файла субтитров нет — при закрытии не сохранится)", "(Pas de fichier de sous-titres — perdu à la fermeture)", "(Keine Untertiteldatei — beim Schließen verloren)", "(Sin archivo de subtítulos: se pierde al cerrar)", "(Sem arquivo de legendas: some ao fechar)", "(Nessun file di sottotitoli: si perde alla chiusura)", "(بدون فایل زیرنویس، با بستن از بین می رود)"]),
+    ("· 导出的就是当前字幕文件，画面文字轨没并进去（会显示两遍）", ["· The export is the current subtitle file; the screen-text track is not merged in (it would show twice)", "· 書き出すのは今の字幕ファイルのみ。画面文字トラックは併合されません（二重表示になるため）", "· 지금 자막 파일만 내보냅니다. 화면 글자 트랙은 합치지 않습니다(두 번 보임)", "· Экспорт — текущий файл субтитров; дорожка текста в кадре не сливается (иначе задвоится)", "· L'export est le fichier de sous-titres actuel ; la piste texte à l'écran n'est pas fusionnée (doublon)", "· Export ist die aktuelle Untertiteldatei; die Bildtext-Spur wird nicht eingemischt (sonst doppelt)", "· La exportación es el archivo actual; la pista de texto en pantalla no se fusiona (se vería dos veces)", "· A exportação é o arquivo atual; a faixa de texto na tela não é mesclada (apareceria duas vezes)", "· L'export è il file attuale; la traccia testo a schermo non viene unita (si vedrebbe doppio)", "· خروجی همان فایل زیرنویس فعلی است؛ لایه متن تصویر ادغام نمی شود (دو بار دیده می شود)"]),
+    ("转录：在右侧列表里右键那个视频 →「转录」", ["Transcribe: right-click the video in the list → Transcribe", "文字起こし：右の一覧で動画を右クリック →「文字起こし」", "전사: 오른쪽 목록에서 영상 우클릭 → 전사", "Расшифровка: правый клик по видео в списке → «Расшифровать»", "Transcription : clic droit sur la vidéo dans la liste → Transcrire", "Transkription: Rechtsklick auf das Video in der Liste → Transkribieren", "Transcribir: clic derecho en el vídeo de la lista → Transcribir", "Transcrever: clique com o botão direito no vídeo da lista → Transcrever", "Trascrivi: clic destro sul video nell'elenco → Trascrivi", "رونویسی: در فهرست روی ویدیو راست کلیک کنید → رونویسی"]),
 ];
 
 #[cfg(test)]
@@ -467,7 +479,7 @@ mod tests {
         let _guard = LANG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_current("en");
         assert_eq!(tr("任务中心"), "Tasks");
-        assert_eq!(tr("这条没翻译"), "这条没翻译");
+        assert_eq!(tr("这条还没进表"), "这条还没进表");
         set_current("zh");
     }
 

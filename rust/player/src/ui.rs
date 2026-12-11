@@ -292,9 +292,17 @@ fn draw_with_layout(
                 // 不再区分「本地」——字幕表里看到的一律来自本机文件。
                 ui.add_space(6.0);
                 if st.has_table {
-                    ui.label(RichText::new("字幕").size(10.5).color(OK));
+                    ui.label(
+                        RichText::new(crate::i18n::tr("字幕"))
+                            .size(10.5)
+                            .color(OK),
+                    );
                 } else {
-                    ui.label(RichText::new("无字幕").size(10.5).color(TEXT_FAINT));
+                    ui.label(
+                        RichText::new(crate::i18n::tr("无字幕"))
+                            .size(10.5)
+                            .color(TEXT_FAINT),
+                    );
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -341,7 +349,7 @@ fn draw_with_layout(
                     // 钉住时整格实心强调色，再点取消。
                     let pin = text_button(
                         ui,
-                        "置顶",
+                        crate::i18n::tr("置顶"),
                         st.always_on_top,
                         if st.always_on_top {
                             "点一下取消置顶"
