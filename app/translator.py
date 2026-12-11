@@ -17,6 +17,9 @@ import urllib.error
 import urllib.request
 
 from .errors import JobCancelled
+from .glossary import as_prompt as glossary_block
+from .glossary import hits as glossary_hits
+from .glossary import reserve_chars as glossary_reserve
 
 log = logging.getLogger("subplayer.mt")
 
@@ -168,7 +171,9 @@ PROMPT_TMPL = ("Translate the following text into {target}. "
                "Note that you should only output the translated result "
                "without any additional explanation. "
                "Keep every numbered line within 40 characters, "
-               "about as short as the source line.")
+               "about as short as the source line. "
+               "The numbered lines below are the subtitle text to translate. "
+               "Do not translate this instruction.")
 
 # 官方推荐生成参数
 GEN_PARAMS = {"temperature": 0.7, "top_p": 0.6, "top_k": 20, "repeat_penalty": 1.05}
@@ -495,8 +500,64 @@ def _post(payload: dict, timeout: int = 180) -> dict:
         return json.loads(r.read())
 
 
+# 模型偶尔把指令本身也翻一遍，再写编号译文——单条短文本（「へえ」「地球防衛重基地」）
+# 最容易：它把整段当文档，顺手把说明也交了。这些词组只出现在说明里，译文里不会出现。
+_ECHO_HINTS = (
+    "字符以内", "带编号", "编号的行", "本说明", "此说明", "此指令",
+    "不要输出", "只输出译文", "40 characters", "character",
+    "numbered line", "numbered lines", "this instruction", "translate the",
+)
+
+
+def _looks_like_echo(s: str) -> bool:
+    low = s.lower()
+    return any(k in low for k in _ECHO_HINTS)
+
+
+def _strip_echo_prefix(text: str) -> str:
+    """切掉「先翻了一遍说明」的那一段，只留编号条目。
+
+    只在第一个编号标记之前那段明显像说明时才动手：正常译文里夹着「3.」不误伤。
+    """
+    m = re.search(r"(?:^|\s)(\d{1,2})\s*[.、．)）:：]\s*", text)
+    if not m or m.start() == 0:
+        return text
+    head = text[: m.start()].strip()
+    if head and _looks_like_echo(head):
+        return text[m.start():].lstrip()
+    return text
+
+
+def _single_line(text: str) -> str:
+    """单条批的收尾：优先取「1.」后面那截，没有编号就整段当译文。
+
+    只发一条时模型经常不写「1.」，直接给一句翻译。按编号解析会判成缺行，
+    重试三次后再退化成原文兜底——看上去就是「这句怎么翻都不变」。
+    反过来，它也可能先把指令翻一遍、再另起一行写「1. 译文」，所以先剥说明。
+    """
+    body = _strip_echo_prefix(text).strip()
+    if not body:
+        return ""
+    # 编号可能就在第一行，也可能被说明挤到了后面几行
+    for raw in body.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        m = _LINE_RE.match(line)
+        if m and m.group(1) == "1":
+            return m.group(2).strip()
+    if _looks_like_echo(body):
+        # 整段只有说明回显、没给出译文：别把说明当译文写进去，交给上层重试
+        raise ValueError("model echoed the instruction")
+    parts = [ln.strip() for ln in body.splitlines() if ln.strip()]
+    # 可能残留一个没被正则吃掉的编号前缀（全角括号之类的）
+    parts[0] = re.sub(r"^\s*1\s*[.、．)）:：]\s*", "", parts[0])
+    return " ".join(parts)
+
+
 def _parse_numbered(text: str, n: int) -> list[str]:
-    """解析 "序号. 译文" 格式；容忍模型把一条译文折成多行。"""
+    """解析 "序号. 译文" 格式；容忍模型把一条译文折成多行、也容忍开头的说明回显。"""
+    text = _strip_echo_prefix(text)
     got: dict[int, str] = {}
     last: int | None = None
     for raw in text.splitlines():
@@ -521,15 +582,21 @@ def _parse_numbered(text: str, n: int) -> list[str]:
 
 def _translate_once(lines: list[str], tgt: str, timeout: int = 180,
                     context: list[tuple[str, str]] | None = None,
-                    on_line=None) -> str:
+                    on_line=None,
+                    glossary: list[tuple[str, str]] | None = None) -> str:
     """发一次翻译请求（SSE 流式），返回完整输出文本。
 
     on_line(idx0based, text)：生成过程中每当一条编号译文完整出现就回调，
     供流式上屏；只是展示层的尽力而为，最终以 _parse_numbered 的结果为准。
+    glossary：术语表（原词, 译词），只传本批命中的那几条。
     """
     # 单轮格式：无 system，固定指令在前，编号条目随后。
     # 实测（scripts/_mt_probe.py）：编号批量 1:1 保留，带上文前缀也不破坏对齐。
     user = PROMPT_TMPL.format(target=TARGET_NAMES.get(tgt, "Simplified Chinese"))
+    # 术语表紧跟指令：它比「上一批结尾」更硬，模型对靠前的要求遵守得更好
+    gloss = glossary_block(glossary or [])
+    if gloss:
+        user += "\n" + gloss
     if context:
         # 带上前一批的结尾，让译名和语气前后一致。
         # 上下文不编号且放在编号条目之前：解析器会忽略第一条编号前的散行。
@@ -583,22 +650,29 @@ def _translate_once(lines: list[str], tgt: str, timeout: int = 180,
                         emitted.add(idx)
                         on_line(idx, body)
     text = "".join(parts)
+    if len(lines) == 1:
+        return [_single_line(text)]
     return _parse_numbered(text, len(lines))
 
 
-def translate_lines(lines: list[str], tgt: str = "zh", progress=None) -> list[str]:
+def translate_lines(lines: list[str], tgt: str = "zh", progress=None,
+                    glossary: list[tuple[str, str]] | None = None) -> list[str]:
     """按上下文预算自动拆批翻译，失败自动重试并退化为逐条翻译。
 
     progress(done, total, partial)：每**条**译文生成就回调（SSE 流式收割），
     partial 是到目前为止的译文列表（未完成位置为空串），调用方用它做流式上屏。
+    glossary：(原词, 译词) 列表；每批只注入本批真的出现的那几条。
     """
     from .textclean import strip_sentence_periods
 
+    glossary = glossary or []
     _server.start()
     result: list[str] = [""] * len(lines)
     total = len(lines)
     filled = 0
-    batches = _pack_batches(lines, _char_budget())
+    # 术语表是全表共用，先按最坏情况扣一次预算，免得某一批撞上上下文上限
+    budget = _char_budget() - glossary_reserve(glossary[:40])
+    batches = _pack_batches(lines, max(300, budget))
 
     def _filled_progress():
         if progress:
@@ -624,10 +698,12 @@ def translate_lines(lines: list[str], tgt: str = "zh", progress=None) -> list[st
             ctx = [(lines[i], result[i]) for i in range(max(0, start - 2), start)
                    if result[i].strip()]
             context = ctx or None
+        batch_gloss = glossary_hits(glossary, batch) if glossary else None
         ok = False
         for attempt in range(3):
             try:
-                out = _translate_once(batch, tgt, context=context, on_line=_on_line)
+                out = _translate_once(batch, tgt, context=context, on_line=_on_line,
+                                      glossary=batch_gloss)
                 # 非流式路径同样清一遍句号，和 _on_line 的结果保持一致
                 out = [strip_sentence_periods(x) for x in out]
                 result[start: start + len(batch)] = out
@@ -643,7 +719,7 @@ def translate_lines(lines: list[str], tgt: str = "zh", progress=None) -> list[st
         if not ok:
             for i, line in enumerate(batch):
                 try:
-                    one = _translate_once([line], tgt)[0]
+                    one = _translate_once([line], tgt, glossary=batch_gloss)[0]
                     result[start + i] = strip_sentence_periods(one)
                 except JobCancelled:
                     raise

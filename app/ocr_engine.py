@@ -1,7 +1,10 @@
-"""画面文字识别（OCR）——单帧、手动触发。
+"""画面文字识别（OCR）。
 
-只做「这一帧上写着什么字」，不做抽帧、不做时间轴合并：时间点由播放器
-在按下按钮那一刻决定。因此这里没有队列、没有进度、没有取消。
+两种入口：
+
+- 单帧手动：播放器按「识图」抓一帧发过来（`recognize`，PNG 进、文本行出）。
+- 按时间点取帧：全片识图时播放器一格一格往前问（`frame_at` + `recognize_frame`），
+  这里直接从片源解码，不经过 mpv、不打断播放。
 
 实现刻意绕开 rapidocr/opencv/paddle 那一整串依赖（装下来近 100MB），
 只用项目里本来就有的 onnxruntime + numpy + av：
@@ -95,14 +98,15 @@ def _runs(mask: np.ndarray, min_len: int) -> list[tuple[int, int]]:
     ]
 
 
-def _text_boxes(img: np.ndarray) -> list[tuple[int, int, int, int, float]]:
+def _text_boxes(img: np.ndarray, max_side: int | None = None) -> list[tuple[int, int, int, int, float]]:
     """返回原图坐标系里的文本行框：(x0, y0, x1, y1, 概率均值)，自上而下。"""
     h, w = img.shape[:2]
     ratio = 1.0
     if min(h, w) < DET_LIMIT:
         ratio = DET_LIMIT / float(min(h, w))
-    if max(h, w) * ratio > DET_MAX_SIDE:
-        ratio = DET_MAX_SIDE / float(max(h, w))
+    side_limit = max_side or DET_MAX_SIDE
+    if max(h, w) * ratio > side_limit:
+        ratio = side_limit / float(max(h, w))
     rw = max(32, int(round(w * ratio / 32) * 32))
     rh = max(32, int(round(h * ratio / 32) * 32))
 
@@ -195,7 +199,7 @@ def _recognize(img: np.ndarray, boxes) -> list[dict]:
     return lines
 
 
-def recognize(png: bytes, max_lines: int = 8) -> list[dict]:
+def recognize(png: bytes, max_lines: int = 8, max_side: int | None = None) -> list[dict]:
     """一帧里能认出来的文本行，按从上到下。
 
     行数上限是防呆：字幕场景通常 1~2 行，多出来的多半是片头字卡/台标。
@@ -203,7 +207,79 @@ def recognize(png: bytes, max_lines: int = 8) -> list[dict]:
     if not available():
         raise RuntimeError("OCR 模型缺失（models/ocr/det.onnx、rec.onnx）")
     img = _decode_png(png)
+    return recognize_frame(img, max_lines=max_lines, max_side=max_side)
+
+
+def recognize_frame(
+    img: np.ndarray, max_lines: int = 8, max_side: int | None = None
+) -> list[dict]:
+    """已经解好的 RGB 帧 → 文本行。全片识图走这条，省掉一次 PNG 往返。"""
     if img.ndim != 3 or img.shape[0] < 16 or img.shape[1] < 16:
         return []
-    boxes = _text_boxes(img)
+    boxes = _text_boxes(img, max_side=max_side)
     return _recognize(img, boxes[:max_lines])
+
+
+# ---------------------------------------------------------------- 按时间点取帧
+#
+# 全片识图每 2 秒问一次「这一秒画面上写着什么」。每次重新 open + seek 一条 1080p
+# 的片子要几十上百毫秒，还可能落在关键帧错位的地方；所以这里留一份**顺序读**的
+# 句柄：时间点往后走就接着往下解码，只有往回跳才重新 seek。
+
+_readers: dict[str, tuple] = {}
+_reader_lock = threading.Lock()
+
+
+def frame_at(path: str, t: float) -> np.ndarray | None:
+    """解码 `path` 在 `t` 秒处的一帧（RGB）。到片尾返回 None。"""
+    import av
+
+    t = max(0.0, float(t))
+    with _reader_lock:
+        cur = _readers.get(path)
+        if cur is None or cur[2] > t - 0.35 or cur[3]:
+            cont = av.open(path)
+            vs = cont.streams.video[0]
+            vs.thread_type = "AUTO"
+            if t > 0.0:
+                cont.seek(int(t * 1e6))
+            cur = (cont, vs, -1.0, False)
+            _readers[path] = cur
+        cont, vs, _pos, _eof = cur
+
+        got = None
+        try:
+            for frame in cont.decode(vs):
+                pts = float(frame.pts * vs.time_base) if frame.pts is not None else -1.0
+                if pts + 1e-3 >= t:
+                    got = frame
+                    break
+        except (EOFError, StopIteration, av.error.EOFError):
+            got = None
+
+        if got is None:
+            # 到片尾了：重新开一次，下一次请求从头来
+            try:
+                cont.close()
+            except Exception:
+                pass
+            _readers.pop(path, None)
+            return None
+
+        img = got.to_ndarray(format="rgb24")
+        _readers[path] = (cont, vs, t, False)
+        return img
+
+
+def close_reader(path: str | None = None) -> None:
+    """丢开缓存的解码句柄（换片、扫描结束）。"""
+    with _reader_lock:
+        keys = [path] if path else list(_readers)
+        for k in keys:
+            cur = _readers.pop(k, None)
+            if cur is not None:
+                try:
+                    cur[0].close()
+                except Exception:
+                    pass
+

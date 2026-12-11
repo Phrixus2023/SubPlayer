@@ -25,7 +25,7 @@ The UI ships in 11 languages and you can switch at any time in Settings. The sam
 - **Streaming translation.** You don't wait for the whole file: progress and translations refresh batch by batch, so a 40-episode series can be watched and translated in parallel.
 - **Resumable.** Cancel, crash, or shut down and it stops on a ~20 s window boundary; hit **Continue** and it picks up from there instead of re-chewing the whole file.
 - **One layout discipline.** On-screen subtitles and the exported ASS share the same parameters and line-breaking rules (30 CJK characters, 70 Latin characters per line, max two lines), so what looks right on screen looks the same in the file.
-- **Text burned into the picture is capturable.** One click reads the frame for hard subtitles and signs; the result becomes **its own block and never overwrites an existing line**, can be dragged into place, and is remembered in `.ass.ocr.tsv` alongside the subtitles.
+- **Text burned into the picture is capturable.** One click reads the frame for hard subtitles and signs, or the whole film can be scanned automatically (one frame every 2 seconds); the result becomes **its own track and never overwrites an existing line**, can be dragged into place, and is remembered in `.ass.ocr.tsv` alongside the subtitles.
 
 ## Interface
 
@@ -64,10 +64,10 @@ You can also edit in place over the picture: click a displayed subtitle, type, p
 
 **③ Text in the picture (OCR) — burned-in subtitles, signs, title cards**
 
-- The toolbar **识图** button (or `O`) reads the current frame, one frame at a time; it produces two things
-- An overlay layer placed at the detected box: drag to move, right-click to delete; text and position persist with the subtitles (`<subtitle>.ocr.tsv` next to a local file, inside the task record for job subtitles)
-- A separate subtitle block at the playhead (2 s by default) — **the existing line keeps its original and translation**; the new block can be edited, retimed, translated or deleted on its own
-- Local ASS files are written back through their source-line map, so the block is skipped on save (the file is never corrupted) and the overlay shows it instead; job subtitles save it like any other line
+- **OCR** in the toolbar (or `O`) reads the frame at the playhead at the higher detection resolution; **Scan whole film** walks the entire file one frame every 2 seconds with a progress readout you can stop at any time, without disturbing playback
+- Results land on their own **Screen text** tab and **the dialogue table is untouched**: index / time / original / translation, editable in place, retimeable with the handles, right-click to delete or re-translate that one record, or translate the whole tab at once
+- They are also drawn over the picture at the detected box: drag to move, right-click to delete
+- They persist with the subtitles (`<subtitle>.ocr.tsv` next to a local file, inside the task record for job subtitles), and exporting ASS merges them into the same file under their own `ScreenText` style
 
 ## Playlist and live list
 
@@ -128,7 +128,7 @@ or:
 .venv\Scripts\python.exe scripts\start.py
 ```
 
-The launcher does exactly two things: find `subplayer.exe`, start it, and forward the arguments. The Python backend is hosted on demand by the player (it starts automatically when the source tree and `.venv` are present, and is reaped on exit) — **you don't need to start uvicorn yourself**.
+The launcher does exactly two things: find `subplayer.exe`, start it, and forward the arguments. The Python backend is hosted on demand by the player (it starts automatically when the tree has `vendor\python` or `.venv`, and is reaped on exit) — **you don't need to start uvicorn yourself**. Release builds use the bundled full interpreter in `vendor\python` (dependencies and the MSVC runtime live inside it, so it runs wherever it is copied); a source tree falls back to `.venv`.
 
 The player **starts the backend before it opens the window**: if the first attempt fails it leaves one short sentence (“the backend has not come up yet; retrying in the background — local playback is unaffected”) instead of a wall of connection errors, then retries every 5 s while local playback keeps working. Missing weights are reported as one sentence starting “还没有可用模型” (no usable model: download it in Settings → Models) rather than the backend's raw error. Details on persistent failure live in `logs/player-backend.log`.
 
@@ -202,7 +202,7 @@ Limits (all real, stated up front so you don't trip over them):
 - **Platform**: Windows only. The pipeline depends on Windows ffmpeg, the llama.cpp CUDA runtimes and libmpv; there are no porting plans.
 - **Scope**: personal, local use. No web workbench, no LAN sharing, no remote uploads. Moving machines means installing a fresh copy there.
 - **Live streams**: Douyin resolution depends on the platform's auth and risk control and may break at any time — an experimental feature.
-- **OCR is per frame**: one frame at the playhead per press. Clean, high-contrast static text works best; scrolling credits, motion blur and low-res frames will mangle characters, so treat it as a fast first pass and fix the block afterwards.
+- **What OCR trades off**: manual **OCR** reads only the frame at the playhead, at higher precision; **Scan whole film** samples one frame every 2 seconds and needs the same text on two consecutive frames before it records anything, so a momentary flash can be missed and pure digits/symbols are dropped as debris. Clean, high-contrast static text works best; scrolling credits, motion blur and low-res frames will mangle characters, so treat it as a first pass and fix records afterwards.
 
 ## Tests
 

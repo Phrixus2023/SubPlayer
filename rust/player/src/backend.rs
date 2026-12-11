@@ -93,6 +93,22 @@ pub(crate) fn find_project_root(exe: &Path) -> Option<PathBuf> {
 }
 
 fn python_exe(root: &Path) -> Option<PathBuf> {
+    // 先找自带的完整解释器 `vendor\python`：发布包用它。
+    // `.venv` 里那份的 python.exe 是 uv 的 trampoline，靠 pyvenv.cfg 里的绝对
+    // home 去找基础解释器——那是打包机器的路径，换台电脑直接
+    // 「uv trampoline failed to spawn Python child process」，后端根本起不来。
+    let bundled_names: &[&str] = if cfg!(windows) {
+        &["pythonw.exe", "python.exe"]
+    } else {
+        &["python"]
+    };
+    let bundled = root.join("vendor").join("python");
+    for name in bundled_names {
+        let p = bundled.join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
     let scripts = if cfg!(windows) { "Scripts" } else { "bin" };
     let names: &[&str] = if cfg!(windows) {
         &["pythonw.exe", "python.exe"]
@@ -144,7 +160,8 @@ pub fn ensure(ep: &Endpoint) -> Result<Option<OwnedBackend>, String> {
     };
     let Some(python) = python_exe(&root) else {
         eprintln!(
-            "未找到项目虚拟环境（{}），跳过本机后端自动启动",
+            "未找到 Python 运行时（{} 或 {}），跳过本机后端自动启动",
+            root.join("vendor").join("python").display(),
             root.join(".venv").display()
         );
         return Ok(None);

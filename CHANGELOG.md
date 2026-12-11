@@ -4,6 +4,35 @@ All notable changes to SubPlayer are recorded here. Dates use the local build da
 
 **English** · [中文](CHANGELOG.zh-CN.md)
 
+## 0.8.0 — 2026-12-11
+
+### Added
+
+- **Full-film OCR (automatic).** The Screen text tab now has **Scan whole film** next to **OCR**: instead of stepping frame by frame by hand, it walks the entire file at **one frame every 2 seconds**. Frames are decoded by the backend straight from the source, so playback keeps running — no seeking, no interruption. While scanning, the button turns into **Stop · N%** and a progress pill at the bottom of the video reads "scanning N% (d/t frames) · stop any time"; you can stop whenever, and whatever was already found stays.
+  A record only lands when the same text is found in the same place on two consecutive frames, so rescanning never stacks duplicates. **Pure digits and pure symbols are dropped as debris** — a belt buckle or a button of two squares gets read as "00" with confidence up to 0.98; anything containing a letter, kana or ideograph still passes, so "第12話" is unaffected.
+  Timing reference (i7-9750H, detection long side 960): 92 frames / ~55 s for a 3-minute clip; roughly 7 minutes for a 24-minute episode and 36 minutes for a 2-hour film.
+- **Row context menu in the dialogue table.** Right-click any row: **Insert row below** (looks for a gap after the line's end and shifts two seconds when there is none), **Delete this line**, **Re-translate this line**. Both SRT and ASS support insert and delete — on save the ASS file is rewritten around its original `Dialogue` lines: deleted ones are removed, inserted ones sit directly below the line you pointed at and inherit its style and layer. The three items are disabled while the table is running a job, the last remaining line cannot be deleted, and undo is available.
+- **An inserted row is a draft.** It does not go into the subtitle file and does not trigger autosave; it stays in the player until you type something, and becomes a real line the moment you do.
+- **The glossary now has a table UI.** Global and per-film tables are separate, edited as two columns of "term / translation": **Add row** appends an empty row and drops straight into editing, the × at the end of a row removes it, and the top strip switches source, reloads from disk and saves as. Edits are written as you type, and the next translation uses the new table.
+- **A packaging script, `scripts/pack.py`.** The release folder used to be assembled by hand, and whether anything was missing depended on memory; it now copies from a checklist and aborts when a required file is absent. `--mirror` rebuilds from scratch, `--venv-refresh` recreates `vendor\python`.
+
+### Changed
+
+- **The dialogue table is click-to-select, double-click-to-edit.** A single click only selects the row; **a double click enters editing, and only for the cell you hit** — double-click the translation cell to edit the translation, and the cell that was editing hands over. Enter or a click elsewhere finishes, <kbd>Esc</kbd> leaves outright, and <kbd>F2</kbd> opens the original cell of the selected row. Brushing across the table no longer edits anything.
+- **Truncated cells no longer pop the full text.** Hovering an elided cell used to float the same content again underneath, which read like the same line printed twice — that layer is egui's own tooltip for truncated labels, and it is now off. Double-click into editing to read a long line.
+
+### Fixed
+
+- **The installer never shipped ffmpeg / ffprobe.** All three packages (0.1.0, 0.6.0, 0.7.0) carried only `vendor\llama` and `vendor\mpv`, so on a clean machine transcription, timeline waveforms and live recording failed at the very first step with `[WinError 2] The system cannot find the file specified` — only someone who already had ffmpeg on PATH could use them. `vendor\ffmpeg\bin` is now installed with the app.
+- **The release now carries its own full Python (`vendor\python`).** The old package shipped a `.venv` created by uv, whose `python.exe` is only a trampoline: it looks up the base interpreter through the **absolute path of the build machine** recorded in `pyvenv.cfg`. On any other computer it dies with `uv trampoline failed to spawn Python child process`, the backend never starts, and live, transcription, OCR and translation are all dead — 0.7.0 and every earlier package were affected. The bundle now contains a whole CPython 3.13 with its dependencies and MSVC runtime (`msvcp140` and friends) under `vendor\python`, with every path inside the folder, so it runs wherever it is copied; the player prefers it and only falls back to the `.venv` of a source tree. Dependencies are installed from `requirements.txt` at 298 MB (which also drops the 1.3 GB of `nvidia-cudnn-cu12` / `nvidia-cublas-cu12` that the dev `.venv` had picked up and nothing imports), and `requirements.txt` gained the packages the code actually uses — `av`, `onnxruntime`, `psutil`, `streamget`.
+- **The OCR weights ship with the app.** `models\ocr\det.onnx` and `rec.onnx` (31 MB together) were neither bundled nor listed in the in-app model downloads, so on a clean machine OCR and full-film scanning only reported "OCR model missing". They are now included; the multi-GB ASR and translation weights are still downloaded in the app.
+- **A missing ffmpeg now says so in one sentence**: transcription, duration probing, waveforms and live recording check for the tool first and report "put ffmpeg.exe into vendor\ffmpeg\bin, or install it and add it to PATH" instead of leaking a WinError.
+- **Double-clicking the dialogue table froze the whole player.**
+- **Double-clicking one cell put both the original and the translation into editing.**
+- **Entering editing slid the whole list down.**
+- **Esc would not leave editing** (the text field swallowed Esc and only returned focus, while the pointer still rested on the row).
+- **"Translate to X" on screen text echoed the prompt into the result.** For a single short string (`地球防衛重基地`, `へえ` and the like) the model treated the whole message as a document and translated the instruction itself before the numbered line. The prompt now states that the numbered lines are the text to translate and that the instruction must not be translated, and the parser strips any instruction echo as well; an output that is nothing but the instruction is treated as a failure and retried instead of being written into the table.
+
 ## 0.7.0 — 2026-12-11
 
 ### Added

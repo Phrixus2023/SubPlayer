@@ -286,6 +286,8 @@ class TranslateTextReq(Schema):
     """没有转录任务的本地字幕：直接把原文送进来翻。"""
     lines: list[str]
     target_lang: str = "zh"
+    # 媒体路径：用来就近找术语表（<同名>.glossary.tsv）。可选，不传就按无术语表翻。
+    source_path: str = ""
 
 
 @app.post("/api/translate")
@@ -294,12 +296,14 @@ def translate_text(req: TranslateTextReq):
 
     同步返回逐条译文，句数一条不差；长片靠 HTTP 长超时顶着，客户端放后台线程里等。
     """
+    from .glossary import load as load_glossary
     from .translator import translate_lines
 
     lines = [str(x) for x in req.lines]
     if not lines:
         return {"translations": []}
-    out = translate_lines(lines, tgt=req.target_lang or "zh")
+    gloss = load_glossary(req.source_path) if req.source_path else []
+    out = translate_lines(lines, tgt=req.target_lang or "zh", glossary=gloss)
     return {"translations": out}
 
 
@@ -619,6 +623,45 @@ def ocr_frame(req: OcrFrameReq):
         log.exception("画面识别失败")
         raise HTTPException(500, f"识别失败：{e}") from e
     return {"lines": lines}
+
+
+class OcrAtReq(Schema):
+    # 片源路径（本机文件）：全片识图直接从文件解码，不走 mpv 截图
+    path: str
+    t: float
+    # 检测那一侧的长边上限；全片识图用 960，比单帧手动的 1600 快一倍多
+    max_side: int = 960
+
+
+@app.post("/api/ocr/at")
+def ocr_at(req: OcrAtReq):
+    """「第 t 秒画面上写着什么」——按时间点取帧 + 识别，同步返回。
+
+    全片识图由播放器按 2 秒一格往前问，这里顺序解码、不重新 seek，
+    一帧大约 0.4~0.5 秒（1080p、检测长边 960，CPU）。
+    """
+    from . import ocr_engine
+
+    if not ocr_engine.available():
+        raise HTTPException(503, "OCR 模型缺失（models/ocr）")
+    if not os.path.isfile(req.path):
+        raise HTTPException(404, "找不到这个视频文件")
+    side = max(480, min(1600, int(req.max_side)))
+    try:
+        img = ocr_engine.frame_at(req.path, req.t)
+    except Exception as e:
+        log.exception("取帧失败")
+        raise HTTPException(500, f"取帧失败：{e}") from e
+    if img is None:
+        # 片尾：不是错误，这一格就是没有画面
+        return {"lines": [], "size": [0, 0], "eof": True}
+    try:
+        lines = ocr_engine.recognize_frame(img, max_side=side)
+    except Exception as e:
+        log.exception("画面识别失败")
+        raise HTTPException(500, f"识别失败：{e}") from e
+    h, w = img.shape[:2]
+    return {"lines": lines, "size": [int(w), int(h)], "eof": False}
 
 
 @app.get("/api/hardware")

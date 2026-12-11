@@ -192,6 +192,51 @@ pub fn request(ep: &Endpoint, png: &[u8]) -> OcrResult {
         return Err(detail);
     }
     let v = Value::parse(&resp.text()).ok_or_else(|| "识别结果不是合法 JSON".to_string())?;
+    Ok(OcrHit {
+        lines: parse_lines(&v),
+        size,
+    })
+}
+
+/// 全片识图的一格：让后端从片源里解出第 `t` 秒那帧再认，省掉截图 + PNG 往返。
+///
+/// 返回 (文本行, 帧尺寸, 是否到片尾)。到片尾不算错：那一格就是没画面。
+pub fn at(
+    ep: &Endpoint,
+    path: &str,
+    t: f64,
+    max_side: u32,
+) -> Result<(OcrLines, (u32, u32), bool), String> {
+    let mut body = Value::object();
+    body.set("path", Value::Str(path.to_string()));
+    body.set("t", Value::Num(t));
+    body.set("max_side", Value::Num(max_side as f64));
+    let resp = http::post_json(ep, "/api/ocr/at", &body.to_json(), TIMEOUT)?;
+    if !resp.is_ok() {
+        let text = resp.text();
+        let detail = Value::parse(&text)
+            .and_then(|v| v.get("detail").and_then(|d| d.as_str()).map(|s| s.to_string()))
+            .unwrap_or_else(|| format!("HTTP {}", resp.status));
+        return Err(detail);
+    }
+    let v = Value::parse(&resp.text()).ok_or_else(|| "识别结果不是合法 JSON".to_string())?;
+    let size = v
+        .get("size")
+        .and_then(|a| a.as_array())
+        .filter(|a| a.len() >= 2)
+        .map(|a| {
+            (
+                a[0].as_f64().unwrap_or(0.0) as u32,
+                a[1].as_f64().unwrap_or(0.0) as u32,
+            )
+        })
+        .unwrap_or((0, 0));
+    let eof = v.get("eof").and_then(|b| b.as_bool()).unwrap_or(false);
+    Ok((parse_lines(&v), size, eof))
+}
+
+/// 后端返回体里的 `lines` 数组 → 文本行
+fn parse_lines(v: &Value) -> OcrLines {
     let mut lines = Vec::new();
     if let Some(arr) = v.get("lines").and_then(|a| a.as_array()) {
         for item in arr {
@@ -221,7 +266,7 @@ pub fn request(ep: &Endpoint, png: &[u8]) -> OcrResult {
             });
         }
     }
-    Ok(OcrHit { lines, size })
+    lines
 }
 
 #[cfg(test)]

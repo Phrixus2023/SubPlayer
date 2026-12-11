@@ -8,7 +8,7 @@
 ; 路径都相对本脚本，换一台机器也能直接编。
 
 #define AppName "SubPlayer"
-#define AppVer "0.7.0"
+#define AppVer "0.8.0"
 #define SrcDir "..\dist\SubPlayer"
 #define IconFile "..\rust\player\assets\icon.ico"
 
@@ -52,6 +52,8 @@ Source: "{#SrcDir}\*"; DestDir: "{app}"; Excludes: "logs\*,work\*"; Flags: ignor
 Type: filesandordirs; Name: "{app}\vendor"
 Type: filesandordirs; Name: "{app}\app"
 Type: filesandordirs; Name: "{app}\docs"
+; 0.8.0 起运行时搬进 vendor\python，旧版的 .venv（uv 的 trampoline，换机器起不来）不再用
+Type: filesandordirs; Name: "{app}\.venv"
 
 [Icons]
 Name: "{autoprograms}\SubPlayer"; Filename: "{app}\subplayer.exe"

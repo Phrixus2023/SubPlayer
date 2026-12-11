@@ -173,8 +173,9 @@ def _loop_hls(job: dict[str, Any]) -> None:
     StreamGet/HLS 中转层处理，ffmpeg 读本机 `/api/live/stream/{token}`
     最省事，也不会把上游签名散落在录制代码里。
     """
-    from .jobs import FFMPEG
+    from .jobs import FFMPEG, need_tool
 
+    need_tool(FFMPEG, "ffmpeg")
     fails = 0
     while not job["stop"].is_set() and fails < MAX_FAILS:
         cmd = [

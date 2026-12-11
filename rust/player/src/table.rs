@@ -83,6 +83,8 @@ pub struct LocalSave {
     pub original: String,
     pub rows: Vec<SegRow>,
     pub source_lines: Vec<Option<usize>>,
+    /// 哪几行是表里新插的（要被真的写进 ASS）
+    pub new_rows: Vec<bool>,
 }
 
 struct RefreshRequest {
@@ -243,6 +245,32 @@ pub struct SegRow {
     pub translation: String,
 }
 
+/// 一步撤销 / 基线快照。
+///
+/// 只存 `rows` 不够：增删一句要连源行映射（`source_lines`）和「这行是表里新插的」
+/// （`new_rows`）一起动。撤了 rows 却不撤映射，下一步保存就会按旧行号写错行，
+/// 或者把已经删掉的句子又写回文件。
+#[derive(Clone, Default)]
+pub struct Snap {
+    pub rows: Vec<SegRow>,
+    pub source_lines: Vec<Option<usize>>,
+    pub new_rows: Vec<bool>,
+}
+
+/// 字幕行的右键菜单：哪一行、弹在哪儿。
+///
+/// 状态放在表里而不是 ui 里，因为它要跨帧活着（菜单开着的时候，
+/// 表格每一帧都还在重画）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CueMenu {
+    pub row: usize,
+    /// 屏幕坐标（egui 点），菜单左上角
+    pub pos: egui::Pos2,
+    /// 刚弹出来的那一帧：打开它的右键本身也算一次点击，
+    /// 不跳过就会当场把自己关掉
+    pub fresh: bool,
+}
+
 /// 字幕表的可编辑状态
 pub struct SegTable {
     /// 工作台任务 id；本地字幕使用 `local:<路径>` 仅作标识，不会发给后端。
@@ -255,6 +283,10 @@ pub struct SegTable {
     pub local_modified: Option<SystemTime>,
     /// 每行对应的 ASS 源文件行号；SRT/VTT 为 None。
     pub local_source_lines: Vec<Option<usize>>,
+    /// 这一行是不是在表里新插的（右键「在这句后面插入」、拆分、时间轴新建块）。
+    /// 新插的行没有源行号，保存 ASS 时要在锚点行后面真的写一条 Dialogue：
+    /// 而「画面文字」块同样没有源行号，却不该写进对白轨——靠这个区分。
+    pub new_rows: Vec<bool>,
     /// 最近一次读取的原文；ASS 保存时保留文件头、样式和未修改文本标签。
     pub local_original: String,
     /// 右侧字幕表宽度（点）。只由用户拖拽改变，窗口缩放时不重算。
@@ -296,12 +328,19 @@ pub struct SegTable {
     pub save_kind: String,
     /// 查找/替换状态（跟着这张表走，换任务就重置）
     pub find: FindState,
+    /// 术语表：和当前媒体同目录的那个 TSV，界面侧读写（注入在后端）
+    pub glossary: crate::glossary::Panel,
+    /// 行右键菜单（None = 没开）
+    pub cue_menu: Option<CueMenu>,
+    /// 正在编辑的行（双击才进来）：None = 全表都是展示态，
+    /// 单击只选中，避免手一碰就把字改了
+    pub editing_row: Option<usize>,
     /// 上一帧有输入焦点的行（「只看匹配」时要把它留下）
     pub focus_row: Option<usize>,
     /// 撤销栈：每一步存「那次动作之前」的整表快照，最多 `UNDO_LIMIT` 步。
-    pub undo: Vec<Vec<SegRow>>,
+    pub undo: Vec<Snap>,
     /// 上一次动作结束时的表；下一次动作开始时先把它压进撤销栈。
-    pub baseline: Vec<SegRow>,
+    pub baseline: Snap,
     /// 上一次压栈的时刻：拖动时间轴时每帧都会 note_edit，用时间窗把同一动作合并。
     pub undo_gate: Option<Instant>,
     /// 后台保存/刷新及其编辑版本（同 crate 的测试构造器需要初始化）。
@@ -326,6 +365,7 @@ pub fn load_detail(ep: &Endpoint, job_id: &str) -> Result<SegTable, String> {
         local_path: None,
         local_modified: None,
         local_source_lines: Vec::new(),
+        new_rows: Vec::new(),
         local_original: String::new(),
         width: 480.0,
         rows: Vec::new(),
@@ -345,11 +385,14 @@ pub fn load_detail(ep: &Endpoint, job_id: &str) -> Result<SegTable, String> {
         save_fmt: SAVE_FMT_DEFAULT.to_string(),
         save_kind: SAVE_KIND_DEFAULT.to_string(),
         find: FindState::default(),
+        glossary: Default::default(),
+        cue_menu: None,
+        editing_row: None,
         focus_row: None,
         sel: None,
         io: TableIo::default(),
         undo: Vec::new(),
-        baseline: Vec::new(),
+        baseline: Snap::default(),
         undo_gate: None,
     };
     t.apply(&v);
@@ -539,6 +582,15 @@ impl SegTable {
         changed
     }
 
+    /// 当前表的可还原快照（内容 + 源行映射 + 哪几行是新插的）
+    fn snapshot(&self) -> Snap {
+        Snap {
+            rows: self.rows.clone(),
+            source_lines: self.local_source_lines.clone(),
+            new_rows: self.new_rows.clone(),
+        }
+    }
+
     pub fn note_edit(&mut self) {
         // 一步撤销 = 一个动作。拖动时间轴时每帧都会调到这里，用 `UNDO_MERGE`
         // 时间窗合并：只在动作的第一下把「动作前的样子」压栈。
@@ -547,7 +599,7 @@ impl SegTable {
             .map(|t| t.elapsed() >= UNDO_MERGE)
             .unwrap_or(true);
         // baseline 还没建起来（表刚构造、还没走过 apply）时不压，免得拿空表当历史
-        let has_baseline = !(self.baseline.is_empty() && !self.rows.is_empty());
+        let has_baseline = !(self.baseline.rows.is_empty() && !self.rows.is_empty());
         if fresh && has_baseline {
             if self.undo.len() >= UNDO_LIMIT {
                 self.undo.remove(0);
@@ -555,7 +607,7 @@ impl SegTable {
             self.undo.push(self.baseline.clone());
         }
         self.undo_gate = Some(Instant::now());
-        self.baseline = self.rows.clone();
+        self.baseline = self.snapshot();
         self.dirty = true;
         self.last_edit = Some(Instant::now());
         self.error = None;
@@ -572,7 +624,7 @@ impl SegTable {
     /// 整表换过（载入 / 后端刷新）：历史作废，基线回到当前内容。
     fn reset_undo(&mut self) {
         self.undo.clear();
-        self.baseline = self.rows.clone();
+        self.baseline = self.snapshot();
         self.undo_gate = None;
     }
 
@@ -587,8 +639,10 @@ impl SegTable {
         let Some(prev) = self.undo.pop() else {
             return false;
         };
-        self.rows = prev;
-        self.baseline = self.rows.clone();
+        self.rows = prev.rows;
+        self.local_source_lines = prev.source_lines;
+        self.new_rows = prev.new_rows;
+        self.baseline = self.snapshot();
         // 撤销之后立刻又编辑，应该算新的一步
         self.undo_gate = Some(Instant::now());
         let n = self.rows.len();
@@ -750,12 +804,45 @@ impl SegTable {
         if !self.local {
             return None;
         }
+        // 空的新行只是「插进来了还没写字」的草稿：落盘后解析端会把空字幕当成
+        // 无效行丢掉，再回读就没了（表现是「插入的行过一秒自己消失」）。
+        // 所以保存时跳过草稿行，让它们只活在内存里，由
+        // `reload_local_after_save` 原位放回去。
+        let mut rows = Vec::with_capacity(self.rows.len());
+        let mut source_lines = Vec::with_capacity(self.rows.len());
+        let mut new_rows = Vec::with_capacity(self.rows.len());
+        for i in 0..self.rows.len() {
+            if self.is_draft(i) {
+                continue;
+            }
+            rows.push(self.rows[i].clone());
+            if !self.local_source_lines.is_empty() {
+                source_lines.push(self.local_source_lines.get(i).copied().flatten());
+            }
+            if !self.new_rows.is_empty() {
+                new_rows.push(self.new_rows.get(i).copied().unwrap_or(false));
+            }
+        }
         Some(LocalSave {
             path: self.local_path.clone()?,
             original: self.local_original.clone(),
-            rows: self.rows.clone(),
-            source_lines: self.local_source_lines.clone(),
+            rows,
+            source_lines,
+            new_rows,
         })
+    }
+
+    /// 这一行是不是「刚插进来、一个字还没写」的草稿行。
+    ///
+    /// 草稿不进文件：空文本的 Dialogue / 空正文的 SRT 条目读回来会被解析端
+    /// 丢掉（`subs::parse_*` 跳过空字幕），所以它只活在表里，等用户敲字。
+    fn is_draft(&self, i: usize) -> bool {
+        self.new_rows.get(i).copied().unwrap_or(false)
+            && self
+                .rows
+                .get(i)
+                .map(|r| r.text.trim().is_empty() && r.translation.trim().is_empty())
+                .unwrap_or(false)
     }
 
     /// 原文与译文整表对调（表头两列之间的 ⇄）。
@@ -994,6 +1081,7 @@ impl SegTable {
                     original,
                     rows: self.rows.clone(),
                     source_lines: self.local_source_lines.clone(),
+                    new_rows: self.new_rows.clone(),
                 };
                 let merged = update_ass(&save.original, &save)?;
                 merge_notes_into_ass(&merged, notes)
@@ -1132,6 +1220,15 @@ impl SegTable {
         Some(v)
     }
 
+    /// 能不能改「句子的结构」（增一句 / 删一句 / 拆一句）。
+    ///
+    /// 本地 SRT/VTT/ASS 和后端任务表都能自由增删：ASS 的写回已经不是
+    /// 「按源行号逐行替换」那一套了——新插的行会以相邻行为模板写一条新
+    /// Dialogue，删掉的行在保存时从文件里真的去掉（见 `update_ass`）。
+    pub fn can_edit_structure(&self) -> bool {
+        self.editable()
+    }
+
     /// 把第 row 句从中间切成两句：时间对半分，两半都保留原文和译文。
     ///
     /// 不自动切字：拆开之后哪半算哪一句是要人判断的（"我…不知道"到底在哪断），
@@ -1142,12 +1239,9 @@ impl SegTable {
     /// **不动 `total`**：那是"载入时后端有多少句"，用来发现别人改过；保存成功后
     /// 由保存路径把它同步成实际句数。
     pub fn split(&mut self, row: usize) -> Option<usize> {
-        if !self.editable() {
-            return None;
-        }
         // 本地 ASS 是按「源行号」逐行回写的：多出一句没地方插（insert 会破坏
         // 样式段和标签），只能让用户先把字幕转成 SRT。
-        if self.local && !self.local_source_lines.is_empty() {
+        if !self.can_edit_structure() {
             return None;
         }
         let r = self.rows.get(row)?.clone();
@@ -1170,6 +1264,10 @@ impl SegTable {
         if !self.local_source_lines.is_empty() {
             self.local_source_lines.insert(row + 1, None);
         }
+        if !self.new_rows.is_empty() {
+            // 拆出来的后半段是新行：保存时要单独写一条 Dialogue
+            self.new_rows.insert(row + 1, true);
+        }
         self.note_edit();
         Some(row + 1)
     }
@@ -1181,10 +1279,7 @@ impl SegTable {
     /// 后面没有下一句就默认 2 秒长。返回新行号；没地方放（空档不足 0.05 秒、
     /// 或是按源行号回写的本地 ASS）返回 None。
     pub fn insert_at(&mut self, at: f64) -> Option<usize> {
-        if !self.editable() {
-            return None;
-        }
-        if self.local && !self.local_source_lines.is_empty() {
+        if !self.can_edit_structure() {
             return None;
         }
         let mut start = at.max(0.0);
@@ -1212,6 +1307,9 @@ impl SegTable {
         );
         if !self.local_source_lines.is_empty() {
             self.local_source_lines.insert(idx, None);
+        }
+        if !self.new_rows.is_empty() {
+            self.new_rows.insert(idx, true);
         }
         self.note_edit();
         Some(idx)
@@ -1255,6 +1353,10 @@ impl SegTable {
         if !self.local_source_lines.is_empty() {
             self.local_source_lines.insert(idx, None);
         }
+        // 画面文字块不进对白轨：标记成「不是表里新插的」，保存时跳过
+        if !self.new_rows.is_empty() {
+            self.new_rows.insert(idx, false);
+        }
         self.note_edit();
         Some(idx)
     }
@@ -1265,10 +1367,7 @@ impl SegTable {
     /// 选中行/编辑态的行号跟着挪，不然编辑框会突然套到下一句的文字上。
     /// 只剩一句时拒绝（空表没意义）；按源行号回写的本地 ASS 同样拒绝。
     pub fn delete_row(&mut self, row: usize) -> bool {
-        if !self.editable() || self.rows.len() <= 1 {
-            return false;
-        }
-        if self.local && !self.local_source_lines.is_empty() {
+        if !self.can_edit_structure() || self.rows.len() <= 1 {
             return false;
         }
         if row >= self.rows.len() {
@@ -1277,6 +1376,9 @@ impl SegTable {
         self.rows.remove(row);
         if !self.local_source_lines.is_empty() {
             self.local_source_lines.remove(row);
+        }
+        if !self.new_rows.is_empty() {
+            self.new_rows.remove(row);
         }
         self.note_edit();
         true
@@ -1363,7 +1465,8 @@ impl SegTable {
             })
             .collect();
         let translated = rows.iter().filter(|r| !r.translation.trim().is_empty()).count();
-        let source_lines = cues.iter().map(|c| c.source_line).collect();
+        let source_lines: Vec<Option<usize>> = cues.iter().map(|c| c.source_line).collect();
+        let new_rows = vec![false; rows.len()];
         let ext = path
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -1379,7 +1482,8 @@ impl SegTable {
             local: true,
             local_path: Some(path),
             local_modified: modified,
-            local_source_lines: source_lines,
+            new_rows,
+            local_source_lines: source_lines.clone(),
             local_original: original,
             width: 480.0,
             total: rows.len(),
@@ -1399,9 +1503,16 @@ impl SegTable {
             save_fmt: save_fmt.to_string(),
             save_kind: save_kind.to_string(),
             find: FindState::default(),
+            glossary: Default::default(),
+            cue_menu: None,
+        editing_row: None,
             focus_row: None,
             io: TableIo::default(),
-            baseline: rows.clone(),
+            baseline: Snap {
+                rows: rows.clone(),
+                source_lines: source_lines.clone(),
+                new_rows: vec![false; rows.len()],
+            },
             undo: Vec::new(),
             undo_gate: None,
             rows,
@@ -1457,6 +1568,68 @@ impl SegTable {
             }
         }
         true
+    }
+
+    /// 保存成功之后对一遍磁盘：ASS 增删过行的话，文件里的行号和行序都变了，
+    /// 表里还留着旧映射——不重读，下一轮保存就会按旧行号写到别人头上。
+    ///
+    /// 只在「没有新的未保存改动」时做：刚保存的内容和文件本该一致，
+    /// 重读不会丢东西，只是把映射、原文快照、撤销基线一起换成新的。
+    pub fn reload_local_after_save(&mut self) {
+        if !self.local || self.dirty || self.saving {
+            return;
+        }
+        let Some(path) = self.local_path.clone() else {
+            return;
+        };
+        // 草稿行（插进来还没写字）根本没写进文件，回读会把它们弄丢：
+        // 先记下位置，读完按原索引插回去，行号才不会跳。
+        let drafts: Vec<(usize, SegRow)> = (0..self.rows.len())
+            .filter(|i| self.is_draft(*i))
+            .map(|i| (i, self.rows[i].clone()))
+            .collect();
+        let Ok((original, modified)) = read_local_source(&path) else {
+            return;
+        };
+        let cues = crate::subs::Subtitles::load(&path).cues;
+        if cues.is_empty() && drafts.is_empty() {
+            return;
+        }
+        self.rows = cues
+            .iter()
+            .map(|c| SegRow {
+                start: c.start,
+                end: c.end,
+                text: c.text.clone(),
+                translation: c.translation.clone(),
+            })
+            .collect();
+        self.local_source_lines = cues.iter().map(|c| c.source_line).collect();
+        self.new_rows = vec![false; self.rows.len()];
+        for (idx, row) in drafts {
+            let at = idx.min(self.rows.len());
+            self.rows.insert(at, row);
+            if !self.local_source_lines.is_empty() {
+                let at = at.min(self.local_source_lines.len());
+                self.local_source_lines.insert(at, None);
+            }
+            self.new_rows.insert(at, true);
+        }
+        self.local_original = original;
+        self.local_modified = modified;
+        self.total = self.rows.len();
+        self.translated = self
+            .rows
+            .iter()
+            .filter(|r| !r.translation.trim().is_empty())
+            .count();
+        self.editing_row = None;
+        if let Some(sel) = self.sel {
+            if sel >= self.rows.len() {
+                self.sel = self.rows.len().checked_sub(1);
+            }
+        }
+        self.reset_undo();
     }
 }
 
@@ -1589,11 +1762,37 @@ fn split_ms(ms: u64) -> (u64, u64, u64, u64) {
     (h, m, s, ms % 1_000)
 }
 
+/// 把表写回 ASS。
+///
+/// 三种动作一起做：
+/// 1. 有源行号的行——就地改时间和文本（样式、图层、位置标签一个字不碰，
+///    只有真的改了字才重写文本段）；
+/// 2. 表里删掉的行——文件里那条 Dialogue 也删掉；
+/// 3. 表里新插的行（`new_rows`）——以它前面最近一条原行为模板，在那一行
+///    后面写一条新 Dialogue。
+///
+/// 删行会改变行号，所以保存成功后调用方必须重新读文件。
 fn update_ass(original: &str, save: &LocalSave) -> Result<String, String> {
     if save.source_lines.len() != save.rows.len() {
         return Err("ASS 源行映射不完整，拒绝覆盖".to_string());
     }
+    // 长度对不上（老快照）就当作「一行都没新插」
+    let new_rows: Vec<bool> = if save.new_rows.len() == save.rows.len() {
+        save.new_rows.clone()
+    } else {
+        vec![false; save.rows.len()]
+    };
+    let crlf = original.contains("\r\n");
     let mut lines: Vec<String> = original.split('\n').map(str::to_string).collect();
+
+    let dialogue_pos: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| ass_is_dialogue(l))
+        .map(|(i, _)| i)
+        .collect();
+
+    // 1) 原有行：就地更新
     for (row, source_line) in save.rows.iter().zip(&save.source_lines) {
         // 识别出来的「画面文字」新块没有源行号：它不是原文件的对话行，
         // 只活在播放器的字幕表里（画面上由它自己的图层显示）。跳过它，
@@ -1601,39 +1800,162 @@ fn update_ass(original: &str, save: &LocalSave) -> Result<String, String> {
         let Some(index) = *source_line else {
             continue;
         };
-        let Some(line) = lines.get_mut(index) else {
+        let Some(line) = lines.get(index).cloned() else {
             return Err(format!("ASS 第 {} 行不存在，拒绝覆盖", index + 1));
         };
-        let had_cr = line.ends_with('\r');
-        if had_cr {
-            line.pop();
-        }
-        let Some(rest) = line.trim_start().strip_prefix("Dialogue:") else {
-            return Err(format!("ASS 第 {} 行不是对话行，拒绝覆盖", index + 1));
-        };
-        let leading = rest.len() - rest.trim_start().len();
-        let rest = &rest[leading..];
-        let mut fields: Vec<String> = rest.splitn(10, ',').map(|f| f.trim().to_string()).collect();
-        if fields.len() < 10 {
-            return Err(format!("ASS 第 {} 行字段不完整", index + 1));
-        }
-        let raw_text = fields[9..].join(",");
-        let (old_main_raw, old_sub_raw) = crate::subs::split_bilingual_for_save(&raw_text);
-        let old_main = crate::subs::plain_ass_text(old_main_raw);
-        let old_sub = old_sub_raw.map(crate::subs::plain_ass_text);
-        let text = render_ass_text(row, &old_main, old_sub.as_deref(), old_main_raw, old_sub_raw);
-        fields[1] = ass_time(row.start);
-        fields[2] = ass_time(row.end);
-        fields[9] = text;
-        // splitn 的剩余文本如果本身含逗号，已重新拼回第 10 段。
-        fields.truncate(10);
-        let indent = &line[..line.len() - line.trim_start().len()];
-        *line = format!("{indent}Dialogue: {}", fields.join(","));
-        if had_cr {
-            line.push('\r');
+        lines[index] = rewrite_dialogue(&line, row, index)?;
+    }
+
+    // 2) 删行：只删「载入时认识、现在表里没有了」的那几条。
+    //    载入会跳过空文本行和纯标签行，它们本来就没有源行号，
+    //    不能因为表里没有就当成用户删掉的。
+    let known: std::collections::HashSet<usize> = crate::subs::parse_ass(original)
+        .cues
+        .iter()
+        .filter_map(|c| c.source_line)
+        .collect();
+    let kept: std::collections::HashSet<usize> =
+        save.source_lines.iter().flatten().copied().collect();
+    // 老行号 → 删完之后的新行号（插入新行要用它定位）
+    let mut shifted: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut removed = 0usize;
+    for &pos in &dialogue_pos {
+        if !known.contains(&pos) || kept.contains(&pos) {
+            shifted.insert(pos, pos - removed);
+        } else {
+            removed += 1;
         }
     }
+    // 从后往前删，前面的行号不会飞
+    for &pos in dialogue_pos.iter().rev() {
+        if known.contains(&pos) && !kept.contains(&pos) {
+            lines.remove(pos);
+        }
+    }
+
+    // 3) 新插的行
+    let mut groups: Vec<(Option<usize>, Vec<String>)> = Vec::new();
+    let mut anchor: Option<usize> = None;
+    for (i, row) in save.rows.iter().enumerate() {
+        if let Some(src) = save.source_lines[i] {
+            anchor = Some(src);
+            continue;
+        }
+        if !new_rows[i] {
+            continue; // 画面文字块：不进对白轨
+        }
+        // 模板：锚点那一行（已是更新后的样子）；表开头就是新行时借用第一条对话行
+        let template = anchor
+            .and_then(|src| shifted.get(&src).copied())
+            .and_then(|idx| lines.get(idx))
+            .cloned()
+            .or_else(|| dialogue_pos.first().and_then(|p| lines.get(*p)).cloned());
+        let text = new_dialogue_line(template.as_deref(), row, crlf);
+        match groups.last_mut() {
+            Some((a, v)) if *a == anchor => v.push(text),
+            _ => groups.push((anchor, vec![text])),
+        }
+    }
+    if !groups.is_empty() {
+        // 落点：锚点那一行的新位置后面；没有锚点就插到第一条对话行前面；
+        // 整份文件一条对话行都没有，才追加到末尾。
+        let mut planned: Vec<(usize, Vec<String>)> = Vec::new();
+        for (anchor, texts) in groups {
+            let at = match anchor {
+                Some(src) => shifted.get(&src).map(|i| i + 1),
+                None => dialogue_pos.first().and_then(|p| shifted.get(p).copied()),
+            }
+            .unwrap_or(lines.len());
+            planned.push((at, texts));
+        }
+        // 从后往前插：前面插入不会把后面组的落点挤走
+        planned.sort_by_key(|(at, _)| *at);
+        for (at, texts) in planned.into_iter().rev() {
+            for (k, text) in texts.into_iter().enumerate() {
+                let pos = (at + k).min(lines.len());
+                lines.insert(pos, text);
+            }
+        }
+    }
+
     Ok(lines.join("\n"))
+}
+
+/// 这一行是不是对话行（容忍 BOM、行首空格、行尾 CR）
+fn ass_is_dialogue(line: &str) -> bool {
+    line.trim_start()
+        .trim_start_matches('\u{feff}')
+        .starts_with("Dialogue:")
+}
+
+/// 拆一条对话行为 10 段；第 10 段（文本）保留剩余全部逗号
+fn ass_fields(line: &str) -> Option<Vec<String>> {
+    let body = line
+        .trim_end_matches('\r')
+        .trim_start_matches('\u{feff}')
+        .trim_start();
+    let rest = body.strip_prefix("Dialogue:")?.trim_start();
+    let mut it = rest.splitn(10, ',');
+    let mut fields = Vec::with_capacity(10);
+    for _ in 0..10 {
+        fields.push(it.next()?.trim().to_string());
+    }
+    Some(fields)
+}
+
+/// 就地改写一条已有对话行：只动时间和文本，其余字段原样带回去
+fn rewrite_dialogue(line: &str, row: &SegRow, index: usize) -> Result<String, String> {
+    let had_cr = line.ends_with('\r');
+    let body = line.trim_end_matches('\r');
+    if !ass_is_dialogue(body) {
+        return Err(format!("ASS 第 {} 行不是对话行，拒绝覆盖", index + 1));
+    }
+    let Some(mut fields) = ass_fields(body) else {
+        return Err(format!("ASS 第 {} 行字段不完整", index + 1));
+    };
+    let raw_text = fields[9].clone();
+    let (old_main_raw, old_sub_raw) = crate::subs::split_bilingual_for_save(&raw_text);
+    let old_main = crate::subs::plain_ass_text(old_main_raw);
+    let old_sub = old_sub_raw.map(crate::subs::plain_ass_text);
+    let text = render_ass_text(row, &old_main, old_sub.as_deref(), old_main_raw, old_sub_raw);
+    fields[1] = ass_time(row.start);
+    fields[2] = ass_time(row.end);
+    fields[9] = text;
+    let indent = &body[..body.len() - body.trim_start().len()];
+    let mut out = format!("{indent}Dialogue: {}", fields.join(","));
+    if had_cr {
+        out.push('\r');
+    }
+    Ok(out)
+}
+
+/// 用模板行（样式、图层、边距、特效）造一条新对话行
+fn new_dialogue_line(template: Option<&str>, row: &SegRow, crlf: bool) -> String {
+    let mut fields = template.and_then(ass_fields).unwrap_or_else(|| {
+        vec![
+            "0".to_string(),
+            String::new(),
+            String::new(),
+            "Default".to_string(),
+            String::new(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            String::new(),
+            String::new(),
+        ]
+    });
+    while fields.len() < 10 {
+        fields.push(String::new());
+    }
+    fields[1] = ass_time(row.start);
+    fields[2] = ass_time(row.end);
+    fields[9] = render_ass_text(row, "", None, "", None);
+    let mut out = format!("Dialogue: {}", fields[..10].join(","));
+    if crlf {
+        out.push('\r');
+    }
+    out
 }
 
 fn render_ass_text(
@@ -1836,13 +2158,18 @@ mod tests {
             job_id: "j".into(),
             local: false,
             local_path: None,
+            new_rows: Vec::new(),
             local_modified: None,
             local_source_lines: Vec::new(),
             local_original: String::new(),
             width: 480.0,
             total: rows.len(),
             translated: rows.iter().filter(|r| !r.translation.trim().is_empty()).count(),
-            baseline: rows.clone(),
+            baseline: Snap {
+                rows: rows.clone(),
+                source_lines: Vec::new(),
+                new_rows: Vec::new(),
+            },
             rows,
             status: "transcribed".into(),
             sub_offset: 0.0,
@@ -1858,6 +2185,9 @@ mod tests {
             save_fmt: SAVE_FMT_DEFAULT.into(),
             save_kind: SAVE_KIND_DEFAULT.into(),
             find: FindState::default(),
+            glossary: Default::default(),
+            cue_menu: None,
+        editing_row: None,
             focus_row: None,
             sel: None,
             io: TableIo::default(),
@@ -1873,6 +2203,92 @@ mod tests {
             text: text.into(),
             translation: String::new(),
         }
+    }
+
+    #[test]
+    fn srt_table_allows_structure_edit() {
+        // 本地 SRT：`local_source_lines` 里是一串 None（不是空 vec），也要能增删
+        let mut t = table(vec![row(0.0, 1.0, "a"), row(1.0, 2.0, "b")]);
+        t.local = true;
+        t.local_path = Some(std::path::PathBuf::from("x.srt"));
+        t.local_source_lines = vec![None, None];
+        assert!(t.can_edit_structure());
+        assert!(t.delete_row(0));
+        assert_eq!(t.rows.len(), 1);
+        assert!(t.insert_at(5.0).is_some());
+        assert_eq!(t.rows.len(), 2);
+    }
+
+    #[test]
+    fn ass_table_allows_structure_edit() {
+        // 本地 ASS 现在也支持增删：新插的行有 `new_rows` 标记，
+        // 保存时以相邻行为模板写一条新 Dialogue，删掉的行从文件里去掉
+        let mut t = table(vec![row(0.0, 1.0, "a"), row(1.0, 2.0, "b")]);
+        t.local = true;
+        t.local_source_lines = vec![Some(7), Some(8)];
+        t.new_rows = vec![false, false];
+        assert!(t.can_edit_structure());
+        assert!(t.delete_row(0));
+        assert_eq!(t.local_source_lines, vec![Some(8)], "源行映射跟着删");
+        assert_eq!(t.new_rows, vec![false]);
+        let idx = t.insert_at(5.0).expect("能插");
+        assert_eq!(t.local_source_lines[idx], None, "新行没有源行号");
+        assert!(t.new_rows[idx], "新行要打上标记，保存时才写得进文件");
+        assert!(t.split(0).is_some(), "也能拆");
+    }
+
+    /// ASS 增删写回：删掉的行从文件里消失，新插的行按模板样式落在锚点后面，
+    /// 没动过的行一个字都不变。
+    #[test]
+    fn ass_writeback_inserts_and_deletes_rows() {
+        let original = "\
+[Script Info]
+ScriptType: v4.00+
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,Main,,0,0,0,,第一句
+Dialogue: 0,0:00:03.00,0:00:04.00,Main,,0,0,0,,第二句
+Dialogue: 0,0:00:05.00,0:00:06.00,Main,,0,0,0,,第三句
+";
+        let save = LocalSave {
+            path: std::path::PathBuf::from("x.ass"),
+            original: original.to_string(),
+            // 删掉第二句；在第三句后面插一句新的（带译文）
+            rows: vec![
+                SegRow { start: 1.0, end: 2.0, text: "第一句".into(), translation: String::new() },
+                SegRow { start: 5.0, end: 6.0, text: "第三句".into(), translation: String::new() },
+                SegRow { start: 6.5, end: 7.5, text: "新插的".into(), translation: "新译文".into() },
+            ],
+            source_lines: vec![Some(5), Some(7), None],
+            new_rows: vec![false, false, true],
+        };
+        let out = update_ass(original, &save).expect("该能写回");
+        assert!(!out.contains("第二句"), "删掉的句子要从文件里去掉：{out}");
+        assert!(out.contains("第一句") && out.contains("第三句"));
+        assert!(
+            out.contains("Dialogue: 0,0:00:06.50,0:00:07.50,Main,,0,0,0,,新译文\\N{\\rSub}新插的"),
+            "新行要沿用模板样式，双语按「译文\\N{{rSub}}原文」写：{out}"
+        );
+        // 新行落在第三句后面，不能跑到文件头
+        let pos3 = out.find("第三句").unwrap();
+        let pos_new = out.find("新插的").unwrap();
+        assert!(pos_new > pos3);
+    }
+
+    /// 表里全是新行（原文件一行对话都没有）：追加到末尾，不炸。
+    #[test]
+    fn ass_writeback_appends_when_file_has_no_dialogue() {
+        let original = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+        let save = LocalSave {
+            path: std::path::PathBuf::from("x.ass"),
+            original: original.to_string(),
+            rows: vec![SegRow { start: 1.0, end: 2.0, text: "只有新句".into(), translation: String::new() }],
+            source_lines: vec![None],
+            new_rows: vec![true],
+        };
+        let out = update_ass(original, &save).expect("空事件段也能写");
+        assert!(out.contains("Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,只有新句"), "{out}");
     }
 
     #[test]
@@ -2572,9 +2988,49 @@ mod tests {
             original: stale,
             rows: t.rows.clone(),
             source_lines: t.local_source_lines.clone(),
+            new_rows: t.new_rows.clone(),
         });
         assert!(result.is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "外部修改");
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// 插入的空行是「草稿」：不写进文件，自动保存之后的回读也不能把它弄丢
+    /// （否则表现就是「插完一秒自己消失」）。
+    #[test]
+    fn inserted_draft_row_survives_save_and_reload() {
+        let path = temp_subtitle_path("draft.srt");
+        let original = "1\n00:00:01,000 --> 00:00:02,000\n一\n\n2\n00:00:05,000 --> 00:00:06,000\n二\n";
+        std::fs::write(&path, original).unwrap();
+        let subs = crate::subs::Subtitles::load(&path);
+        let mut t = SegTable::from_local_cues(path.clone(), original.to_string(), None, &subs.cues);
+
+        let idx = t.insert_at(2.0).expect("该能插一行");
+        assert_eq!(idx, 1);
+        assert_eq!(t.rows.len(), 3);
+
+        // 草稿不进文件：空正文的 SRT 条目回读时会被丢掉
+        t.save(&Endpoint::default()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap().matches("-->").count(),
+            2,
+            "空行不该写进文件"
+        );
+        // 保存后的回读把草稿原位放回来，行号不跳
+        t.reload_local_after_save();
+        assert_eq!(t.rows.len(), 3);
+        assert!(t.rows[1].text.is_empty());
+        assert_eq!(t.rows[0].text, "一");
+        assert_eq!(t.rows[2].text, "二");
+        assert!(t.new_rows[1], "放回来的草稿仍算新行，写回 ASS 时才会写 Dialogue");
+        assert_eq!(t.local_source_lines.len(), 3);
+
+        // 敲上字就是真行，照常落盘
+        t.rows[1].text = "插进来的".to_string();
+        t.note_edit();
+        t.save(&Endpoint::default()).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("插进来的"));
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
@@ -2636,6 +3092,7 @@ mod tests {
                 },
             ],
             source_lines: vec![Some(5), None],
+            new_rows: vec![false, false],
         };
         let out = update_ass(original, &save).expect("不该因为新块拒绝保存");
         assert_eq!(out.trim_end(), original.trim_end(), "原文件内容不该被改");

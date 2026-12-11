@@ -27,16 +27,19 @@ mod appenv;
 mod caps;
 #[cfg(windows)]
 mod caption_edit;
+mod cli;
 mod control;
 mod dialog;
 mod engine;
 mod find;
 mod fonts;
 mod fullscreen_bar;
+mod glossary;
 mod help;
 mod host;
 mod http;
 mod i18n;
+mod inspect;
 mod io_util;
 mod jobs;
 mod json;
@@ -117,6 +120,11 @@ fn usage() -> String {
      \x20   --control stdio       JSON 控制通道：一行一条命令\n\
      \x20   --mcp                 以 MCP 服务器方式启动（stdio）\n\
      \x20   --no-window           不开窗口（只做控制与查询，不出声）\n\
+     \n\
+     命令行转录（不建窗口；进度走 stderr，成功时 stdout 只打字幕路径）：\n\
+     \x20   --transcribe <媒体文件> [--lang ja] [--engine qwen3|whisper]\n\
+     \x20       [--save-kind bilingual|source|target] [--save-fmt ass|srt|vtt|ttml|json|md]\n\
+     \x20       [--no-save] [--backend-url 主机:端口]\n\
      \n\
      也可以直接把文件拖进窗口。\n\
      \x20 环境变量：\n\
@@ -394,6 +402,8 @@ struct Args {
     no_window: bool,
     /// --live：启动后直接开播这个直播间
     live: Option<String>,
+    /// --transcribe：命令行转录，跑完就退出（不建窗口、不加载 mpv）
+    transcribe: Option<cli::Transcribe>,
 }
 
 fn parse_args() -> Result<Option<Args>> {
@@ -415,6 +425,8 @@ fn parse_args() -> Result<Option<Args>> {
     let mut control: Option<control::Mode> = None;
     let mut no_window = false;
     let mut live_arg: Option<String> = None;
+    // 命令行转录：路径必填，其余选项可以出现在 --transcribe 前后
+    let mut transcribe: Option<cli::Transcribe> = None;
     let mut i = 0;
     while i < raw.len() {
         match raw[i].as_str() {
@@ -434,6 +446,49 @@ fn parse_args() -> Result<Option<Args>> {
                 live_arg = Some(v.clone());
             }
             "--no-window" => no_window = true,
+            "--transcribe" => {
+                i += 1;
+                let p = raw
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--transcribe 后面要跟媒体文件路径"))?;
+                transcribe.get_or_insert_with(cli::Transcribe::default).path = PathBuf::from(p);
+            }
+            "--lang" => {
+                i += 1;
+                let v = raw.get(i).ok_or_else(|| anyhow!("--lang 后面要跟语言代码"))?;
+                transcribe.get_or_insert_with(cli::Transcribe::default).language = v.clone();
+            }
+            "--engine" => {
+                i += 1;
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--engine 后面要跟 qwen3 或 whisper"))?;
+                transcribe.get_or_insert_with(cli::Transcribe::default).engine = v.clone();
+            }
+            "--save-kind" => {
+                i += 1;
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--save-kind 后面要跟 bilingual/source/target"))?;
+                transcribe.get_or_insert_with(cli::Transcribe::default).save_kind = v.clone();
+            }
+            "--save-fmt" => {
+                i += 1;
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--save-fmt 后面要跟 ass/srt/vtt/ttml/json/md"))?;
+                transcribe.get_or_insert_with(cli::Transcribe::default).save_fmt = v.clone();
+            }
+            "--no-save" => {
+                transcribe.get_or_insert_with(cli::Transcribe::default).auto_save = false;
+            }
+            "--backend-url" => {
+                i += 1;
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--backend-url 后面要跟 主机:端口"))?;
+                transcribe.get_or_insert_with(cli::Transcribe::default).backend_url = v.clone();
+            }
             "--mcp" => control = Some(control::Mode::Mcp),
             "--control" => {
                 i += 1;
@@ -501,6 +556,7 @@ fn parse_args() -> Result<Option<Args>> {
         control,
         no_window,
         live: live_arg,
+        transcribe,
     }))
 }
 
@@ -669,6 +725,67 @@ struct OcrTranslateResult {
     index: usize,
     expect: String,
     result: Result<String, String>,
+}
+
+/// 字幕表某一行的重译结果。`expect` 是送去翻译时那一行的原文：回来时
+/// 原文已经被改过（或者换了字幕）就丢掉，旧译文套新原文比不翻更糟。
+struct CueTranslateResult {
+    row: usize,
+    expect: String,
+    result: Result<String, String>,
+}
+
+/// 全片识图的一格：第 `t` 秒这一帧认出来的字，回到 UI 线程再决定要不要落成一条。
+struct OcrScanStep {
+    t: f64,
+    lines: Vec<ocr::OcrLine>,
+    size: (u32, u32),
+}
+
+/// 全片识图后台线程回话：一格结果、一次失败、或者收工。
+enum OcrScanMsg {
+    Step(OcrScanStep),
+    Failed { t: f64, err: String },
+    Done { cancelled: bool },
+}
+
+/// 全片识图：每 2 秒一格，从片头扫到片尾，扫出来的字落进「画面文字」轨。
+///
+/// 抽帧在后端做（`/api/ocr/at` 直接解片源），播放器不用 seek、不用截图，
+/// 所以扫的时候该怎么看还怎么看，不打断播放。
+struct OcrScan {
+    /// 扫的哪份片子：换了片就作废
+    path: String,
+    /// 画面文字那份记录属于哪一代：换字幕也算换
+    generation: u64,
+    interval: f64,
+    total: usize,
+    done: usize,
+    /// 这一轮往「画面文字」轨里新增了几条（重扫时已有条目不算）
+    added: usize,
+    /// 连续认错几格就停：整片都在报错说明后端或模型出了问题，别硬扫到底
+    errors: u32,
+    /// 同一处同样的字连续出现几格才算数（噪声通常只闪一下）
+    tracks: Vec<ScanTrack>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rx: mpsc::Receiver<OcrScanMsg>,
+}
+
+/// 全片识图里的一句候选：位置 + 文本 + 已经连续出现的格数。
+///
+/// 一眼字卡、台标会跨很多格，噪声只出现在一格——按「连续出现」筛，
+/// 比调置信度阈值靠谱，也不会把一闪而过的真实字幕全砍掉。
+struct ScanTrack {
+    text: String,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    start: f64,
+    end: f64,
+    hits: u32,
+    /// 已经写进 `ocr_notes` 的下标；写成一条之后再来只是延长它的时间
+    note: Option<usize>,
 }
 
 /// 后台启动本机后端的结果。上次任务是否存在也在后台探测，避免阻塞首窗。
@@ -843,12 +960,17 @@ struct PlayerApp {
     ocr_in_flight: bool,
     ocr_at: f64,
     ocr_pick: Option<Vec<ocr::OcrLine>>,
+    /// 全片识图（自动）在跑时的那份状态；None 就是没在扫
+    ocr_scan: Option<OcrScan>,
     /// 上一帧截图的像素尺寸（识别框折算画面位置用）
     ocr_frame_size: (u32, u32),
     /// 画面文字的译文回填：认出来的原文只是中间产物，要的是译文，
     /// 所以记进画面文字轨之后顺手送一次翻译，回来按下标 + 原文校验后写进这条。
     ocr_translate_tx: mpsc::Sender<OcrTranslateResult>,
     ocr_translate_rx: mpsc::Receiver<OcrTranslateResult>,
+    /// 字幕表单句重译（行右键「重新翻译这一句」）
+    cue_translate_tx: mpsc::Sender<CueTranslateResult>,
+    cue_translate_rx: mpsc::Receiver<CueTranslateResult>,
     /// 画面文字层：OCR 认出的字按自己的时间窗和位置挂在画面上，
     /// 与对白字幕完全分开（不进 ASS、不占对白轨、不写对白表）。
     ocr_notes: Vec<ocr::Note>,
@@ -1336,6 +1458,8 @@ impl PlayerApp {
     fn tick_ocr(&mut self) {
         // 画面文字那一条的译文也是后台回来的，顺手一起收
         self.poll_note_translate();
+        // 字幕表的单句重译同一个机制
+        self.poll_cue_translate();
         // 画面文字的拖动是每帧更新的，停手半秒再落盘，别把磁盘拖着走
         if self.ocr_notes_dirty
             && self
@@ -1370,6 +1494,310 @@ impl PlayerApp {
         }
     }
 
+    // ------------------------------------------------------------ 全片识图（自动）
+
+    /// 一格多少秒。2 秒是折中：硬字幕通常停留 1~4 秒，一格 0.5 秒的算力
+    /// 刚好跟得上，再密就是白烧 CPU。
+    const OCR_SCAN_STEP: f64 = 2.0;
+    /// 检测那一侧的长边。960 比手动单帧的 1600 快一倍多，字幕这种大字不丢。
+    const OCR_SCAN_SIDE: u32 = 960;
+    /// 认字的置信度下限。实测真字幕 0.88~0.98，台标噪点 0.53~0.59。
+    const OCR_SCAN_MIN_SCORE: f32 = 0.75;
+    /// 同一处同样的字连着这么多格还在，才算真的写在画面上
+    const OCR_SCAN_PERSIST: u32 = 2;
+
+    /// 从头到尾扫一遍：后台一格一格问后端，结果边收边落进「画面文字」轨。
+    ///
+    /// 抽帧在后端直接解片源，播放器不 seek、不截图，所以扫的时候
+    /// 该看什么还看什么，不会被打断。
+    fn ocr_scan_start(&mut self) {
+        if self.ocr_scan.is_some() {
+            self.toast("全片识图还在跑…");
+            return;
+        }
+        let Some(path) = self.current_media_path() else {
+            self.toast("全片识图要先打开本机视频文件（直播、网络流只能手动识图）");
+            return;
+        };
+        if !self.table.as_ref().map(|t| t.editable()).unwrap_or(false) && self.subtitle.is_none() {
+            self.toast("先打开一份字幕：画面文字要跟着字幕文件落盘");
+            return;
+        }
+        let dur = self.player.as_ref().map(|p| p.duration()).unwrap_or(0.0);
+        if dur < 4.0 {
+            self.toast("片长还没读出来，稍等一下再试");
+            return;
+        }
+        let interval = Self::OCR_SCAN_STEP;
+        let total = ((dur / interval).ceil() as usize).max(1);
+        let (tx, rx) = mpsc::channel();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ep = self.backend.clone();
+        let generation = self.ocr_notes_generation;
+        let reading = path.clone();
+        let flag = cancel.clone();
+        std::thread::spawn(move || {
+            for k in 0..total {
+                if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = tx.send(OcrScanMsg::Done { cancelled: true });
+                    return;
+                }
+                let t = k as f64 * interval;
+                match ocr::at(&ep, &reading, t, Self::OCR_SCAN_SIDE) {
+                    Ok((lines, size, eof)) => {
+                        // 片尾到了：剩下几格没画面，直接收工
+                        if eof {
+                            break;
+                        }
+                        if tx
+                            .send(OcrScanMsg::Step(OcrScanStep { t, lines, size }))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        if tx.send(OcrScanMsg::Failed { t, err: e }).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(OcrScanMsg::Done { cancelled: false });
+        });
+        self.ocr_scan = Some(OcrScan {
+            path,
+            generation,
+            interval,
+            total,
+            done: 0,
+            added: 0,
+            errors: 0,
+            tracks: Vec::new(),
+            cancel,
+            rx,
+        });
+        // 抽屉切到「画面文字」，进度和边扫边冒出来的条目都在这一页上
+        self.notes_tab = true;
+        self.toast(format!(
+            "全片识图开始：每 {:.0} 秒一格，共 {} 格，大约 {} 分钟（不打断播放，随时可停）",
+            interval,
+            total,
+            ((total as f64 * 0.55) / 60.0).round().max(1.0) as i64
+        ));
+    }
+
+    /// 停止全片识图：先举手，等后台那一格回来自然收工（进度不会闪一下消失）。
+    fn ocr_scan_stop(&mut self) {
+        if let Some(scan) = self.ocr_scan.as_ref() {
+            scan.cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.toast("正在停止全片识图…");
+        }
+    }
+
+    /// 每帧收一次全片识图的消息。
+    fn tick_ocr_scan(&mut self) {
+        let Some(scan) = self.ocr_scan.as_ref() else {
+            return;
+        };
+        // 换片、换字幕：这一轮的结果已经不属于当前这份字幕，作废
+        let stale = scan.path != self.current_media_path().unwrap_or_default()
+            || scan.generation != self.ocr_notes_generation;
+        if stale {
+            scan.cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let mut msgs = Vec::new();
+        let mut closed = false;
+        loop {
+            match scan.rx.try_recv() {
+                Ok(m) => msgs.push(m),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // 线程没了（崩溃/被清掉）却没发收工：当成结束，别让进度条挂在那儿
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        if closed && !msgs.iter().any(|m| matches!(m, OcrScanMsg::Done { .. })) {
+            self.ocr_scan_finish(false);
+            return;
+        }
+        for m in msgs {
+            match m {
+                OcrScanMsg::Step(step) => self.ocr_scan_step(step),
+                OcrScanMsg::Failed { t, err } => {
+                    eprintln!("全片识图 {t:.1}s 失败：{err}");
+                    if let Some(s) = self.ocr_scan.as_mut() {
+                        s.done += 1;
+                        s.errors += 1;
+                        if s.errors >= 6 {
+                            s.cancel
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+                OcrScanMsg::Done { cancelled } => {
+                    self.ocr_scan_finish(cancelled || stale);
+                    return;
+                }
+            }
+        }
+        if closed {
+            self.ocr_scan_finish(false);
+        }
+    }
+
+    /// 一格结果：先当候选攒着，连续出现两格才落进表里（噪声只闪一下）。
+    fn ocr_scan_step(&mut self, step: OcrScanStep) {
+        let Some(mut scan) = self.ocr_scan.take() else {
+            return;
+        };
+        scan.done += 1;
+        scan.errors = 0;
+        if step.size.0 > 0 && step.size.1 > 0 {
+            self.ocr_frame_size = step.size;
+        }
+        let end = step.t + scan.interval;
+        // 延长既有条目、需要新增的条目，都先记下来，循环里不动 self 的另一半
+        let mut extend: Vec<(usize, f64)> = Vec::new();
+        let mut fresh: Vec<usize> = Vec::new();
+        for line in step.lines.iter() {
+            if line.score < Self::OCR_SCAN_MIN_SCORE {
+                continue;
+            }
+            let text = line.text.trim();
+            if text.chars().count() < 2 {
+                continue;
+            }
+            // 纯数字/纯符号一律当残字扔掉。皮带扣、纽扣、肩章上的两块色块，
+            // 识别器会当成「00」稳稳读出来，置信度还高得离谱（样例里 0.98）。
+            if !text.chars().any(|c| c.is_alphabetic()) {
+                continue;
+            }
+            let (x, y) = self.ocr_note_pos(line.box_xy);
+            let (w, h) = self.ocr_box_size(line.box_xy);
+            // 同一处、同样的字，接上一格继续
+            let hit = scan
+                .tracks
+                .iter()
+                .rposition(|tr| tr.text == text && (tr.y - y).abs() < 0.06 && tr.end >= step.t - 0.01);
+            if let Some(ti) = hit {
+                let tr = &mut scan.tracks[ti];
+                // 时间只往后走：重扫/回跳时别把已有的时间窗缩回去
+                tr.end = tr.end.max(end);
+                tr.hits += 1;
+                let until = tr.end;
+                match tr.note {
+                    Some(i) => extend.push((i, until)),
+                    None if tr.hits >= Self::OCR_SCAN_PERSIST => fresh.push(ti),
+                    None => {}
+                }
+                continue;
+            }
+            scan.tracks.push(ScanTrack {
+                text: text.to_string(),
+                x,
+                y,
+                w,
+                h,
+                start: step.t,
+                end,
+                hits: 1,
+                note: None,
+            });
+            // 置信度很高的一闪也算：硬字幕偶尔只停一秒
+            if line.score >= 0.9 {
+                fresh.push(scan.tracks.len() - 1);
+            }
+        }
+        for (i, e) in extend {
+            if let Some(note) = self.ocr_notes.get_mut(i) {
+                note.end = note.end.max(e);
+                self.ocr_notes_dirty = true;
+            }
+        }
+        for ti in fresh {
+            if scan.tracks[ti].note.is_some() {
+                continue;
+            }
+            let tr = &scan.tracks[ti];
+            let (text, x, y, w, h, start) = (tr.text.clone(), tr.x, tr.y, tr.w, tr.h, tr.start);
+            if let Some(i) = self.note_add(&text, x, y, w, h, start, end) {
+                scan.tracks[ti].note = Some(i);
+                scan.added += 1;
+            }
+        }
+        self.ocr_scan = Some(scan);
+    }
+
+    /// 收工：落盘 + 报一句结果。
+    fn ocr_scan_finish(&mut self, cancelled: bool) {
+        let Some(scan) = self.ocr_scan.take() else {
+            return;
+        };
+        scan.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if self.ocr_notes_dirty {
+            self.save_ocr_notes();
+        }
+        self.toast(format!(
+            "全片识图{}：认出 {} 条画面文字（共 {} 条，看一下第 {} 格）",
+            if cancelled { "已停止" } else { "完成" },
+            scan.added,
+            self.ocr_notes.len(),
+            scan.done.min(scan.total).saturating_sub(1)
+        ));
+    }
+
+    /// 画面文字轨加一条：时间窗已经被同样的字占着就跳过（重扫不会重复堆）。
+    fn note_add(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        start: f64,
+        end: f64,
+    ) -> Option<usize> {
+        if self
+            .ocr_notes
+            .iter()
+            .any(|n| n.text == text && n.start < end - 0.01 && n.end > start + 0.01)
+        {
+            return None;
+        }
+        let index = self.ocr_notes.len();
+        self.ocr_notes.push(ocr::Note {
+            start,
+            end: end.max(start + 0.2),
+            text: text.to_string(),
+            translation: String::new(),
+            x,
+            y,
+            w,
+            h,
+        });
+        self.ocr_notes_dirty = true;
+        self.ocr_notes_at = Some(std::time::Instant::now());
+        Some(index)
+    }
+
+    /// 识别框在画面里的宽高比例（0~1），位置大小都按当前帧尺寸折算。
+    fn ocr_box_size(&self, box_xy: Option<(f32, f32, f32, f32)>) -> (f32, f32) {
+        let (fw, fh) = self.ocr_frame_size;
+        match box_xy {
+            Some((x0, y0, x1, y1)) if fw > 0 && fh > 0 => (
+                ((x1 - x0).abs() / fw as f32).clamp(0.02, 1.0),
+                ((y1 - y0).abs() / fh as f32).clamp(0.02, 1.0),
+            ),
+            _ => (0.22, 0.09),
+        }
+    }
+
     /// 把一句画面文字送一次翻译（走 `/api/translate`，和本地字幕翻译同一个口），
     /// 回来写进 `ocr_notes[index]` 的译文。
     ///
@@ -1390,14 +1818,92 @@ impl PlayerApp {
         let ep = self.backend.clone();
         let tx = self.ocr_translate_tx.clone();
         let generation = self.ocr_notes_generation;
+        // 术语表跟着当前媒体走：同目录 <同名>.glossary.tsv 由后端就近读
+        let src_path = self.current_media_path().unwrap_or_default();
         std::thread::spawn(move || {
             let mut body = json::Value::object();
             body.set("lines", json::Value::Arr(vec![json::Value::from(src.clone())]));
             body.set("target_lang", json::Value::from(lang));
+            body.set("source_path", json::Value::from(src_path));
             let result = translate_local_text(&ep, &body.to_json())
                 .map(|mut v| v.pop().unwrap_or_default());
             let _ = tx.send(OcrTranslateResult { generation, index, expect: src, result });
         });
+    }
+
+    /// 只重译字幕表里的这一句（行右键）。走和本地字幕翻译同一个 `/api/translate`，
+    /// 回来只覆盖这一行的译文；原文已经被改过、或者换了字幕就丢掉。
+    fn spawn_cue_translate(&mut self, row: usize) {
+        if cfg!(test) {
+            // 测试里不真去连后端
+            return;
+        }
+        let (src, lang) = {
+            let Some(t) = self.table.as_ref() else {
+                return;
+            };
+            let Some(r) = t.rows.get(row) else {
+                return;
+            };
+            (r.text.trim().to_string(), t.target_lang.clone())
+        };
+        if src.is_empty() {
+            self.toast("这一句还没有原文，先写原文再翻");
+            return;
+        }
+        let ep = self.backend.clone();
+        let tx = self.cue_translate_tx.clone();
+        let src_path = self.current_media_path().unwrap_or_default();
+        self.toast(format!("正在重译第 {} 句…", row + 1));
+        std::thread::spawn(move || {
+            let mut body = json::Value::object();
+            body.set(
+                "lines",
+                json::Value::Arr(vec![json::Value::from(src.clone())]),
+            );
+            body.set("target_lang", json::Value::from(lang));
+            body.set("source_path", json::Value::from(src_path));
+            let result =
+                translate_local_text(&ep, &body.to_json()).map(|mut v| v.pop().unwrap_or_default());
+            let _ = tx.send(CueTranslateResult {
+                row,
+                expect: src,
+                result,
+            });
+        });
+    }
+
+    /// 收单句重译：原文没变才写回译文，然后照常落盘。
+    fn poll_cue_translate(&mut self) {
+        while let Ok(r) = self.cue_translate_rx.try_recv() {
+            match r.result {
+                Ok(text) => {
+                    let text = text.trim().to_string();
+                    if text.is_empty() {
+                        self.toast("译文是空的，没写进去");
+                        continue;
+                    }
+                    let same = self
+                        .table
+                        .as_ref()
+                        .and_then(|t| t.rows.get(r.row))
+                        .map(|row| row.text.trim() == r.expect.trim())
+                        .unwrap_or(false);
+                    if !same {
+                        self.toast("这一句已经改过，旧译文没写进去");
+                        continue;
+                    }
+                    if let Some(t) = self.table.as_mut() {
+                        if let Some(row) = t.rows.get_mut(r.row) {
+                            row.translation = text;
+                        }
+                        t.note_edit();
+                    }
+                    self.toast(format!("第 {} 句重译完了", r.row + 1));
+                }
+                Err(e) => self.toast(format!("重译没成功：{e}")),
+            }
+        }
     }
 
     /// 一次把这轨里还没译文的条目翻完。
@@ -1428,12 +1934,14 @@ impl PlayerApp {
         let ep = self.backend.clone();
         let tx = self.ocr_translate_tx.clone();
         let generation = self.ocr_notes_generation;
+        let src_path = self.current_media_path().unwrap_or_default();
         self.toast(format!("正在翻 {} 条画面文字…", todo.len()));
         std::thread::spawn(move || {
             for (index, src) in todo {
                 let mut body = json::Value::object();
                 body.set("lines", json::Value::Arr(vec![json::Value::from(src.clone())]));
                 body.set("target_lang", json::Value::from(lang.clone()));
+                body.set("source_path", json::Value::from(src_path.clone()));
                 let result = translate_local_text(&ep, &body.to_json())
                     .map(|mut v| v.pop().unwrap_or_default());
                 let _ = tx.send(OcrTranslateResult { generation, index, expect: src, result });
@@ -1721,14 +2229,7 @@ impl PlayerApp {
             .map(|r| (r.start, r.end))
             .unwrap_or((at, at + DUR));
         let (x, y) = self.ocr_note_pos(box_xy);
-        let (fw, fh) = self.ocr_frame_size;
-        let (w, h) = match box_xy {
-            Some((x0, y0, x1, y1)) if fw > 0 && fh > 0 => (
-                ((x1 - x0).abs() / fw as f32).clamp(0.02, 1.0),
-                ((y1 - y0).abs() / fh as f32).clamp(0.02, 1.0),
-            ),
-            _ => (0.22, 0.09),
-        };
+        let (w, h) = self.ocr_box_size(box_xy);
         let index = self.ocr_notes.len();
         self.ocr_notes.push(ocr::Note {
             start: span.0,
@@ -4279,6 +4780,11 @@ impl PlayerApp {
                             eprintln!("本地字幕已保存，但热重载失败：{e:#}");
                         }
                     }
+                    // 保存后文件里的行序可能变了（增删过）：按磁盘对一遍映射，
+                    // 否则下一轮保存还按旧行号写，会错行。
+                    if let Some(t) = self.table.as_mut() {
+                        t.reload_local_after_save();
+                    }
                     self.apply_sub_visible();
                     self.subtitles = Subtitles::load(&path);
                     self.subtitle = Some(path);
@@ -5582,6 +6088,8 @@ impl PlayerApp {
         self.local_translate_done = 0;
         self.local_translate_total = total;
         self.toast(format!("正在翻译本地字幕（{lang}）：0/{total}"));
+        // 术语表跟着当前媒体走：同目录 <同名>.glossary.tsv 由后端就近读
+        let src_path = self.current_media_path().unwrap_or_default();
         // 分批送翻译：后端 /api/translate 是整批同步的，一次送 39 句要等几十秒
         // 才有一点反馈。按 8 句一批，译一批就写回一批，顶栏能看到 8/39 往前走。
         std::thread::spawn(move || {
@@ -5595,6 +6103,7 @@ impl PlayerApp {
                     json::Value::Arr(part.iter().cloned().map(json::Value::from).collect()),
                 );
                 body.set("target_lang", json::Value::from(lang.clone()));
+                body.set("source_path", json::Value::from(src_path.clone()));
                 match translate_local_text(&ep, &body.to_json()) {
                     Ok(mut v) => {
                         v.truncate(part.len());
@@ -6240,6 +6749,26 @@ impl PlayerApp {
     fn handle_dropped(&mut self, files: &[PathBuf]) {
         let mut media = Vec::new();
         for f in files {
+            // 文件夹：展开一层的音视频。不递归——拖一个盘符进来把整机扫一遍
+            // 不是用户想要的结果，也会让 UI 卡住好几秒
+            if f.is_dir() {
+                match collect_folder_media(f, DROP_FOLDER_LIMIT) {
+                    Ok((list, extra)) => {
+                        if list.is_empty() {
+                            self.toast("这个文件夹里没有可播放的音视频");
+                        } else if extra > 0 {
+                            self.toast(format!(
+                                "文件夹里共 {} 个媒体，先加入前 {} 个",
+                                list.len() + extra,
+                                list.len()
+                            ));
+                        }
+                        media.extend(list);
+                    }
+                    Err(e) => self.toast(e),
+                }
+                continue;
+            }
             match classify_media(f) {
                 MediaKind::Video | MediaKind::Audio => media.push(f.clone()),
                 MediaKind::Subtitle => match self.load_external_subtitle(f) {
@@ -6564,6 +7093,7 @@ impl PlayerApp {
             live_title: self.live.as_ref().map(|l| l.label()),
             live_current: self.live_url.clone(),
             ocr_busy: self.ocr_in_flight,
+            ocr_scan: self.ocr_scan.as_ref().map(|s| (s.done, s.total)),
             ocr_lines: self
                 .ocr_pick
                 .as_ref()
@@ -6576,6 +7106,14 @@ impl PlayerApp {
                 .collect(),
             notes_tab: self.notes_tab,
         };
+
+        // 术语表跟着当前媒体走；媒体没在播（直接开字幕文件）就跟着字幕文件。
+        // 只有目标变了才重读，不会覆盖正在编辑的内容。
+        let media = self.current_media_path();
+        if let Some(t) = self.table.as_mut() {
+            let target = media.or_else(|| t.local_path.as_ref().map(|p| p.to_string_lossy().into_owned()));
+            t.glossary.sync(target.as_deref());
+        }
 
         // 画 UI，拿到交互动作和视频区矩形
         // egui_glow.run 负责：取原始输入 -> 跑 UI -> 收集绘制指令
@@ -6852,6 +7390,9 @@ impl PlayerApp {
                 UiAction::LiveStop => self.stop_live(),
                 // 识图：抓当前帧认一次，结果落成一句字幕
                 UiAction::OcrFrame => self.ocr_frame(),
+                // 全片识图：自动从头扫到尾，或者停掉正在跑的那一轮
+                UiAction::OcrScan => self.ocr_scan_start(),
+                UiAction::OcrScanStop => self.ocr_scan_stop(),
                 UiAction::OcrUse(i) => {
                     let pick = self
                         .ocr_pick
@@ -7013,6 +7554,7 @@ impl PlayerApp {
                     }
                 }
                 UiAction::TranslateJob(lang) => self.submit_translate(lang),
+                UiAction::TranslateCue(row) => self.spawn_cue_translate(row),
                 UiAction::RetrySave => {
                     let ep = self.backend.clone();
                     if let Some(t) = self.table.as_mut() {
@@ -7033,6 +7575,11 @@ impl PlayerApp {
                 }
                 UiAction::SetSubtitleOffset(offset) => self.set_subtitle_offset(offset),
                 UiAction::Toast(msg) => self.toast(msg),
+                UiAction::ReloadGlossary => {
+                    if let Some(t) = self.table.as_mut() {
+                        t.glossary.reload();
+                    }
+                }
                 UiAction::SetSubStyle(s) => {
                     self.sub_style = *s;
                     self.style_edit_at = Some(Instant::now());
@@ -7109,6 +7656,14 @@ impl PlayerApp {
                     if !ok {
                         self.toast("这句删不掉：只剩一句，或者是 ASS 字幕（请转成 SRT）");
                         continue;
+                    }
+                    // 表格编辑态跟着行号一起挪（删的是前面那行时前移一位）
+                    if let Some(t) = self.table.as_mut() {
+                        t.editing_row = match t.editing_row {
+                            Some(i) if i == row => None,
+                            Some(i) if i > row => Some(i - 1),
+                            other => other,
+                        };
                     }
                     // 正在编辑的那句被删了就退出编辑；删的是前面的句子则行号前移，
                     // 否则输入框会突然套到下一句的文字上
@@ -7369,6 +7924,37 @@ fn set_window_corner(hwnd: isize, round: bool) {
 
 #[cfg(not(windows))]
 fn set_window_corner(_hwnd: isize, _round: bool) {}
+
+/// 拖入文件夹时最多收多少个媒体：一季番剧加花絮绰绰有余。
+/// 再多就不是「拖进来看看」，而是批处理——那该走任务队列慢慢排
+const DROP_FOLDER_LIMIT: usize = 200;
+
+/// 展开文件夹里的音视频（只一层），按文件名排序，返回 (列表, 超出上限的个数)。
+fn collect_folder_media(dir: &Path, limit: usize) -> Result<(Vec<PathBuf>, usize), String> {
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("读不了这个文件夹：{e}"))?;
+    let mut all: Vec<PathBuf> = Vec::new();
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if !p.is_file() {
+            continue;
+        }
+        if matches!(classify_media(&p), MediaKind::Video | MediaKind::Audio) {
+            all.push(p);
+        }
+    }
+    // 资源管理器按名字排，read_dir 的顺序随文件系统走；先排序再截断，
+    // 否则「前 200 个」是随机的 200 个，用户会以为漏文件
+    all.sort_by(|a, b| name_key(a).cmp(&name_key(b)));
+    let extra = all.len().saturating_sub(limit);
+    all.truncate(limit);
+    Ok((all, extra))
+}
+
+fn name_key(p: &Path) -> String {
+    p.file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+}
 
 fn classify_media(path: &Path) -> MediaKind {
     match ext_of(path).as_str() {
@@ -7968,6 +8554,8 @@ impl ApplicationHandler for PlayerApp {
         self.flush_table_edits();
         // 识图结果（后台线程 → 通道）：单行直接插，多行弹选择框
         self.tick_ocr();
+        // 全片识图：一格一格收结果，扫完自己收工
+        self.tick_ocr_scan();
         if self.exit_requested && !self.no_window && self.prepare_exit() {
             // 退出前把托管起来的 app-host 带走：否则播放器关掉了，名册上
             // 还挂着"这个人在线"在慢慢跑心跳。
@@ -8325,9 +8913,9 @@ fn model_hint(msg: &str) -> String {
 
 /// 启动失败时给用户看的一句话：能照着做的，不要「错误码 + 日志路径」。
 fn backend_hint(err: &str) -> String {
-    let missing = err.contains("源码目录") || err.contains("虚拟环境");
+    let missing = err.contains("源码目录") || err.contains("运行时");
     if missing {
-        "这台机器上没找到后端文件（app/ 与 .venv），直播、识图、翻译先不可用；放本地视频不受影响".into()
+        "这台机器上没找到后端文件（app/ 与 Python 运行时），直播、识图、翻译先不可用；放本地视频不受影响".into()
     } else if err.contains("超过") || err.contains("退出") {
         "后端启动比平时慢，正在后台重试；字幕和翻译稍后会自动可用".into()
     } else {
@@ -8371,6 +8959,10 @@ fn run() -> Result<()> {
         // 能力清单：一份机器可读的自述，打完就走，不启动后端或加载 mpv。
         println!("{}", caps::manifest("").to_json());
         return Ok(());
+    }
+    // 命令行转录：整条链路走 HTTP，不碰 mpv，也不建窗口
+    if let Some(t) = args.transcribe.clone() {
+        return cli::run(&t);
     }
     // AI 接入模式、工作台模式、或者干脆没给文件（开空窗口等用户点「新建转录」）
     if args.workbench.is_none()
@@ -8541,6 +9133,7 @@ fn run() -> Result<()> {
     let (offset_tx, offset_rx) = mpsc::channel();
     let (local_translate_tx, local_translate_rx) = mpsc::channel();
     let (ocr_translate_tx, ocr_translate_rx) = mpsc::channel();
+    let (cue_translate_tx, cue_translate_rx) = mpsc::channel();
     let (wave_tx, wave_rx) = mpsc::channel();
     let mut app = PlayerApp {
         window: None,
@@ -8628,9 +9221,12 @@ fn run() -> Result<()> {
         ocr_in_flight: false,
         ocr_at: 0.0,
         ocr_pick: None,
+        ocr_scan: None,
         ocr_frame_size: (0, 0),
         ocr_translate_tx,
         ocr_translate_rx,
+        cue_translate_tx,
+        cue_translate_rx,
         ocr_notes: Vec::new(),
         ocr_notes_file: None,
         ocr_notes_dirty: false,
@@ -8783,6 +9379,7 @@ impl PlayerApp {
         let (job_mutation_tx, job_mutation_rx) = mpsc::channel();
         let (local_translate_tx, local_translate_rx) = mpsc::channel();
         let (ocr_translate_tx, ocr_translate_rx) = mpsc::channel();
+        let (cue_translate_tx, cue_translate_rx) = mpsc::channel();
     let (wave_tx, wave_rx) = mpsc::channel();
         let (offset_tx, offset_rx) = mpsc::channel();
         let (backend_ready_tx, backend_ready_rx) = mpsc::channel();
@@ -8860,9 +9457,12 @@ impl PlayerApp {
             ocr_in_flight: false,
             ocr_at: 0.0,
             ocr_pick: None,
+            ocr_scan: None,
             ocr_frame_size: (0, 0),
             ocr_translate_tx,
             ocr_translate_rx,
+            cue_translate_tx,
+            cue_translate_rx,
             ocr_notes: Vec::new(),
             ocr_notes_file: None,
             ocr_notes_dirty: false,
@@ -9044,6 +9644,74 @@ mod tests {
     }
 
     /// 认出来的字落在底部对白带里：新记的这条要抬到对白带上方——不然图层会压在
+    /// 全片识图只收「连着两格还在」的字：闪一下的噪声、单字符、低分都不进表，
+    /// 同一处同样的字连着出现时延长那一条，而不是每格加一条。
+    #[test]
+    fn full_scan_keeps_only_persistent_text() {
+        let mut app = PlayerApp::test_app();
+        app.table = Some(test_table("j"));
+        app.ocr_frame_size = (1920, 1080);
+        let (_tx, rx) = mpsc::channel();
+        app.ocr_scan = Some(OcrScan {
+            path: "x.mkv".into(),
+            generation: 0,
+            interval: 2.0,
+            total: 6,
+            done: 0,
+            added: 0,
+            errors: 0,
+            tracks: Vec::new(),
+            cancel: Default::default(),
+            rx,
+        });
+        let line = |t: &str, score: f32| ocr::OcrLine {
+            text: t.into(),
+            score,
+            box_xy: Some((700.0, 900.0, 1200.0, 960.0)),
+        };
+        let step = |t: f64, lines: Vec<ocr::OcrLine>| OcrScanStep {
+            t,
+            lines,
+            size: (1920, 1080),
+        };
+
+        // 第一格：0.8 分、只出现一次 → 先当候选，不落表
+        app.ocr_scan_step(step(0.0, vec![line("招牌上的字", 0.8)]));
+        assert!(app.ocr_notes.is_empty(), "只闪一格的先不认");
+
+        // 第二格同样位置同样的字 → 成一条，时间从第一格算起
+        app.ocr_scan_step(step(2.0, vec![line("招牌上的字", 0.8)]));
+        assert_eq!(app.ocr_notes.len(), 1);
+        assert_eq!(app.ocr_notes[0].text, "招牌上的字");
+        assert_eq!((app.ocr_notes[0].start, app.ocr_notes[0].end), (0.0, 4.0));
+
+        // 第三格还在：延长同一条，不新增
+        app.ocr_scan_step(step(4.0, vec![line("招牌上的字", 0.8)]));
+        assert_eq!(app.ocr_notes.len(), 1);
+        assert_eq!(app.ocr_notes[0].end, 6.0);
+
+        // 噪声：分数不到 0.75、单字符，都不进表
+        app.ocr_scan_step(step(6.0, vec![line("HA", 0.59), line("1", 0.95)]));
+        app.ocr_scan_step(step(8.0, vec![line("HA", 0.59), line("1", 0.95)]));
+        assert_eq!(app.ocr_notes.len(), 1);
+
+        // 纯数字、纯符号不算字：皮带扣上的两块色块会被认成「00」，分数还很高。
+        // 出现两格也不该落表。
+        app.ocr_scan_step(step(10.0, vec![line("00", 0.98), line("---", 0.97)]));
+        app.ocr_scan_step(step(12.0, vec![line("00", 0.98), line("---", 0.97)]));
+        assert_eq!(app.ocr_notes.len(), 1, "纯数字/符号是残字，不该进表");
+        // 混了汉字的数字照样收（第12話、2024年这种要能认）
+        app.ocr_scan_step(step(14.0, vec![line("第12話", 0.96)]));
+        assert_eq!(app.ocr_notes.len(), 2);
+
+        // 重扫同一段：候选清空重新来，那句已经在表里 → 不重复堆
+        if let Some(s) = app.ocr_scan.as_mut() {
+            s.tracks.clear();
+        }
+        app.ocr_scan_step(step(0.0, vec![line("招牌上的字", 0.95)]));
+        assert_eq!(app.ocr_notes.len(), 2);
+    }
+
     /// 对白字幕上，看着像把原文替换了。画面中间的招牌、贴边的角标原位不动。
     #[test]
     fn ocr_note_position_avoids_the_dialogue_band() {
@@ -9149,6 +9817,7 @@ mod tests {
             local_path: None,
             local_modified: None,
             local_source_lines: Vec::new(),
+            new_rows: Vec::new(),
             local_original: String::new(),
             width: 480.0,
             rows: vec![table::SegRow {
@@ -9174,9 +9843,12 @@ mod tests {
             save_fmt: table::SAVE_FMT_DEFAULT.into(),
             save_kind: table::SAVE_KIND_DEFAULT.into(),
             find: Default::default(),
+            glossary: Default::default(),
+            cue_menu: None,
+            editing_row: None,
             focus_row: None,
             io: Default::default(),
-            baseline: Vec::new(),
+            baseline: Default::default(),
             undo: Vec::new(),
             undo_gate: None,
         }
@@ -9289,6 +9961,33 @@ mod tests {
         assert_eq!(classify_media(Path::new("a.srt")), MediaKind::Subtitle);
         assert_eq!(classify_media(Path::new("a.txt")), MediaKind::Other);
         assert_eq!(classify_media(Path::new("noext")), MediaKind::Other);
+    }
+
+    #[test]
+    fn folder_drop_collects_media_one_level() {
+        let dir = std::env::temp_dir().join(format!("subtrans_drop_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("B.mkv"), b"").unwrap();
+        std::fs::write(dir.join("a.mp3"), b"").unwrap();
+        std::fs::write(dir.join("note.txt"), b"").unwrap();
+        // 子目录里的文件不进来：只展开一层
+        std::fs::write(dir.join("sub").join("c.mp4"), b"").unwrap();
+
+        let (list, extra) = collect_folder_media(&dir, 10).unwrap();
+        assert_eq!(list.len(), 2, "只收本层的音视频");
+        assert_eq!(extra, 0);
+        // 名字排序、大小写不敏感
+        assert_eq!(list[0].file_name().unwrap(), "a.mp3");
+        assert_eq!(list[1].file_name().unwrap(), "B.mkv");
+
+        // 上限生效，并且超出个数要报出来
+        let (capped, extra) = collect_folder_media(&dir, 1).unwrap();
+        assert_eq!(capped.len(), 1);
+        assert_eq!(extra, 1);
+        assert_eq!(capped[0].file_name().unwrap(), "a.mp3", "截断发生在排序之后");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -9754,4 +10453,3 @@ mod tests {
         assert!(app.gui.is_none());
     }
 }
-

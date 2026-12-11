@@ -18,7 +18,7 @@ from app.subtitles import (  # noqa: E402
 
 # 本机存过自定义样式时，测试要的是默认值那套断言：先复位（只改进程内存，不落盘）
 reset_style()
-from app.translator import _parse_numbered  # noqa: E402
+from app.translator import _parse_numbered, _single_line  # noqa: E402
 from app.asr_ext import distribute_on_speech, split_text  # noqa: E402
 from app.textclean import (  # noqa: E402
     SUBTITLE_MAX_LINE,
@@ -590,6 +590,20 @@ try:
 except ValueError:
     ok("缺条目报错", True)
 
+# 模型把说明本身也翻一遍再给译文：单条短文本最容易（画面文字里「地球防衛重基地」实测）
+echo_two_lines = "将每条带编号的行控制在40个字符以内，长度与源行大致相当。\n1. 地球防卫重基地"
+ok("单条剥说明回显", _single_line(echo_two_lines) == "地球防卫重基地", _single_line(echo_two_lines))
+echo_one_line = "将每条带编号的行控制在40个字符以内，长度与源行大致相当 1. 地球防卫重基地"
+ok("同一行的说明回显", _single_line(echo_one_line) == "地球防卫重基地", _single_line(echo_one_line))
+ok("单条无编号照旧", _single_line("地球防卫重基地") == "地球防卫重基地")
+got = _parse_numbered("将每条带编号的行控制在40个字符以内。\n1. 甲\n2. 乙", 2)
+ok("多条剥说明回显", got == ["甲", "乙"], str(got))
+try:
+    _single_line("将每条带编号的行控制在40个字符以内，长度与源行大致相当。")
+    ok("只有说明时判失败", False)
+except ValueError:
+    ok("只有说明时判失败", True)
+
 # ---- 分句与时间分配 ----
 parts = split_text("第一句。第二句！第三句？")
 ok("标点分句", parts == ["第一句。", "第二句！", "第三句？"], str(parts))
@@ -628,7 +642,7 @@ _orig_once, _orig_server = _mt._translate_once, _mt._server
 _counter = {"n": 0}
 
 
-def _fake_once(lines, tgt, timeout=180, context=None, on_line=None):
+def _fake_once(lines, tgt, timeout=180, context=None, on_line=None, glossary=None):
     out = []
     for _ in lines:
         _counter["n"] += 1

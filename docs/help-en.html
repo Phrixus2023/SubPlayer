@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>SubPlayer — User Guide</title>
+<title>SubPlayer — User guide</title>
 <style>
   :root { color-scheme: light dark; }
   body { max-width: 860px; margin: 40px auto; padding: 0 22px 60px;
@@ -12,19 +12,25 @@
   h3 { font-size: 15px; margin: 20px 0 4px; color: #2563eb; }
   .sub { color: #6b7280; margin-bottom: 28px; }
   code { background: #f3f4f6; border-radius: 4px; padding: 1px 5px; font-size: 13px; }
+  kbd { background: #f3f4f6; border: 1px solid #d1d5db; border-bottom-width: 2px;
+        border-radius: 4px; padding: 1px 5px; font: 12px/1.5 ui-monospace, monospace; }
   ul, ol { margin: 6px 0 6px 22px; }
   li { margin: 3px 0; }
   .tip { background: #f8fafc; border-left: 3px solid #cbd5e1; padding: 8px 12px; margin: 10px 0; }
+  table { border-collapse: collapse; margin: 8px 0; }
+  th, td { border: 1px solid #e5e7eb; padding: 5px 12px; text-align: left; }
   @media (prefers-color-scheme: dark) {
     body { background: #17181c; color: #e6e9ef; }
     h2 { border-color: #2c3038; }
     code { background: #262a31; }
+    kbd { background: #262a31; border-color: #3a4049; }
     .tip { background: #1e2126; border-color: #3a4049; }
+    th, td { border-color: #2c3038; }
   }
 </style>
 </head>
 <body>
-<h1>SubPlayer — User Guide</h1>
+<h1>SubPlayer — User guide</h1>
 <p class="sub">Local playback · subtitle editing · speech transcription · translation　|　Version {{VERSION}}</p>
 
 <h2>1. What it is</h2>
@@ -35,108 +41,242 @@ Everything runs on your machine — nothing is uploaded.</p>
 <h2>2. Opening media</h2>
 <ul>
   <li>Drop a file into the window to play it. Several files go into the playlist.</li>
-  <li>The pull handle on the left edge opens the playlist and the live list.</li>
+  <li>Two vertical handles sit on the <b>right</b> edge: the <b>upper</b> one opens the playlist
+      (Video / Live / Audio), the <b>lower</b> one opens the subtitle table. Only one column fits on that
+      side — opening one folds the other away.</li>
   <li>Each playlist entry can carry its own subtitle file; playback position is restored on start.</li>
 </ul>
+<p>Shortcuts: <kbd>L</kbd> toggles the playlist, <kbd>T</kbd> toggles the subtitle table.</p>
 
 <h2>3. Playback</h2>
 <ul>
   <li>Click the picture to play/pause; right-click for the quick menu.</li>
-  <li>Bottom bar: progress (with subtitle ticks), timecode, volume, speed, fullscreen.</li>
-  <li><code>F</code> toggles fullscreen, space pauses, arrow keys seek.</li>
+  <li>Bottom bar: one progress strip; play button and timecode in the middle; speed, volume, mute and
+      fullscreen on the right.</li>
+  <li>Click the speed to open a menu of ten steps from 0.5× to 2.0×; <kbd>[</kbd> <kbd>]</kbd> step through
+      them and <kbd>0</kbd> returns to 1×.</li>
+  <li>Volume runs 0–100; there is no gain above 100%.</li>
 </ul>
+
+<table>
+  <tr><th>Key</th><th>Does</th></tr>
+  <tr><td><kbd>Space</kbd></td><td>Play / pause</td></tr>
+  <tr><td><kbd>←</kbd> <kbd>→</kbd></td><td>Back / forward 5 s</td></tr>
+  <tr><td><kbd>↑</kbd> <kbd>↓</kbd></td><td>Volume ±5</td></tr>
+  <tr><td><kbd>M</kbd></td><td>Mute</td></tr>
+  <tr><td><kbd>F</kbd></td><td>Fullscreen</td></tr>
+  <tr><td><kbd>L</kbd> / <kbd>T</kbd></td><td>Playlist / subtitle table</td></tr>
+  <tr><td><kbd>O</kbd></td><td>OCR the current frame</td></tr>
+  <tr><td><kbd>E</kbd></td><td>Edit the current line in place (timeline mode)</td></tr>
+  <tr><td><kbd>[</kbd> <kbd>]</kbd> <kbd>0</kbd></td><td>Slower / faster / back to 1×</td></tr>
+</table>
 
 <h2>4. Subtitles</h2>
 
-<h3>4.1 List editing</h3>
-<p>The right panel lists every line. Double-click a line to edit the text in place; adjust start/end,
-split or merge lines. The toolbar has search, save next to the video, save-as and open-folder;
-the whole timing can be shifted and exported as ASS.</p>
+<h3>4.1 The subtitle table</h3>
+<p>The drawer has two tabs: <b>Subtitles</b> (the dialogue table; the number is the line count) and
+<b>Screen text</b> (what OCR found; the number is the record count). Switching tabs only swaps the body —
+the drawer stays open.</p>
+<ul>
+  <li>The dialogue table lists lines under “# / Time / Original / Translation”. A single click only selects
+      the row: <b>double-click to edit</b>, and only the cell you click — double-click the original to edit the
+      original, click the translation to move the editor there. Enter or click elsewhere to finish, Esc to leave.
+      With a row selected, <kbd>F2</kbd> also opens it for editing (the original cell).
+      Brushing the mouse across the table no longer changes text. A line too long for its cell no longer pops a
+      hover tooltip (it looked like the same line printed twice) — double-click to edit and read it in full.</li>
+  <li>Each row has two time handles for trimming start and end (0.1 s steps); “Offset” in the header shifts the
+      whole file.</li>
+  <li>Toolbar: translate-to language + language picker, glossary, search, save-as, global offset / reset offset,
+      timeline, and collapse. With unsaved changes a “retry save” button appears on the right.</li>
+  <li><b>Right-click any row</b>: insert a row below it (it takes the gap that follows, otherwise
+      two seconds), delete the line, or translate just that line again. Both SRT and ASS take inserts and
+      deletes — on save an ASS is rewritten from its Dialogue lines: removed ones are taken out of the file,
+      and a new one lands right under the line you picked, reusing its style and layer. The three items are
+      disabled while the table is running a job, and the last remaining line cannot be deleted.
+      “Undo” takes it back. A row you insert is only a draft until you type in it: it stays in the player
+      instead of being written to the subtitle file, and becomes a real line on the first character.</li>
+</ul>
 <div class="tip">Lines are kept within 30 characters: transcription splits long sentences automatically and
 translations are broken at punctuation or spaces, so the picture never shows three or four lines.</div>
+<p><b>Checks.</b> As soon as anything in the table looks wrong, “Issues N” appears at the right of the
+header. Only rules a machine can see are counted: reversed times, a line overlapping the one above it
+(up to 0.05 s is fine), a line shorter than 0.3 s or longer than 8 s, two identical lines in a row,
+and more than 15 characters per second. The number of a flagged row turns red with a small red dot on
+its left, and hovering the number tells you which rule it broke. Click “Issues N” to jump to the next
+one; with nothing to report the button is not there at all.</p>
 
 <h3>4.2 Timeline editing</h3>
-<p>The timeline lays out the whole film; drag block edges to retime, right-click to create, split or delete.
-Scroll to zoom, at most down to a one-second window.</p>
+<p>Press “Timeline” in the header to swap the bottom bar for a full-length track: a 16 px ruler on top and a
+36 px block track below, with the waveform painted underneath so you can see which stretch of sound a line sits on.</p>
+<ul>
+  <li>The ruler is always there: labelled major ticks whose step is picked automatically (1 s to 1 h) with four
+      evenly spaced minor ticks between them, so zooming in never drops a wall of labels.</li>
+  <li>When a block is wide enough its original text is drawn inside it — no need to open it to recognise the line.</li>
+  <li>Drag a block to move it; drag either end to change in/out points, with 6 px magnetic snapping.</li>
+  <li>Scroll to zoom, at most down to a one-second window. Dragging the playhead carries a small time plate
+      showing the second under the pointer; hovering a line pops a plate with start, end, duration and full text.</li>
+  <li>Right-click empty space to add a block; right-click a block to split it.</li>
+</ul>
 
 <h3>4.3 On-screen display</h3>
 <p>Settings → Subtitles → “Show subtitles” is the master switch: off means nothing is drawn,
-while the list and export keep working. When on, choose <b>Bilingual / Original / Translation</b>.
+while the table and export keep working. When on, choose <b>Bilingual / Original / Translation</b>.
 Font size, outline and bottom margin live under “Subtitle style” and save on release.</p>
 
 <h3>4.4 Translation</h3>
-<p>Pick a target language at the top right of the subtitle list, then press “Translate to …”.
+<p>Pick a target language at the top of the table, then press “Translate to …”.
 Translations fill in line by line, one column each for source and target. Every language the model
 supports is listed, most-used first.</p>
+<p><b>Glossary.</b> To pin names, titles and technical terms to one rendering, fill them in the glossary —
+press the “Glossary” button in the toolbar to open the panel. It holds two sheets:</p>
+<ul>
+  <li><b>This file</b>: only the current video, saved next to it as <code>&lt;same-name-as-media&gt;.glossary.tsv</code>.</li>
+  <li><b>Global</b>: one sheet shared by every job, saved as <code>%APPDATA%\SubPlayer\glossary.tsv</code>
+      (or under <code>~/.config/SubPlayer/</code> when APPDATA is not set).</li>
+</ul>
+<p>Both are merged when translating, and the global entry wins on a duplicate source term; the number on the
+button is how many entries the two sheets add up to after de-duplication. The panel is a table with
+“Source / Target” columns: <b>a click only selects, a double-click opens the cell</b>. Enter finishes,
+<kbd>Tab</kbd> steps to the next cell (source → target → next row's source), Esc leaves the current cell.
+“Add row” appends an empty row and drops straight into editing; the × at the end of a row deletes it.
+Edits save themselves and apply to the next translation (lines already translated stay as they are);
+“Reload” throws the on-screen state away and re-reads the file from disk.</p>
+<p>The file is still plain text, one entry per line as “source + Tab + target”; <code>=</code> and commas also work,
+and <code>#</code> starts a comment — easy to hand-write, edit in Excel or pass around. Only the entries that
+actually appear in a batch are sent to the model, so the list does not eat the context budget; the task card's
+stage line mentions the number of entries once the file has been read.</p>
 
 <h3>4.5 Text in the picture (OCR)</h3>
-<p>The <b>“识图” (read frame)</b> button in the toolbar runs OCR on the current frame (shortcut <code>O</code>) —
-for burned-in subtitles, signs and title cards that are not in a subtitle track. You get two things:</p>
+<p>There are two ways to run OCR, both from the top of the Screen text tab (<kbd>O</kbd> is the one-shot):</p>
 <ul>
-  <li><b>An overlay layer</b> placed at the detected box: drag it to move, right-click to delete.
-      Text and position are stored with the subtitles (next to a local file as <code>&lt;subtitle&gt;.ocr.tsv</code>,
-      inside the task record for job subtitles) and come back on reopen.</li>
-  <li><b>A separate subtitle block</b> created at the playhead (2 s by default). The line that was there keeps
-      its original text and translation — the new block can be edited, retimed, translated or deleted on its own.</li>
+  <li><b>OCR</b> (manual): reads the current frame once, at the higher detection resolution (long side 1600).
+      Use it when you spot text you want recorded right now.</li>
+  <li><b>Scan whole film</b> (automatic): walks the entire file at <b>one frame every 2 seconds</b> and turns
+      burned-in subtitles, signs and title cards into a run of records. Frames are decoded by the backend straight
+      from the source, so playback keeps running and nothing skips or stalls. While scanning the button reads
+      “Stop · N%” and a “scanning N% (d/t frames) · stop any time” pill sits at the bottom of the video; you can stop
+      whenever and everything already found stays.</li>
 </ul>
-<div class="tip">A local ASS file is written back line by line through its source-line map, so a block with no source line
-is skipped on save (the ASS is never corrupted); for those files the OCR text is shown by the overlay layer.
-For job (backend-generated) subtitles the new block is saved like any other line.
-A subtitle must already be open (an existing file or a transcript job) — otherwise OCR only shows a hint and creates no block.</div>
+<p>Two rules keep the automatic mode honest: a record only lands when the same text is <b>found in the same place on
+two consecutive frames</b>, so a one-frame flash is not recorded several times and rescanning does not stack
+duplicates; and <b>pure digits or pure symbols are dropped as debris</b> — a belt buckle or two buttons often read as
+a string of “00” with high confidence, while anything containing a letter, kana or ideograph still passes
+(“第12話” is unaffected).</p>
+<div class="tip">Timing reference (i7-9750H laptop, detection long side 960): 92 frames / ~55 s for a 3-minute clip,
+which is roughly 7 minutes for a 24-minute episode and 36 minutes for a 2-hour film. You can keep watching while it
+runs.</div>
+<p><b>Results go into the Screen text track only; the dialogue table is left untouched.</b> That tab is a table:</p>
+<ul>
+  <li>Columns are “# / Time / Original / Translation”. A misread original can be edited in place, and so can the
+      translation.</li>
+  <li>Drag the two time handles to change where a record starts and ends (0.01 s precision).</li>
+  <li>Click the start time to jump there and look at the frame; clicking the end lands slightly before it, so the
+      record is not already gone.</li>
+  <li>Right-click the row → “Delete this”.</li>
+  <li>“Translate to X” at the top of the tab fills every still-empty translation in one pass, using the same target
+      language as the dialogue table.</li>
+</ul>
+<p>The overlay is still there: while a record's window is on screen it is drawn at its detected position and can be
+dragged with the mouse or deleted with a right-click. Text that falls in a gap between lines gets a 2 s window;
+text sitting on top of a line is pushed clear of the subtitle band.</p>
+<div class="tip">Screen text is stored with the subtitle file: <code>&lt;subtitle&gt;.ocr.tsv</code> next to a local
+file, inside the job record for task subtitles, and it comes back on reopen. A subtitle must already be open
+(an existing file or a transcript job) — otherwise OCR only shows a hint and stores nothing.</div>
+
+<h3>4.6 Export</h3>
+<p>“Save as” supports ASS, SRT, VTT, TTML, JSON and Markdown. Exporting ASS merges the Screen text track into the
+same file under its own <code>ScreenText</code> style, positioned against the video resolution and writing only the
+records that have a translation; position-less formats such as SRT state outright how many records were left out.
+Exporting over the current subtitle file itself warns that the track was not merged (it would show twice).</p>
 
 <h2>5. Playlist and live list</h2>
+<p>The upper handle on the right opens the list with three tabs: Video / Live / Audio. Click a title to play;
+right-click for the menu.</p>
 <ul>
-  <li>The pull handle on the left opens the list with three tabs: Video / Live / Audio. Click a title to play;
-      double-click or right-click for the menu.</li>
   <li>Reordering: <b>drag a card onto another card</b> and the list swaps immediately. Ordering stays inside one tab
       (videos among videos, audio among audio).</li>
   <li>Right-click menu: transcribe, open task, cancel / resume, remove from list, close current task.
       “Remove from list” also clears that file's transcription task record, but never touches the video
       or the saved subtitle on disk.</li>
-  <li>Each live row is one stream address; the status dot means on air / off air / unreachable.
-      Right-click for auto-record and delete.</li>
+  <li><b>Drop a folder</b> and its media files are expanded (one level, sorted by name) into the list in
+      one go — up to 200, and it tells you the total when there are more. With “create a task on drop”
+      ticked this becomes a batch: the queue runs them one after another.</li>
+</ul>
+<p>A card that has a task carries its state: a chip on the right (pending / transcribing / to translate /
+translating / done / cancelled / interrupted / failed, with a percentage while it runs) and a second line reading
+“segments · time · saved file name”, with the full path on hover. The list fetches fresh state the moment it opens
+and every 3 s while it is open or a task is running.</p>
+<p>The Live tab starts with “＋ Add live”: a small window with nine platforms (Douyin, Kuaishou, Huya, Douyu,
+Bilibili, YY, TikTok, Twitch, YouTube) laid out 3×3, platform name and input sharing one container. Picking a
+platform pre-fills the link template without dropping the ID or room number you typed. Once a link resolves, the row
+shows the anchor name or room title and only falls back to the URL when nothing resolves.</p>
+<ul>
+  <li>Each row carries “recording” or “auto” on the right; the stream you are watching is highlighted, using the
+      same visual language as the playlist.</li>
+  <li>Right-click for auto-record and delete.</li>
 </ul>
 
 <h2>6. Transcription</h2>
 <ol>
   <li>Drag the audio/video into the player first, so it becomes the current file.</li>
-  <li>Settings → “New transcription…”, or “＋ New” in the task center.</li>
-  <li>Choose the source language (auto-detect by default) and start. Progress shows in the task center.</li>
-  <li>When it finishes, the subtitle list opens automatically for proofreading, translation and export.</li>
+  <li>Open the playlist and <b>right-click that card → “Transcribe”</b> — this is the only entry point.</li>
+  <li>The dialog offers: source language (auto-detect by default), recognition engine, what to save
+      (original / translation / bilingual), save format, whether to save next to the video when done, and whether
+      dropping a file creates a task. Close with the corner button or <kbd>Esc</kbd>; “Start” sits bottom-right.</li>
+  <li>Progress and stage then show on that card; when it finishes the subtitle table opens automatically for
+      proofreading, translation and export.</li>
 </ol>
-<div class="tip">Each task can be cancelled, resumed after failure, or deleted with a right-click.
+<div class="tip">The card's right-click menu also cancels, resumes after failure, and deletes tasks.
 The list does not grow forever.</div>
 
 <h2>7. Interface language</h2>
 <p>Settings → Language: 简体中文 / English / 日本語 / 한국어 / Русский / Français / Deutsch / Español /
-Português / Italiano, “Follow system” by default. Switching applies immediately and is remembered.</p>
+Português / Italiano / فارسی, “Follow system” by default. Switching applies immediately and is remembered.</p>
 
 <h2>8. Help and About</h2>
 <p>Settings → “Help” opens this document. Settings → “About” shows the version, core, UI libraries,
 transcription and translation models, and backend. Model files are managed under Settings → “Models”.</p>
 
-<h2>9. FAQ</h2>
+<h2>9. Command line</h2>
+<p>The same exe takes command-line options for batch work and scripting — no window, no video output:</p>
+<pre><code>subplayer.exe --transcribe clip.mkv [--lang ja] [--engine qwen3|whisper]
+              [--save-kind bilingual|source|target]
+              [--save-fmt ass|srt|vtt|ttml|json|md]
+              [--no-save] [--backend-url host:port]</code></pre>
+<ul>
+  <li>Progress and stage go to stderr; on success <b>stdout carries exactly one line: the subtitle path</b>,
+      so it pipes: <code>for %f in (*.mkv) do subplayer.exe --transcribe "%f" --lang ja</code>.</li>
+  <li>It starts the local backend if it is not running and shuts it down at the end; an already running
+      backend is reused. Use <code>--backend-url</code> to drive a backend on another machine.</li>
+  <li>Transcription only, no translation; add a glossary file to keep names consistent.</li>
+  <li>Options are validated locally — a wrong engine, format or save kind fails before anything is submitted.</li>
+</ul>
+
+<h2>10. FAQ</h2>
 <h3>Imported subtitles look garbled</h3>
 <p>Check the encoding (UTF-8 is safest). Re-import with “Load subtitles”, or save the old file as UTF-8
 in a text editor first.</p>
-<h3>The subtitle list has only a few lines</h3>
-<p>That file has no subtitle attached. Check the playlist entry, or create one with “New transcription”.</p>
-<h3>“No local file is playing” in the task center</h3>
+<h3>The subtitle table has only a few lines</h3>
+<p>That file has no subtitle attached. Check the playlist entry, or create one with “New transcription”.
+Screen text captured by OCR does not go into the dialogue table — it lives on the Screen text tab.</p>
+<h3>The message says “no local file is playing”</h3>
 <p>Transcription always targets the file currently playing. Drop it into the player, confirm the title bar
 shows its name, then create the task.</p>
-<h3>The message says “还没有可用模型” (no usable model)</h3>
+<h3>The message says “no usable model”</h3>
 <p>One of the weights is missing from <code>models/</code>. Open Settings → “Models”, press Download on the
-missing one; it takes effect without a restart. This is the one wording used everywhere — backend errors
-about missing models are rewritten into this sentence instead of being shown raw.</p>
+missing one; it takes effect without a restart.</p>
 <h3>A note says the backend is retrying at startup</h3>
 <p>The player starts the local backend before opening the window. If the first attempt fails it leaves one
 short sentence (“the backend has not come up yet; retrying in the background”) and keeps retrying every 5 s.
 Local playback still works; subtitles, translation and OCR wait for the backend. Persistent failure details
 are in <code>logs/player-backend.log</code> (in the install directory, or the source tree).</p>
 <h3>Did OCR change my original subtitle line?</h3>
-<p>Not any more. Every OCR result creates its own block; existing lines keep their text and translation.
-If an older build already overwrote a line, the <code>.ass.bak</code> next to the subtitle is the copy
-from before the first save.</p>
+<p>No. OCR results only go into the Screen text track; the dialogue table keeps its text and translation
+untouched. If the dialogue table does contain a line it should not, an older build put it there: the
+<code>.ass.bak</code> next to the subtitle is the copy from before the first save.</p>
+<h3>Why can the playlist and the subtitle table not be open at once?</h3>
+<p>Only one column fits on the right; two side by side squeeze the picture too far. Opening one folds the other
+away — that is deliberate, not a bug.</p>
 
 <p class="sub" style="margin-top:40px">© SubPlayer · processed locally, nothing uploaded</p>
 </body>

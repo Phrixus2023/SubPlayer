@@ -175,6 +175,8 @@ pub struct UiState {
     pub live_title: Option<String>,
     /// 画面识图正在跑（按钮显示「识别中…」，防止连点）
     pub ocr_busy: bool,
+    /// 全片识图进度：(已扫格数, 总格数)。None 就是没在扫
+    pub ocr_scan: Option<(usize, usize)>,
     /// 识图认出的多行文本（文本, 置信度），等着用户点一行
     pub ocr_lines: Option<Vec<(String, f32)>>,
     /// 「画面文字」轨的全部记录：(起, 止, 认出的原文, 译文)
@@ -312,6 +314,10 @@ pub enum UiAction {
     SetSubtitleOffset(f64),
     /// 弹一条右下角提示（表格里的批量操作没法直接碰 main 的 toast）
     Toast(String),
+    /// 术语表：丢掉编辑内容，重新从文件读（写盘由面板自己完成）
+    ReloadGlossary,
+    /// 字幕行右键：只重译这一句（写回译文列）
+    TranslateCue(usize),
     /// 样式被拖过了（整份带回来，main 负责防抖推给后端）
     SetSubStyle(Box<crate::style::SubStyle>),
     /// 把第 i 句的时间轴挪 delta 秒（±0.1）
@@ -320,6 +326,10 @@ pub enum UiAction {
     OpenModels,
     /// 抓当前这一帧认字（手动触发一次，结果插到当前时间点）
     OcrFrame,
+    /// 从头到尾自动扫一遍：每 2 秒一格，边扫边落进「画面文字」轨
+    OcrScan,
+    /// 停掉正在跑的全片识图
+    OcrScanStop,
     /// 从识图结果里选第 i 行；i 按「从上到下」排
     OcrUse(usize),
     /// 关掉识图结果的选择框

@@ -29,6 +29,11 @@ logs/
 *.log
 *.err
 
+# ---- 外部二进制：ffmpeg ----
+# 静态构建的 ffmpeg/ffprobe 每个 160MB+，GitHub 单文件 100MB 上限直接拒收；
+# 和后端 app/jobs.py 里的 vendor 优先查找配套，出包时由打包脚本另行带上
+vendor/ffmpeg/
+
 # ---- 用不上的二进制 ----
 # libmpv 走 libloading 运行时动态加载，Cargo.toml 里没有任何 link 配置，
 # 这个 MinGW 导入库永远不会被用到

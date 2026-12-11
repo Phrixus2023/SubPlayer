@@ -32,19 +32,43 @@ CKPT_INTERVAL_S = 3.0     # 转录检查点写入间隔
 PERSIST_DAYS = 7          # work 目录保留天数，过期启动时清理
 
 
-def _exe(name: str, candidates: list[str]) -> str:
-    if os.path.isabs(name) and os.path.exists(name):
-        return name
-    for c in candidates:
-        if c and os.path.exists(c):
-            return c
-    return name
+VENDOR_BIN = os.path.join(ROOT, "vendor", "ffmpeg", "bin")
 
 
-FFMPEG = _exe(os.environ.get("FFMPEG_BIN") or shutil.which("ffmpeg") or "ffmpeg",
-              [r"C:\ffmpeg-master-latest-win64-gpl\bin\ffmpeg.exe"])
-FFPROBE = _exe(os.environ.get("FFPROBE_BIN") or shutil.which("ffprobe") or "ffprobe",
-               [r"C:\ffmpeg-master-latest-win64-gpl\bin\ffprobe.exe"])
+def _find_tool(env_var: str, exe: str, legacy: str = "") -> str:
+    """按优先级定位外部工具：环境变量 → 项目自带 → PATH → 早年手装路径。
+
+    PATH 必须排在 vendor 后面。以前是反过来的，结果开发机 PATH 里那份 2022
+    年的 ffmpeg 永远压过 vendor 里的新版，本地测出来的编码器行为和发出去的
+    不是一套。
+    """
+    for p in (os.environ.get(env_var), os.path.join(VENDOR_BIN, exe),
+              shutil.which(exe), legacy):
+        if p and os.path.exists(p):
+            return p
+    return exe
+
+
+FFMPEG = _find_tool("FFMPEG_BIN", "ffmpeg.exe",
+                    r"C:\ffmpeg-master-latest-win64-gpl\bin\ffmpeg.exe")
+FFPROBE = _find_tool("FFPROBE_BIN", "ffprobe.exe",
+                     r"C:\ffmpeg-master-latest-win64-gpl\bin\ffprobe.exe")
+
+
+def _tool_ok(path: str) -> bool:
+    if not path:
+        return False
+    return os.path.exists(path) if os.path.isabs(path) else shutil.which(path) is not None
+
+
+def need_tool(path: str, name: str) -> None:
+    """调外部工具前先确认它在。缺了给一句人话，别让用户对着 WinError 2 猜。"""
+    if _tool_ok(path):
+        return
+    raise RuntimeError(
+        f"缺少 {name}：把 {name}.exe 放到程序目录下的 vendor\\ffmpeg\\bin\\ 里，"
+        f"或安装 {name} 后加入 PATH（也可以用环境变量 {name.upper()}_BIN 指定完整路径）。"
+    )
 
 
 def _mt_stage_name() -> str:
@@ -664,25 +688,31 @@ load_persisted_jobs()
 
 
 def _probe_duration(path: str) -> float:
-    try:
-        out = subprocess.run(
-            [FFPROBE, "-v", "error", "-select_streams", "a:0",
-             "-show_entries", "stream=duration", "-of", "default=nw=1:nk=1", path],
-            capture_output=True, text=True, timeout=60,
-        ).stdout.strip().splitlines()
-        if out:
-            return float(out[0])
-        out = subprocess.run(
-            [FFPROBE, "-v", "error", "-show_entries", "format=duration",
-             "-of", "default=nw=1:nk=1", path],
-            capture_output=True, text=True, timeout=60,
-        ).stdout.strip()
-        return float(out) if out else 0.0
-    except Exception:
-        return 0.0
+    """时长（秒），先问音频流、再退回整个容器。
+
+    有些 mkv 不给音频流写 duration 标签，ffprobe 回的是字面量 `N/A` 而不是
+    空行——拿第一行直接 float 会抛 ValueError 被 except 吞掉，整个函数返回
+    0.0，后面「问容器时长」这一级永远走不到，进度百分比一直是 0。
+    """
+    need_tool(FFPROBE, "ffprobe")
+
+    def ask(args: list[str]) -> float:
+        try:
+            out = subprocess.run([FFPROBE, *args], capture_output=True, text=True,
+                                 timeout=60).stdout.strip().splitlines()
+            v = out[0].strip() if out else ""
+            return float(v) if v and v != "N/A" else 0.0
+        except Exception:
+            return 0.0
+
+    return ask(["-v", "error", "-select_streams", "a:0", "-show_entries",
+                "stream=duration", "-of", "default=nw=1:nk=1", path]) or \
+        ask(["-v", "error", "-show_entries", "format=duration",
+             "-of", "default=nw=1:nk=1", path])
 
 
 def _extract_audio(src: str, dst: str) -> None:
+    need_tool(FFMPEG, "ffmpeg")
     cmd = [FFMPEG, "-y", "-i", src, "-vn", "-ac", "1", "-ar", "16000",
            "-acodec", "pcm_s16le", dst]
     cflags = 0x08000000 if os.name == "nt" else 0
@@ -1012,8 +1042,14 @@ def _run_translate(job: Job, run_id: int = 0):
                         if i < len(job.segments) and tr and job.segments[i].get("translation") != tr:
                             job.segments[i]["translation"] = tr
 
+        # 术语表就近读：视频同目录的 *.glossary.tsv / subplayer.glossary.tsv
+        from .glossary import load as load_glossary
+        gloss = load_glossary(job.source_path)
+        if gloss:
+            job.stage = f"翻译字幕（术语表 {len(gloss)} 条）"
         translations = translate_lines(
-            [s["text"] for s in job.segments], tgt=job.target_lang, progress=on_progress
+            [s["text"] for s in job.segments], tgt=job.target_lang,
+            progress=on_progress, glossary=gloss,
         )
         for s, tr in zip(job.segments, translations):
             s["translation"] = tr

@@ -70,6 +70,9 @@ def _decode_peaks(source_path: str) -> tuple[list[int], list[int]] | None:
     import numpy as np
     import subprocess
 
+    from .jobs import need_tool
+
+    need_tool(FFMPEG, "ffmpeg")
     per_window = max(1, SAMPLE_RATE * WINDOW_MS // 1000)
     proc = subprocess.Popen(
         [FFMPEG, "-v", "error", "-i", source_path, "-vn", "-ac", "1",

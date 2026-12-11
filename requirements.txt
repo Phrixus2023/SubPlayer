@@ -6,3 +6,8 @@ uvicorn==0.54.0
 faster-whisper==1.2.1
 numpy>=2.0
 soundfile>=0.13
+# 解帧（手动识图 / 全片识图）、onnx 推理、系统信息、直播地址解析
+av==16.1.0
+onnxruntime==1.32.0
+psutil>=5.9
+streamget==4.0.10

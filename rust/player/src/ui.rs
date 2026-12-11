@@ -675,7 +675,14 @@ fn draw_with_layout(
     }
 
     // ---- 识图在跑：底栏上方挂一枚小胶囊，免得看起来像按钮没反应 ----
-    if st.ocr_busy {
+    if st.ocr_busy || st.ocr_scan.is_some() {
+        let text = match st.ocr_scan {
+            Some((done, total)) => {
+                let pct = if total > 0 { done * 100 / total } else { 0 };
+                format!("全片识图中 {}%（{}/{} 格）· 可随时停", pct.min(100), done, total)
+            }
+            None => "识别中…".to_string(),
+        };
         egui::Area::new(egui::Id::unique("ocr_busy_pill"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -76.0))
@@ -685,7 +692,7 @@ fn draw_with_layout(
                     .corner_radius(CornerRadius::same(theme::R_TINY))
                     .inner_margin(egui::Margin::symmetric(12, 5))
                     .show(ui, |ui| {
-                        ui.label(RichText::new("识别中…").size(11.0).color(TEXT_DIM));
+                        ui.label(RichText::new(text).size(11.0).color(TEXT_DIM));
                     });
             });
     }
@@ -3342,6 +3349,51 @@ fn notes_panel(
         {
             actions.push(UiAction::OcrFrame);
         }
+        // 全片识图：自动从头扫到尾，扫的时候这个按钮变成进度 + 停止
+        match st.ocr_scan {
+            Some((done, total)) => {
+                let pct = if total > 0 { done * 100 / total } else { 0 };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(format!("停止 · {}%", pct.min(100)))
+                                .size(13.0)
+                                .strong()
+                                .color(theme::DANGER),
+                        )
+                        .fill(SURFACE)
+                        .stroke(Stroke::new(1.0, BORDER))
+                        .corner_radius(CornerRadius::same(theme::R_CTRL)),
+                    )
+                    .on_hover_text(format!(
+                        "全片识图进行中：{}/{} 格（每 2 秒一格）\n点这里停下，已经扫到的都留着"
+                        , done, total
+                    ))
+                    .clicked()
+                {
+                    actions.push(UiAction::OcrScanStop);
+                }
+            }
+            None => {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("全片识图").size(13.0).color(TEXT_DIM),
+                        )
+                        .fill(SURFACE)
+                        .stroke(Stroke::new(1.0, BORDER))
+                        .corner_radius(CornerRadius::same(theme::R_CTRL)),
+                    )
+                    .on_hover_text(
+                        "从头到尾自动识：每 2 秒抽一帧，边扫边记进这一轨\n\
+                         不打断播放，随时能停；只支持本机视频文件",
+                    )
+                    .clicked()
+                {
+                    actions.push(UiAction::OcrScan);
+                }
+            }
+        }
         let label = ui_lang_label(lang_label_in(target_lang.as_str(), &st.languages));
         if ui
             .add_enabled(
@@ -3602,6 +3654,44 @@ fn notes_panel(
         });
 }
 
+/// 行的双击窗口：同一行在这个时间内又点一下，算双击进编辑。
+/// 手慢三五百毫秒也不会失灵，再长就会把「点两下看看」也当成编辑。
+const DOUBLE_CLICK_SECS: f64 = 0.5;
+
+/// 字幕表的交互状态：选中行、正在编辑的格子、上一次单击落在哪。
+///
+/// 存进 egui 的临时数据而不是表上，是因为「正在改哪一行」属于界面，
+/// 不该跟着表的正文一起被重载冲掉（换任务、外部改文件都会重载表）。
+#[derive(Clone, Default)]
+struct SegUiState {
+    job: String,
+    sel: Option<usize>,
+    /// 正在编辑的格子：(行号, 0 = 原文 / 1 = 译文)。
+    /// 只让点中的那一格变输入框——两格同时变输入框，光标放哪儿都不对。
+    editing: Option<(usize, u8)>,
+    last_click: Option<(usize, u8, f64)>,
+}
+
+impl SegUiState {
+    /// 记一次单击；返回 true 表示这一下构成双击，该进编辑了。
+    ///
+    /// 双击按「同一个格子」判：先点原文再点译文不算连击，否则手抖跨列就进编辑。
+    fn click(&mut self, row: usize, col: u8, now: f64) -> bool {
+        let dbl = self
+            .last_click
+            .is_some_and(|(last, c, t)| last == row && c == col && now - t < DOUBLE_CLICK_SECS);
+        self.sel = Some(row);
+        if dbl {
+            self.editing = Some((row, col));
+            // 用掉这一次配对：连点三下不该一路编辑下去
+            self.last_click = None;
+        } else {
+            self.last_click = Some((row, col, now));
+        }
+        dbl
+    }
+}
+
 fn table_ui(
     ui: &mut egui::Ui,
     st: &UiState,
@@ -3610,6 +3700,9 @@ fn table_ui(
 ) {
     let languages = &st.languages;
     let mode = st.edit_mode;
+    // 自检结果这一帧共用：表头报条数，行里标红点。
+    // 纯规则、线性扫一遍，几十到几千行都是微秒级
+    let issues = crate::inspect::inspect(&tbl.rows);
 
     // ---- 表头：两个页签（字幕 / 画面文字）+ 收起 ----
     //
@@ -3667,6 +3760,26 @@ fn table_ui(
                     .clicked()
             {
                 actions.push(UiAction::SetEditMode(SubtitleEditMode::Timeline));
+            }
+            // 自检：没有问题时完全不出现，免得天天挂着一个绿灯占位置
+            if !st.notes_tab && !issues.is_empty() {
+                let label = format!("{} {}", crate::i18n::tr("问题"), issues.len());
+                if ui
+                    .add(theme::plain_button(label))
+                    .on_hover_text("点一下跳到下一个有问题的句子")
+                    .clicked()
+                {
+                    // 从当前选中的下一行开始找，转一圈回到第一个
+                    let from = tbl.sel.map(|s| s + 1).unwrap_or(0);
+                    let next = issues
+                        .iter()
+                        .find(|x| x.row >= from)
+                        .or_else(|| issues.first())
+                        .map(|x| x.row)
+                        .unwrap_or(0);
+                    tbl.scroll_to = Some(next);
+                    tbl.sel = Some(next);
+                }
             }
         });
     });
@@ -3754,6 +3867,23 @@ fn table_ui(
                     }
                 });
         }
+        // 术语表：全局表 + 本片表的合集，翻译时由后端按同一顺序读取。
+        // 摆在语言后面——它改的是「怎么译」，不是「译成什么」。
+        {
+            let n = tbl.glossary.merged_len();
+            let label = if n > 0 {
+                format!("{} {}", crate::i18n::tr("术语表"), n)
+            } else {
+                crate::i18n::tr("术语表").to_string()
+            };
+            if ui
+                .add(theme::plain_button(label))
+                .on_hover_text("把人名、专有词钉死成一个译法：全局表所有任务共用，本片表只管这一部；翻译时只注入本批真出现的条目")
+                .clicked()
+            {
+                tbl.glossary.open = !tbl.glossary.open;
+            }
+        }
         // 查找：已展开时再点就收起来
         if ui
             .add(theme::plain_button(crate::i18n::tr("查找")))
@@ -3826,6 +3956,12 @@ fn table_ui(
     });
 
     ui.add_space(2.0);
+
+    if tbl.glossary.open {
+        // 和查找栏同一套：浅色卡片框起来，不然编辑框会和表格糊在一起
+        theme::card().show(ui, |ui| glossary_bar(ui, tbl, actions));
+        ui.add_space(2.0);
+    }
 
     if tbl.find.open {
         // 查找栏放进一块浅色卡片：两行输入 + 一堆按钮，不框起来会跟表格糊在一起
@@ -4002,6 +4138,10 @@ fn table_ui(
     let mut scroll = egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .id_salt("tbl-scroll");
+    // 进/出编辑的那一帧要钉住滚动位置：Edit 格与展示格差半个像素，
+    // 虚拟滚动按新行高重算就会让整张表往下一滑（下面用完再写回）
+    let last_off_id = ui.make_persistent_id("tbl-last-off");
+    let was_editing_id = ui.make_persistent_id("tbl-was-editing");
     // 找下一处优先于跟随播放：用户刚按的键，得先满足它
     let jump = tbl
         .find
@@ -4030,6 +4170,48 @@ fn table_ui(
     // Shift 走精细档：一句通常几秒，粗档 20ms/点，够用又不抖
     let fine = ui.input(|i| i.modifiers.shift);
     let filtering = visible.is_some();
+    // 行右键：循环里整表被 `rows` 借着，先记在局部，出了循环再落到表上
+    let mut open_menu: Option<(usize, egui::Pos2)> = None;
+    // 编辑态：双击才进来，循环里只读一份快照
+    // 交互状态以 egui data 为准：表正文重载不影响「正在改哪一行」
+    let ui_state_id = ui.make_persistent_id("seg-ui-state");
+    let mut sui = ui
+        .data(|d| d.get_temp::<SegUiState>(ui_state_id))
+        .unwrap_or_default();
+    if sui.job != job {
+        sui = SegUiState {
+            job: job.clone(),
+            ..Default::default()
+        };
+    }
+    if sui
+        .editing
+        .map(|(i, _)| i >= tbl.rows.len())
+        .unwrap_or(false)
+    {
+        sui.editing = None;
+    }
+    let editing_row = sui.editing.map(|(i, _)| i);
+    let editing_col = sui.editing.map(|(_, c)| c);
+    // 编辑态刚翻转的这一帧：按上一帧的偏移钉回来，别让重排把列表推下去
+    let was_editing = ui
+        .data(|d| d.get_temp::<bool>(was_editing_id))
+        .unwrap_or(false);
+    if editing_row.is_some() != was_editing {
+        let off = ui
+            .data(|d| d.get_temp::<f32>(last_off_id))
+            .unwrap_or(0.0);
+        scroll = scroll.vertical_scroll_offset(off);
+    }
+    let sel_row = sui.sel;
+    let mut enter_edit: Option<(usize, u8)> = None;
+    let mut leave_edit = false;
+    // 每个格子的稳定 id 基座：request_focus 和 TextEdit 必须用同一个 id，
+    // 否则光标进不去，进编辑也像没进
+    let cell_base = ui.make_persistent_id("seg-cell");
+    // 刚进编辑的宽限：双击那一下的鼠标抬起还在同一批输入里，
+    // 不放一马就会当场把编辑态关掉
+    let edit_at_id = ui.make_persistent_id("seg_edit_at");
     let rows = &mut tbl.rows;
     // 行高其实是内容撑出来的（TextEdit 比 ROW_H 高几像素，各行之间还可能差一两像素），
     // 悬停带按「这一行顶到下一行顶」算：既不留死区，也不会两行同时命中。
@@ -4044,7 +4226,7 @@ fn table_ui(
     // 本帧量到的最大行高，留给下一帧的虚拟滚动用
     let mut max_row_h = 0.0f32;
 
-    scroll.show_rows(ui, row_h, shown, |ui, range| {
+    let scroll_out = scroll.show_rows(ui, row_h, shown, |ui, range| {
         for k in range {
             let i = match &visible {
                 Some(v) => v[k],
@@ -4053,6 +4235,7 @@ fn table_ui(
             let r = &mut rows[i];
             let is_cur = cur == Some(i);
             let is_cur_hit = cur_hit == Some(i);
+            let is_sel = sel_row == Some(i);
             let is_hit = !filtering && hit_rows.binary_search(&i).is_ok();
             // 行矩形按几何算：行是虚拟滚动里固定步长排的，`ui.cursor()` 就是这一行的顶。
             // 不能用 `max_rect()` 判断悬停——子控件加进来之前它是「剩余空间」，
@@ -4074,6 +4257,13 @@ fn table_ui(
                 egui::pos2(ui.max_rect().right(), row_top + (step - 0.5).max(1.0)),
             );
             let hovered = ui.rect_contains_pointer(row_rect);
+            // 整行右键：输入框不拦右键（egui 的 TextEdit 没有自己的右键菜单），
+            // 所以这里能拿到；落点在指针上，菜单就贴着点的地方出来
+            if hovered && ui.input(|i| i.pointer.secondary_clicked()) {
+                if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+                    open_menu = Some((i, egui::pos2(p.x + 4.0, p.y + 2.0)));
+                }
+            }
             let row_frame = egui::Frame::new()
                 .fill(if is_cur_hit {
                     ROW_HIT_CUR
@@ -4081,9 +4271,12 @@ fn table_ui(
                     ROW_CUR
                 } else if is_hit {
                     ROW_HIT
+                } else if is_sel {
+                    // 单击选中的行：压在悬停色之上，点完立刻看得见选的是哪一行
+                    SURFACE_HI
                 } else if hovered {
-                    // 悬停底色只给「没有更重要状态」的行：当前行/命中行已经有自己的颜色，
-                    // 再叠一层悬停色会把它们和普通行混在一起
+                    // 悬停底色只给「没有更重要状态」的行：当前行/命中行/选中行
+                    // 已经有自己的颜色，再叠一层悬停色会把它们和普通行混在一起
                     ROW_HOVER
                 } else if i % 2 == 1 {
                     // 斑马纹：行高小，纯靠间距容易看串行
@@ -4097,12 +4290,20 @@ fn table_ui(
                         // 序号右对齐：个位数和两位数混在一起时，左对齐会让数字列参差不齐
                         let (idx_rect, _) =
                             ui.allocate_exact_size(egui::vec2(idx_w, ROW_H), egui::Sense::hover());
+                        // 自检命中的行：序号转红、左边点一个小红点。
+                        // 颜色优先级压在「当前行」之上——有问题这件事比播到哪儿更该被看见
+                        let issue = issues
+                            .binary_search_by(|x| x.row.cmp(&i))
+                            .ok()
+                            .map(|k| issues[k].kind);
                         ui.painter().text(
                             egui::pos2(idx_rect.right() - 10.0, idx_rect.center().y),
                             egui::Align2::RIGHT_CENTER,
                             format!("{}", i + 1),
                             egui::FontId::monospace(12.0),
-                            if is_cur {
+                            if issue.is_some() {
+                                theme::DANGER
+                            } else if is_cur {
                                 ACCENT
                             } else if hovered {
                                 TEXT
@@ -4110,6 +4311,19 @@ fn table_ui(
                                 TEXT_DIM
                             },
                         );
+                        if let Some(kind) = issue {
+                            ui.painter().circle_filled(
+                                egui::pos2(idx_rect.left() + 3.0, idx_rect.center().y),
+                                2.0,
+                                theme::DANGER,
+                            );
+                            ui.interact(
+                                idx_rect,
+                                ui.scope_id().with(("sub_issue", i)),
+                                egui::Sense::hover(),
+                            )
+                            .on_hover_text(kind.label());
+                        }
                         let _ = ui.scope(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
                             if editable {
@@ -4193,58 +4407,148 @@ fn table_ui(
                             }
                         });
 
-                        if editable {
-                            // id 里带行号：虚拟滚动会复用控件位置，
+                        if editing_row == Some(i) {
+                            // 编辑态：只有点中的那一格是输入框，另一格仍是展示态，
+                            // 点它就换到那一格去改。两格同时变输入框的话光标落在
+                            // 哪一列全看运气，改完还要 Tab 才换得了列。
+                            // id 里带行号和列号：虚拟滚动会复用控件位置，
                             // 用自动 id 的话滚动时焦点会跳到别的行上
-                            let src = ui.add_sized(
-                                [src_w, ROW_H],
-                                egui::TextEdit::singleline(&mut r.text)
-                                    .id(ui.make_persistent_id(("seg-src", &job, i)))
-                                    .frame(egui::Frame::NONE)
-                                    .margin(egui::Margin::symmetric(4, 2))
-                                    .desired_width(src_w),
-                            );
-                            if src.changed() {
-                                edited = true;
-                            }
-                            if src.has_focus() {
-                                focus_row = Some(i);
-                            }
-                            // 文本被这一栏截断时，悬停给全文；正在输入的那一格不弹，免得挡住字
-                            if !src.has_focus() {
-                                if let Some(tip) = truncated_tip(ui, &r.text, src_w - 8.0) {
-                                    src.on_hover_text(tip);
+                            let col = editing_col.unwrap_or(0);
+                            let mut holding = false;
+                            // 输入框自己吞掉了 Esc（egui 的 TextEdit 收到 Esc 就交还焦点），
+                            // 所以光看按键事件等不到退出——还得看它这一帧有没有丢焦点
+                            let mut dropped = false;
+                            // ---- 原文格 ----
+                            if col == 0 {
+                                let src = ui.add_sized(
+                                    [src_w, ROW_H],
+                                    egui::TextEdit::singleline(&mut r.text)
+                                        .id(cell_base.with((job.as_str(), i, 0u8)))
+                                        .frame(egui::Frame::NONE.fill(SURFACE_HI))
+                                        // 纵向不留边距：TextEdit 比展示用的 Label 高的话，
+                                        // 这一行会把整张表的行高顶大，进编辑时列表往下滑一截
+                                        .margin(egui::Margin::symmetric(4, 0))
+                                        .hint_text("原文")
+                                        .desired_width(src_w),
+                                );
+                                // 描边用 painter 画在格子内侧：给 Frame 加 stroke 会把
+                                // 尺寸撑大两像素，行高一变整张表就跳
+                                ui.painter().rect_stroke(
+                                    src.rect,
+                                    2.0,
+                                    egui::Stroke::new(1.0, ACCENT),
+                                    egui::StrokeKind::Inside,
+                                );
+                                if src.changed() {
+                                    edited = true;
+                                }
+                                // 焦点要在弹出悬停提示（会消耗 Response）之前取
+                                let focus = src.has_focus();
+                                if src.lost_focus() {
+                                    dropped = true;
+                                }
+                                if focus {
+                                    focus_row = Some(i);
+                                }
+                                holding |= focus;
+                            } else {
+                                let src = ui.add_sized(
+                                    [src_w, ROW_H],
+                                    egui::Label::new(RichText::new(&r.text).color(TEXT))
+                                        .truncate()
+                                        // 截断后不再浮一层同样的全文：那一层贴在格子下面，
+                                        // 看着像同一句又印了一行。看全文双击进编辑
+                                        .show_tooltip_when_elided(false)
+                                        .sense(egui::Sense::click()),
+                                );
+                                if src.clicked() {
+                                    picked = Some(i);
+                                    enter_edit = Some((i, 0));
                                 }
                             }
-                            let dst = ui.add_sized(
-                                [dst_w, ROW_H],
-                                egui::TextEdit::singleline(&mut r.translation)
-                                    .id(ui.make_persistent_id(("seg-dst", &job, i)))
-                                    .frame(egui::Frame::NONE)
-                                    .margin(egui::Margin::symmetric(4, 2))
-                                    .hint_text("待翻译")
-                                    .desired_width(dst_w),
-                            );
-                            if dst.changed() {
-                                edited = true;
-                            }
-                            if dst.has_focus() {
-                                focus_row = Some(i);
-                            }
-                            if !dst.has_focus() {
-                                if let Some(tip) = truncated_tip(ui, &r.translation, dst_w - 8.0) {
-                                    dst.on_hover_text(tip);
+                            // ---- 译文格 ----
+                            if col == 1 {
+                                let dst = ui.add_sized(
+                                    [dst_w, ROW_H],
+                                    egui::TextEdit::singleline(&mut r.translation)
+                                        .id(cell_base.with((job.as_str(), i, 1u8)))
+                                        .frame(egui::Frame::NONE.fill(SURFACE_HI))
+                                        .margin(egui::Margin::symmetric(4, 0))
+                                        .hint_text("待翻译")
+                                        .desired_width(dst_w),
+                                );
+                                ui.painter().rect_stroke(
+                                    dst.rect,
+                                    2.0,
+                                    egui::Stroke::new(1.0, ACCENT),
+                                    egui::StrokeKind::Inside,
+                                );
+                                if dst.changed() {
+                                    edited = true;
+                                }
+                                let focus = dst.has_focus();
+                                if dst.lost_focus() {
+                                    dropped = true;
+                                }
+                                if focus {
+                                    focus_row = Some(i);
+                                }
+                                holding |= focus;
+                            } else {
+                                let dst = ui.add_sized(
+                                    [dst_w, ROW_H],
+                                    egui::Label::new(
+                                        RichText::new(if r.translation.is_empty() {
+                                            "—"
+                                        } else {
+                                            r.translation.as_str()
+                                        })
+                                        .color(TEXT_DIM),
+                                    )
+                                    .truncate()
+                                    .show_tooltip_when_elided(false)
+                                    .sense(egui::Sense::click()),
+                                );
+                                if dst.clicked() {
+                                    picked = Some(i);
+                                    enter_edit = Some((i, 1));
                                 }
                             }
-                        } else {
-                            // 只读态：用 Label，别让人以为能改
+                            // 什么时候退出编辑：Enter / Esc 是明说的；
+                            // 点走别处（那一格没焦点、指针也不在这一行）也算。
+                            // 刚进来的 0.35 秒不判「没焦点」——焦点要下一帧才落地
+                            let now = ui.input(|i| i.time);
+                            let just_opened = ui
+                                .data(|d| d.get_temp::<f64>(edit_at_id))
+                                .map(|t| now - t < 0.35)
+                                .unwrap_or(false);
+                            let keys = ui.input(|i| {
+                                i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Escape)
+                            });
+                            if keys || dropped || (!just_opened && !holding && !hovered) {
+                                leave_edit = true;
+                            }
+                        } else if editable {
+                            // 展示态：单击只选中，双击才进编辑。
+                            // 以前格子里常驻输入框，手一碰就落光标，改字幕像拆炸弹
                             let src = ui.add_sized(
                                 [src_w, ROW_H],
                                 egui::Label::new(RichText::new(&r.text).color(TEXT))
-                                    .truncate(),
+                                    .truncate()
+                                    .show_tooltip_when_elided(false)
+                                    .sense(egui::Sense::click()),
                             );
-                            if let Some(tip) = truncated_tip(ui, &r.text, src_w - 8.0) {
-                                src.on_hover_text(tip);
+                            if src.clicked() {
+                                picked = Some(i);
+                                focus_row = Some(i);
+                                let now = ui.input(|inp| inp.time);
+                                if sui.click(i, 0, now) {
+                                    enter_edit = Some((i, 0));
+                                }
+                            }
+                            if src.double_clicked() {
+                                picked = Some(i);
+                                enter_edit = Some((i, 0));
                             }
                             let dst = ui.add_sized(
                                 [dst_w, ROW_H],
@@ -4256,18 +4560,54 @@ fn table_ui(
                                     })
                                     .color(TEXT_DIM),
                                 )
-                                .truncate(),
+                                .truncate()
+                                .show_tooltip_when_elided(false)
+                                .sense(egui::Sense::click()),
                             );
-                            if let Some(tip) = truncated_tip(ui, &r.translation, dst_w - 8.0) {
-                                dst.on_hover_text(tip);
+                            if dst.clicked() {
+                                picked = Some(i);
+                                focus_row = Some(i);
+                                let now = ui.input(|inp| inp.time);
+                                if sui.click(i, 1, now) {
+                                    enter_edit = Some((i, 1));
+                                }
                             }
+                            if dst.double_clicked() {
+                                picked = Some(i);
+                                enter_edit = Some((i, 1));
+                            }
+                        } else {
+                            // 只读态：用 Label，别让人以为能改
+                            ui.add_sized(
+                                [src_w, ROW_H],
+                                egui::Label::new(RichText::new(&r.text).color(TEXT))
+                                    .truncate()
+                                    .show_tooltip_when_elided(false),
+                            );
+                            ui.add_sized(
+                                [dst_w, ROW_H],
+                                egui::Label::new(
+                                    RichText::new(if r.translation.is_empty() {
+                                        "—"
+                                    } else {
+                                        r.translation.as_str()
+                                    })
+                                    .color(TEXT_DIM),
+                                )
+                                .truncate()
+                                .show_tooltip_when_elided(false),
+                            );
                         }
                     });
                 });
             // 左边一条强调色：当前播放行 2px，当前命中那处 3px。
             // 必须按这一行实际的框画——Frame 里的 max_rect 是「剩余空间」，
             // 高度会一路伸到列表底，条就会顺着当前行往下拖一整条。
-            max_row_h = max_row_h.max(row_frame.response.rect.height());
+            // 编辑格是 TextEdit，天生比展示用的 Label 高一点点。让它参与行高测量，
+            // 整张表的行高就会被这一行顶大，虚拟滚动一重算，列表就整体往下滑一截。
+            if editing_row != Some(i) {
+                max_row_h = max_row_h.max(row_frame.response.rect.height());
+            }
             if is_cur || is_cur_hit {
                 let w = if is_cur_hit { 3.0 } else { 2.0 };
                 let fr = row_frame.response.rect;
@@ -4281,6 +4621,10 @@ fn table_ui(
     });
     // 这一帧量到的步长留给下一帧的第一行用
     ui.data_mut(|d| d.insert_temp(step_id, first_step.unwrap_or(step)));
+    // 进/出编辑的那一帧钉住滚动位置：编辑格哪怕只高半个像素，虚拟滚动也会
+    // 按新的行高重算，玩家看到的就是「双击之后整张表往下滑了一截」
+    ui.data_mut(|d| d.insert_temp(last_off_id, scroll_out.state.clamped_offset().y));
+    ui.data_mut(|d| d.insert_temp(was_editing_id, editing_row.is_some()));
     // 行高同样留给下一帧：虚拟滚动按它算总高和可见范围
     ui.data_mut(|d| {
         d.insert_temp(
@@ -4290,13 +4634,46 @@ fn table_ui(
     });
 
     tbl.focus_row = focus_row;
+    // F2：选中哪行就改哪行的原文。双击是鼠标的走法，键盘也得有一条路
+    if enter_edit.is_none()
+        && editable
+        && editing_row.is_none()
+        && ui.input(|i| i.key_pressed(egui::Key::F2))
+    {
+        if let Some(i) = picked.or(sel_row) {
+            enter_edit = Some((i, 0));
+        }
+    }
+    // 编辑态：进了哪一格，下一帧就把光标放进去；Enter/Esc/点走别处就退出
+    if let Some((i, col)) = enter_edit {
+        sui.editing = Some((i, col));
+        sui.sel = Some(i);
+        // 时间要先取出来：egui 的 Context 一把锁管输入和数据，
+        // 在 data_mut 里再 input() 就是同线程二次加锁——窗口会当场卡死（不吃 CPU）
+        let now = ui.input(|x| x.time);
+        ui.data_mut(|d| d.insert_temp(edit_at_id, now));
+        ui.ctx().memory_mut(|m| {
+            m.request_focus(cell_base.with((job.as_str(), i, col)))
+        });
+    } else if leave_edit {
+        sui.editing = None;
+    }
+    // 行被删掉之后，编辑态不能指着一个不存在的行
+    if sui
+        .editing
+        .map(|(i, _)| i >= tbl.rows.len())
+        .unwrap_or(false)
+    {
+        sui.editing = None;
+    }
     // 选中行：点了时间 / 正在输入的行，都能当 Alt+←/→ 的目标
     if let Some(i) = picked.or(focus_row) {
-        tbl.sel = Some(i);
+        sui.sel = Some(i);
     }
     // 拖动先落地：表格的夹紧规则（不越过邻居、留最短时长）都在 table 里
     if !drags.is_empty() {
         if let Some(i) = drags.first().map(|d| d.0) {
+            sui.sel = Some(i);
             tbl.sel = Some(i);
         }
         let mut moved = false;
@@ -4318,6 +4695,457 @@ fn table_ui(
     }
     if let Some(t) = seek {
         actions.push(UiAction::Seek(t));
+    }
+    // 行右键菜单：先落到表上，再画在最后——画在滚动区里会被裁掉
+    if let Some((row, pos)) = open_menu {
+        tbl.cue_menu = Some(crate::table::CueMenu {
+            row,
+            pos,
+            fresh: true,
+        });
+    }
+    if let Some(menu) = tbl.cue_menu {
+        cue_menu_ui(ui, tbl, menu, actions);
+    }
+    // 落回 egui data（下一帧从这里读），同时给表留镜像：
+    // 其它地方（Alt+←/→、右键菜单）仍然看表上的这两个字段
+    ui.data_mut(|d| d.insert_temp(ui_state_id, sui.clone()));
+    tbl.sel = sui.sel;
+    tbl.editing_row = sui.editing.map(|(i, _)| i);
+}
+
+/// 术语表面板：全局表 + 本片表，两张都按表格编辑。
+///
+/// 改动即写盘——TSV 就几十行，不该再点一次「保存」；字幕表本来就是
+/// 编辑即落盘，术语表没道理例外。单击选中、双击进编辑，和对白表同一套手感。
+fn glossary_bar(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) {
+    use crate::glossary::Scope;
+    let row_h = 24.0;
+    let g = &mut tbl.glossary;
+    // 表格每个格子的稳定 id：编辑框和 request_focus 必须用同一个，
+    // 否则焦点给不到框里，双击完还得再点一下才能打字
+    let cell_base = ui.make_persistent_id("gloss-cell");
+    let edit_bg = SURFACE_HI;
+    let mut enter_edit: Option<(usize, u8)> = None;
+    let mut leave_edit = false;
+    // 按 Tab 时从这一格挪到下一格（同行译法 → 下一行原词）
+    let mut advance: Option<(usize, u8)> = None;
+
+    // 来源切换 + 文件名 + 重新载入
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let local_n = g.local.entries.len();
+        let global_n = g.global.entries.len();
+        for (scope, text, n) in [
+            (Scope::Local, crate::i18n::tr("本片"), local_n),
+            (Scope::Global, crate::i18n::tr("全局"), global_n),
+        ] {
+            let active = g.scope == scope;
+            if ui
+                .selectable_label(active, RichText::new(format!("{text} {n}")).size(12.0))
+                .clicked()
+                && !active
+            {
+                g.scope = scope;
+                g.editing = None;
+                g.sel = None;
+            }
+        }
+        let missing = g.sheet().missing();
+        let full = g
+            .sheet()
+            .path
+            .clone()
+            .or_else(|| g.sheet().want.clone())
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        ui.label(
+            RichText::new(g.sheet().label())
+                .size(11.5)
+                .color(if missing { TEXT_FAINT } else { TEXT_DIM }),
+        )
+        .on_hover_text(if missing {
+            format!("还没有这个文件；第一次编辑就会建出来\n{full}")
+        } else {
+            full
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add(theme::plain_button(crate::i18n::tr("重新载入")))
+                .on_hover_text("丢掉这里的改动，按磁盘上的文件重读")
+                .clicked()
+            {
+                actions.push(UiAction::ReloadGlossary);
+            }
+        });
+    });
+
+    // 列宽：原词略窄，译法占剩下的
+    let avail = ui.available_width();
+    let del_w = 20.0;
+    let gap = 6.0;
+    let src_w = ((avail - del_w - gap * 2.0) * 0.42).max(72.0);
+    let dst_w = (avail - del_w - gap * 2.0 - src_w).max(72.0);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.add_sized(
+            [src_w, 16.0],
+            egui::Label::new(RichText::new("原词").size(11.0).color(TEXT_FAINT)),
+        );
+        ui.add_sized(
+            [dst_w, 16.0],
+            egui::Label::new(RichText::new("译法").size(11.0).color(TEXT_FAINT)),
+        );
+    });
+
+    let n = g.sheet().entries.len();
+    let now = ui.input(|inp| inp.time);
+    // 刚进编辑的 0.35 秒内不判「点走别处」：开启编辑那一下的鼠标抬起
+    // 也在同一批输入里，不放它一马就会当场把输入框关掉
+    let just_opened = g
+        .edit_at
+        .map(|t| now - t < 0.35)
+        .unwrap_or(false);
+    let mut del: Option<usize> = None;
+    let mut changed = false;
+    let mut click: Option<(usize, u8)> = None;
+    let mut add = false;
+
+    egui::ScrollArea::vertical()
+        .max_height(220.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for i in 0..n {
+                let editing_col = match g.editing {
+                    Some((r, c)) if r == i => Some(c),
+                    _ => None,
+                };
+                let sel = g.sel == Some(i);
+                egui::Frame::new()
+                    .fill(if sel { SURFACE_HI } else { Color32::TRANSPARENT })
+                    .inner_margin(egui::Margin::symmetric(2, 0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for col in 0u8..2u8 {
+                                let w = if col == 0 { src_w } else { dst_w };
+                                if editing_col == Some(col) {
+                                    let sheet = g.sheet_mut();
+                                    let Some(entry) = sheet.entries.get_mut(i) else {
+                                        continue;
+                                    };
+                                    let buf = if col == 0 {
+                                        &mut entry.src
+                                    } else {
+                                        &mut entry.dst
+                                    };
+                                    let id = cell_base.with(i).with(col as u16);
+                                    let resp = ui.add_sized(
+                                        [w, row_h],
+                                        egui::TextEdit::singleline(buf)
+                                            .id(id)
+                                            .frame(egui::Frame::NONE.fill(edit_bg).stroke(
+                                                egui::Stroke::new(1.0, ACCENT),
+                                            ))
+                                            .margin(egui::Margin::symmetric(4, 2))
+                                            .hint_text(if col == 0 { "原词" } else { "译法" })
+                                            .desired_width(w),
+                                    );
+                                    if resp.changed() {
+                                        changed = true;
+                                    }
+                                    let holding = resp.has_focus();
+                                    let keys = ui.input(|inp| {
+                                        inp.key_pressed(egui::Key::Enter)
+                                            || inp.key_pressed(egui::Key::Escape)
+                                    });
+                                    // 刚进编辑的那一帧还没拿到键盘焦点（request_focus 上一帧
+                                    // 才发出），不能因为「没焦点」就当场退出去；只在真的点走
+                                    // 别处时才结束编辑。
+                                    let clicked_elsewhere = !just_opened
+                                        && !holding
+                                        && !resp.hovered()
+                                        && ui.input(|inp| inp.pointer.any_click());
+                                    if keys || clicked_elsewhere {
+                                        leave_edit = true;
+                                    }
+                                    if ui.input(|inp| inp.key_pressed(egui::Key::Tab)) {
+                                        advance = Some((i, col));
+                                        leave_edit = true;
+                                    }
+                                } else {
+                                    let sheet = g.sheet();
+                                    let Some(entry) = sheet.entries.get(i) else {
+                                        continue;
+                                    };
+                                    let text = if col == 0 {
+                                        entry.src.as_str()
+                                    } else {
+                                        entry.dst.as_str()
+                                    };
+                                    let show = if text.trim().is_empty() {
+                                        if col == 0 { "—" } else { "—" }
+                                    } else {
+                                        text
+                                    };
+                                    let color = if col == 0 { TEXT } else { TEXT_DIM };
+                                    let lbl = ui.add_sized(
+                                        [w, row_h],
+                                        egui::Label::new(
+                                            RichText::new(show).size(12.0).color(color),
+                                        )
+                                        .truncate()
+                                        .show_tooltip_when_elided(false)
+                                        .sense(egui::Sense::click()),
+                                    );
+                                    if lbl.clicked() {
+                                        click = Some((i, col));
+                                    }
+                                }
+                            }
+                            if ui
+                                .add_sized(
+                                    [del_w, row_h],
+                                    egui::Button::new(
+                                        RichText::new("×").size(13.0).color(TEXT_FAINT),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("删掉这一条，改完立刻保存")
+                                .clicked()
+                            {
+                                del = Some(i);
+                            }
+                        });
+                    });
+            }
+        });
+
+    // 双击进编辑：同一行 0.45 秒内第二次单击（和对白表同一套判定）
+    if let Some((i, col)) = click {
+        let now = ui.input(|inp| inp.time);
+        if g.last_click
+            .is_some_and(|(last, t)| last == i && now - t < DOUBLE_CLICK_SECS)
+        {
+            enter_edit = Some((i, col));
+            g.last_click = None;
+        } else {
+            g.last_click = Some((i, now));
+            g.sel = Some(i);
+        }
+    }
+    if let Some((i, col)) = enter_edit {
+        g.editing = Some((i, col));
+        g.edit_at = Some(ui.input(|inp| inp.time));
+        g.sel = Some(i);
+        let id = cell_base.with(i).with(col as u16);
+        ui.ctx().memory_mut(|m| m.request_focus(id));
+    } else if leave_edit {
+        g.editing = None;
+    }
+    // Tab：填完原词直接跳到译法，译法填完跳到下一行原词
+    if let Some((i, col)) = advance {
+        let next = if col == 0 { (i, 1) } else { (i + 1, 0) };
+        if next.0 < n {
+            g.editing = Some(next);
+            g.edit_at = Some(ui.input(|inp| inp.time));
+            g.sel = Some(next.0);
+            ui.ctx()
+                .memory_mut(|m| m.request_focus(cell_base.with(next.0).with(next.1 as u16)));
+        }
+        if changed {
+            g.save();
+        }
+    }
+
+    // 底部：加一行 + 说明
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if ui
+            .add(theme::plain_button(crate::i18n::tr("加一行")))
+            .on_hover_text("在末尾加一条空行，接着填")
+            .clicked()
+        {
+            add = true;
+        }
+        if let Some(i) = del {
+            g.delete_row(i);
+        } else if add {
+            g.add_row();
+            // 新行直接落在编辑态，省得再双击一次
+            let i = g.sheet().entries.len().saturating_sub(1);
+            g.editing = Some((i, 0));
+            g.edit_at = Some(ui.input(|inp| inp.time));
+            g.sel = Some(i);
+            ui.ctx().memory_mut(|m| m.request_focus(cell_base.with(i).with(0u16)));
+        } else if changed {
+            g.save();
+        }
+    });
+
+    let hint = g.hint();
+    if let Some(e) = g.sheet().error.as_deref() {
+        ui.label(RichText::new(e).size(11.5).color(DANGER));
+    } else {
+        let text = if hint.is_empty() {
+            "单击选中、双击才改；改完自动保存，翻译下一批就生效".to_string()
+        } else {
+            hint
+        };
+        ui.label(RichText::new(text).size(11.5).color(TEXT_FAINT));
+    }
+}
+
+/// 字幕表的行右键菜单：插一句、删这句、只重译这句。
+///
+/// 用 egui 自己的浮层（`Area` + 竖排按钮）而不是原生菜单：表格在右侧抽屉里，
+/// 永远不会被 mpv 子窗口盖住，egui 画的省一套 Win32 代码。
+fn cue_menu_ui(
+    ui: &mut egui::Ui,
+    tbl: &mut SegTable,
+    menu: crate::table::CueMenu,
+    actions: &mut Vec<UiAction>,
+) {
+    let row = menu.row;
+    let struct_ok = tbl.can_edit_structure();
+    let editable = tbl.editable();
+    let can_delete = struct_ok && tbl.rows.len() > 1;
+    let Some(r) = tbl.rows.get(row) else {
+        tbl.cue_menu = None;
+        return;
+    };
+    let end = r.end;
+    let has_text = !r.text.trim().is_empty();
+    let can_translate = editable && has_text;
+    // 菜单贴着指针出来，别越过窗口右边
+    let width = 186.0;
+    let pos = egui::pos2(
+        menu.pos
+            .x
+            .min(ui.ctx().content_rect().right() - width - 8.0),
+        menu.pos.y,
+    );
+
+    let mut act: Option<UiAction> = None;
+    let area = egui::Area::new(egui::Id::unique("cue_row_menu"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .show(ui.ctx(), |ui| {
+            ui.scope(|ui| {
+                // 菜单项的底色交给 egui：悬停淡色、无边框，和整个界面同一套手感
+                ui.style_mut().spacing.button_padding = egui::vec2(10.0, 6.0);
+                let v = &mut ui.style_mut().visuals;
+                v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                v.widgets.inactive.bg_stroke = Stroke::NONE;
+                v.widgets.hovered.weak_bg_fill = ROW_HOVER;
+                v.widgets.hovered.bg_stroke = Stroke::NONE;
+                v.widgets.active.weak_bg_fill = ROW_HIT;
+                v.widgets.active.bg_stroke = Stroke::NONE;
+
+                egui::Frame::popup(ui.style())
+                    .fill(SURFACE)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(CornerRadius::same(theme::R_CTRL))
+                    .inner_margin(egui::Margin::symmetric(4, 4))
+                    .show(ui, |ui| {
+                        ui.set_width(width);
+                        let item = |ui: &mut egui::Ui, text: &str, on: bool, tip: &str| {
+                            let r = ui.add_sized(
+                                [width, 26.0],
+                                egui::Button::new(RichText::new(text).size(12.5))
+                                    .frame(true),
+                            );
+                            // 禁用项也要能说清为什么不能点
+                            let r = if on {
+                                r.on_hover_text(tip)
+                            } else {
+                                r.on_disabled_hover_text(tip)
+                            };
+                            on && r.clicked()
+                        };
+                        // 插在「这一句结束」那个时间点：insert_at 会避开重叠，
+                        // 后面没空档就顺延两秒
+                        if item(
+                            ui,
+                            crate::i18n::tr("在下方插入行"),
+                            struct_ok,
+                            if struct_ok {
+                                "在这一句下面加一行空字幕，接着往里写字"
+                            } else {
+                                "表正在跑任务，先等它结束"
+                            },
+                        ) {
+                            act = Some(UiAction::NewCueAt(tbl.media_time(end)));
+                        }
+                        if item(
+                            ui,
+                            crate::i18n::tr("删除这一句"),
+                            can_delete,
+                            if can_delete {
+                                "删掉这一句（可撤销）"
+                            } else {
+                                "只剩一句了，或者表正在跑任务"
+                            },
+                        ) {
+                            act = Some(UiAction::DeleteCue(row));
+                        }
+                        ui.separator();
+                        if item(
+                            ui,
+                            crate::i18n::tr("重新翻译这一句"),
+                            can_translate,
+                            if can_translate {
+                                "只把这一句重新交给翻译模型，覆盖它现在的译文"
+                            } else {
+                                "这一句没有原文，或者表正在跑任务"
+                            },
+                        ) {
+                            act = Some(UiAction::TranslateCue(row));
+                        }
+                        // 禁用不是坏掉，是这种格式就是不能增删：原因直接写在菜单里，
+                        // 比藏进悬停提示更该被看见
+                        if !struct_ok {
+                            ui.separator();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add_space(6.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(crate::i18n::tr(
+                                            "表正在跑任务，现在不能增删",
+                                        ))
+                                        .size(11.0)
+                                        .color(TEXT_FAINT),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        }
+                    });
+            });
+        });
+
+    // 点击菜单外面 / Esc 关掉；打开它的那一次右键不算
+    if menu.fresh {
+        if let Some(m) = tbl.cue_menu.as_mut() {
+            m.fresh = false;
+        }
+    } else {
+        let clicked = ui.ctx().input(|i| i.pointer.any_click());
+        let inside = ui
+            .ctx()
+            .pointer_interact_pos()
+            .map(|p| area.response.rect.contains(p))
+            .unwrap_or(false);
+        let esc = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+        if esc || (clicked && !inside) {
+            tbl.cue_menu = None;
+        }
+    }
+    if let Some(a) = act {
+        tbl.cue_menu = None;
+        actions.push(a);
     }
 }
 
@@ -4457,28 +5285,6 @@ fn find_bar(ui: &mut egui::Ui, tbl: &mut SegTable, actions: &mut Vec<UiAction>) 
             "没有可替换的内容".to_string()
         }));
     }
-}
-
-/// 文本在 `avail` 宽度里放不下时返回全文（给悬停提示用），放得下返回 None。
-///
-/// 量宽度用 Body 字号：`TextEdit::singleline` 和 `Label` 默认都吃这一档。
-fn truncated_tip(ui: &egui::Ui, text: &str, avail: f32) -> Option<String> {
-    let t = text.trim();
-    if t.is_empty() {
-        return None;
-    }
-    let font = ui
-        .style()
-        .text_styles
-        .get(&egui::TextStyle::Body)
-        .cloned()
-        .unwrap_or_else(|| egui::FontId::proportional(14.0));
-    let w = ui
-        .painter()
-        .layout_no_wrap(t.to_string(), font, TEXT)
-        .size()
-        .x;
-    (w > avail).then(|| t.to_string())
 }
 
 /// 表格行里的「−」「+」小按钮：整句平移 0.1 秒。
@@ -4672,6 +5478,7 @@ mod tests {
             caption: None,
             live_title: None,
             ocr_busy: false,
+            ocr_scan: None,
             ocr_lines: None,
             ocr_notes: Vec::new(),
             notes_tab: false,
@@ -4685,11 +5492,16 @@ mod tests {
             local_path: None,
             local_modified: None,
             local_source_lines: Vec::new(),
+            new_rows: Vec::new(),
             local_original: String::new(),
             width: SUBTITLE_SIDEBAR_W,
             total: rows.len(),
             translated: rows.iter().filter(|r| !r.translation.trim().is_empty()).count(),
-            baseline: rows.clone(),
+            baseline: crate::table::Snap {
+                rows: rows.clone(),
+                source_lines: Vec::new(),
+                new_rows: Vec::new(),
+            },
             rows,
             status: "transcribed".into(),
             sub_offset: 0.0,
@@ -4706,6 +5518,9 @@ mod tests {
             save_fmt: table::SAVE_FMT_DEFAULT.into(),
             save_kind: table::SAVE_KIND_DEFAULT.into(),
             find: Default::default(),
+            glossary: Default::default(),
+            cue_menu: None,
+            editing_row: None,
             focus_row: None,
             io: Default::default(),
             undo: Vec::new(),
@@ -4977,6 +5792,87 @@ mod tests {
         }
         // focus_row 每帧由真实焦点重算，没人点就归零；这里只确认没被画崩
         assert_eq!(tbl.find.hits.len(), 2);
+    }
+
+    /// 字幕表的手感：一下只选中，同一格第二下才进编辑。
+    /// 这两件事必须分开——格子一碰就变成输入框的话，改字幕像拆炸弹。
+    #[test]
+    fn seg_row_single_click_selects_and_second_click_edits() {
+        let mut sui = SegUiState::default();
+
+        // 第一下：选中，不编辑
+        assert!(!sui.click(2, 0, 10.0));
+        assert_eq!(sui.sel, Some(2));
+        assert_eq!(sui.editing, None);
+
+        // 0.2 秒后同一格再来一下：进编辑，只进原文那一格
+        assert!(sui.click(2, 0, 10.2));
+        assert_eq!(sui.sel, Some(2));
+        assert_eq!(sui.editing, Some((2, 0)));
+        // 配对用掉了：第三下不算双击，否则连点会一直粘在编辑态
+        assert_eq!(sui.last_click, None);
+        assert!(!sui.click(2, 0, 10.3));
+
+        // 译文格同样只认自己那一列
+        let mut sui = SegUiState::default();
+        assert!(!sui.click(7, 1, 20.0));
+        assert!(sui.click(7, 1, 20.1));
+        assert_eq!(sui.editing, Some((7, 1)));
+    }
+
+    /// 先点原文再马上点译文，不算双击：跨列连点只是换格看，不能把人拽进编辑。
+    #[test]
+    fn seg_row_click_across_columns_is_not_double_click() {
+        let mut sui = SegUiState::default();
+        assert!(!sui.click(3, 0, 30.0));
+        assert!(!sui.click(3, 1, 30.2));
+        assert_eq!(sui.editing, None);
+        assert_eq!(sui.sel, Some(3));
+    }
+
+    /// 隔太久、或者点在别的行，都只算单击。
+    #[test]
+    fn seg_row_slow_or_other_row_is_not_double_click() {
+        let mut sui = SegUiState::default();
+        assert!(!sui.click(2, 0, 10.0));
+        // 超过双击窗口
+        assert!(!sui.click(2, 0, 10.0 + DOUBLE_CLICK_SECS + 0.01));
+        assert_eq!(sui.editing, None);
+        // 换一行同样不算
+        assert!(!sui.click(5, 0, 10.6));
+        assert_eq!(sui.editing, None);
+        assert_eq!(sui.sel, Some(5));
+    }
+
+    /// 双击进来的编辑态要能跨帧留住：状态放在 egui 的临时数据里，
+    /// 表正文重载（换任务、外部改文件）都不该把它清掉。
+    #[test]
+    #[allow(deprecated)] // 测试里要一个跨帧固定的 Id：Id::new 最直白，不必跟着 UI 树走
+    fn seg_edit_state_survives_frames() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("seg-ui-state-test");
+        // 借一次 UI 拿到同一份 Memory，模拟两帧之间只隔一次重绘
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut sui = SegUiState {
+                job: "local:a.ass".into(),
+                editing: Some((3, 0)),
+                sel: Some(3),
+                last_click: None,
+            };
+            ui.data_mut(|d| d.insert_temp(id, sui.clone()));
+            sui.editing = Some((4, 1));
+            ui.data_mut(|d| d.insert_temp(id, sui));
+        });
+        out.textures_delta.clear();
+
+        let mut got = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            got = ui.data(|d| d.get_temp::<SegUiState>(id));
+        });
+        out.textures_delta.clear();
+        let got = got.expect("编辑态在下一帧丢了");
+        assert_eq!(got.editing, Some((4, 1)));
+        assert_eq!(got.job, "local:a.ass");
     }
 
     /// 字幕表在右侧：打开后视频区必须让出右边，而不是从底部被挤矮。
