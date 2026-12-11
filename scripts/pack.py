@@ -68,6 +68,11 @@ IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", "logs", "work")
 # C++ 运行库：onnxruntime / ctranslate2 是 MSVC 编的，干净的 Win10/11 不一定带
 MSVC_DLLS = ["msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "concrt140.dll"]
 
+# subplayer.exe 本身是 MSVC 目标编的，默认动态链接 vcruntime140(_1).dll。
+# 干净系统（Windows 沙盒、全新装机、没装过任何 VC++ 软件的机器）里没有这几个，
+# 会直接弹“缺少 vcruntime140.dll”起不来，所以必须 app-local 摆在 exe 旁边。
+VC_RUNTIME_DLLS = ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "concrt140.dll"]
+
 
 def size_of(path: Path) -> int:
     if path.is_file():
@@ -150,6 +155,17 @@ def stage_python(refresh: bool) -> Path:
     return py
 
 
+def stage_vc_runtime() -> None:
+    """把 VC 运行库摆到 subplayer.exe 旁边（app-local 部署）。"""
+    sys32 = Path("C:/Windows/System32")
+    for name in VC_RUNTIME_DLLS:
+        src = sys32 / name
+        if src.exists():
+            shutil.copy2(src, DIST / name)
+        else:
+            print(f"  ! 系统里没有 {name}，跳过（干净机器上会起不来）")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mirror", action="store_true", help="先清空目标目录再铺")
@@ -180,6 +196,11 @@ def main() -> int:
         total += n
         label = rel if not note else f"{rel}  ({note})"
         print(f"  {label:<44} {mb(n):>9}")
+
+    stage_vc_runtime()
+    n = size_of(DIST / "vcruntime140.dll") + size_of(DIST / "vcruntime140_1.dll")
+    total += n
+    print(f"  {'VC 运行库  (exe 同目录，干净机器必需)':<44} {mb(n):>9}")
 
     stage_python(args.venv_refresh)
     n = size_of(DIST / "vendor" / "python")
