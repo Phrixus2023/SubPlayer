@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::http::{self, Endpoint};
+use crate::json;
 
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(300);
@@ -142,14 +143,121 @@ fn open_log(root: &Path) -> Result<fs::File, String> {
         .map_err(|e| format!("无法打开 {}：{e}", path.display()))
 }
 
-/// 后端已可用时返回 None（表示不是自己启动的，不要在退出时杀掉）。
+/// 一个安装最多向后试几个端口：开发版 + 安装版 + 没退干净的旧进程，8 个够。
+const PORT_TRIES: u16 = 8;
+
+/// 端口上那个后端属于哪份安装（`/api/status` 里的 `root`）。
+/// 没起来、或者是还没有这个字段的旧版本，都返回 None。
+fn backend_root(ep: &Endpoint) -> Option<String> {
+    let resp = http::get(ep, "/api/status", None, STATUS_TIMEOUT).ok()?;
+    if resp.status != 200 {
+        return None;
+    }
+    let value = json::Value::parse(&resp.text())?;
+    let root = value.get("root")?.as_str()?.trim().to_string();
+    (!root.is_empty()).then_some(root)
+}
+
+/// 两条路径是否指向同一个安装目录（Windows 路径大小写不敏感）。
+fn same_root(a: &str, b: &Path) -> bool {
+    let norm = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let (ca, cb) = (norm(Path::new(a)), norm(b));
+    if cfg!(windows) {
+        ca.to_string_lossy().eq_ignore_ascii_case(&cb.to_string_lossy())
+    } else {
+        ca == cb
+    }
+}
+
+/// 端口能不能 bind。用来区分「端口空着」和「有个老版本后端占着但拿不到
+/// root」——后者不能起子进程，否则子进程 bind 失败，而探测又会看到老后端
+/// 的 200，误判成自己起好了。
+fn port_free(ep: &Endpoint) -> bool {
+    std::net::TcpListener::bind((ep.host.as_str(), ep.port)).is_ok()
+}
+
+enum Spawned {
+    Ready(OwnedBackend),
+    /// 进程在就绪前退出：多半是端口被占了（bind 10048），换下一个端口。
+    Exited(String),
+}
+
+fn spawn_on(ep: &Endpoint, root: &Path, python: &Path) -> Result<Spawned, String> {
+    let log = open_log(root)?;
+    let stderr = log
+        .try_clone()
+        .map_err(|e| format!("无法复制后端日志句柄：{e}"))?;
+    let port = ep.port.to_string();
+    eprintln!("启动本机后端：{} @ {}:{}", python.display(), ep.host, ep.port);
+
+    let mut cmd = Command::new(python);
+    cmd.args([
+        "-m",
+        "uvicorn",
+        "app.main:app",
+        "--host",
+        &ep.host,
+        "--port",
+        &port,
+    ])
+    .current_dir(root)
+    .stdin(Stdio::null())
+    .stdout(Stdio::from(log))
+    .stderr(Stdio::from(stderr))
+    .env("PYTHONUNBUFFERED", "1")
+    .env("PYTHONIOENCODING", "utf-8")
+    // 端口自治：后端里所有「自己请求自己」的地方（广播频谱的 ffmpeg、录制回读、
+    // 拼给 mpv 的本机地址）只认这个真实 origin。8765 被别的安装占着时这里是
+    // 8766/8767……；写死默认端口就会让 ffmpeg 去读别人家的后端，token 对不上直接 404。
+    .env("SUBTRANS_LOCAL_BASE", format!("http://{}:{}", ep.host, ep.port))
+    .env("SUBT_PORT", port.clone())
+    // 后端拿这个 pid 盯着：播放器一没（关窗口、崩溃、被安装程序关掉），
+    // 它自己收掉音乐服务和 ffmpeg 再退，别赖在安装目录里锁文件。
+    .env("SUBT_PARENT_PID", std::process::id().to_string());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("无法启动本机后端：{e}"))?;
+    #[cfg(windows)]
+    crate::winjob::attach(child.id());
+    let mut owned = OwnedBackend { child };
+    let started = Instant::now();
+
+    loop {
+        if status_ok(ep) {
+            eprintln!("本机后端已就绪：{}:{}", ep.host, ep.port);
+            return Ok(Spawned::Ready(owned));
+        }
+        if let Ok(Some(code)) = owned.child.try_wait() {
+            return Ok(Spawned::Exited(format!(
+                "本机后端启动后退出（{code}），请查看 logs/player-backend.log"
+            )));
+        }
+        if started.elapsed() >= START_TIMEOUT {
+            return Err(format!(
+                "等待本机后端就绪超过 {} 秒，请查看 logs/player-backend.log",
+                START_TIMEOUT.as_secs()
+            ));
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// 就绪后返回 None 表示「端口上已经有一个**同一份安装**的后端，直接用它」。
 /// 非本机地址、找不到源码/虚拟环境时也返回 None：前者不允许执行本机命令，
 /// 后者可能是打包后的播放器，不能因此阻止本地视频播放。
-pub fn ensure(ep: &Endpoint) -> Result<Option<OwnedBackend>, String> {
+///
+/// 端口（默认 8765）被别的安装占着时**不静默复用**：那个后端的根目录决定了
+/// 录像落在哪里，开发版和安装版撞在一起时，文件会悄悄写进对方的目录。
+/// 所以先认 `/api/status` 的 `root`，不是自己这份就往后再找一个空端口自己起。
+pub fn ensure(ep: &mut Endpoint) -> Result<Option<OwnedBackend>, String> {
     if !is_local_host(&ep.host) {
-        return Ok(None);
-    }
-    if status_ok(ep) {
         return Ok(None);
     }
 
@@ -167,71 +275,89 @@ pub fn ensure(ep: &Endpoint) -> Result<Option<OwnedBackend>, String> {
         return Ok(None);
     };
 
-    let log = open_log(&root)?;
-    let stderr = log
-        .try_clone()
-        .map_err(|e| format!("无法复制后端日志句柄：{e}"))?;
-    let port = ep.port.to_string();
-    eprintln!("启动本机后端：{} @ {}:{}", python.display(), ep.host, ep.port);
+    let mut last = String::new();
+    for offset in 0..PORT_TRIES {
+        let port = ep.port.saturating_add(offset);
+        let mut cand = ep.clone();
+        cand.port = port;
 
-    let mut cmd = Command::new(python);
-    cmd.args([
-        "-m",
-        "uvicorn",
-        "app.main:app",
-        "--host",
-        &ep.host,
-        "--port",
-        &port,
-    ])
-    .current_dir(&root)
-    .stdin(Stdio::null())
-    .stdout(Stdio::from(log))
-    .stderr(Stdio::from(stderr))
-    .env("PYTHONUNBUFFERED", "1")
-    .env("PYTHONIOENCODING", "utf-8");
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("无法启动本机后端：{e}"))?;
-    let mut owned = OwnedBackend { child };
-    let started = Instant::now();
-
-    loop {
-        if status_ok(ep) {
-            eprintln!("本机后端已就绪：{}:{}", ep.host, ep.port);
-            return Ok(Some(owned));
+        if let Some(other) = backend_root(&cand) {
+            if same_root(&other, &root) {
+                eprintln!(
+                    "本机后端已就绪：{}:{}（复用，根目录 {}）",
+                    cand.host, port, other
+                );
+                ep.port = port;
+                return Ok(None);
+            }
+            eprintln!(
+                "{}:{} 上的后端属于另一个安装（{}），不共用，换端口",
+                cand.host, port, other
+            );
+            continue;
         }
-        if let Ok(Some(code)) = owned.child.try_wait() {
-            // 可能是另一个播放器/Electron 同时拉起了后端，当前进程因端口
-            // 占用退出；只要健康检查已通过，就复用那个实例。
-            // 但占着端口的那个实例可能也正在启动（8765 上真见过 bind 10048
-            // 后健康检查还没通），所以多等几秒再判死，别吓得用户以为坏了。
+        if !port_free(&cand) {
+            // 端口被占但拿不到身份：可能是老版本后端还在跑，也可能正在启动。
+            // 等一会确认它是不是我们这份，否则换下一个端口。
             let wait = Instant::now();
             while wait.elapsed() < Duration::from_secs(4) {
-                if status_ok(ep) {
-                    return Ok(None);
+                if let Some(other) = backend_root(&cand) {
+                    if same_root(&other, &root) {
+                        eprintln!(
+                            "本机后端已就绪：{}:{}（复用，根目录 {}）",
+                            cand.host, port, other
+                        );
+                        ep.port = port;
+                        return Ok(None);
+                    }
+                    break;
                 }
                 thread::sleep(POLL_INTERVAL);
             }
-            return Err(format!(
-                "本机后端启动后退出（{code}），请查看 logs/player-backend.log"
-            ));
+            eprintln!(
+                "{}:{} 被占用且不是这份安装的后端（老版本？），换端口",
+                cand.host, port
+            );
+            continue;
         }
-        if started.elapsed() >= START_TIMEOUT {
-            return Err(format!(
-                "等待本机后端就绪超过 {} 秒，请查看 logs/player-backend.log",
-                START_TIMEOUT.as_secs()
-            ));
+
+        match spawn_on(&cand, &root, &python)? {
+            Spawned::Ready(owned) => {
+                ep.port = port;
+                return Ok(Some(owned));
+            }
+            Spawned::Exited(msg) => {
+                // 端口可能被一个**正在启动**的实例占着：先给它几秒，确认是不是
+                // 我们这份再决定换端口，免得同一份安装白起两个后端。
+                let wait = Instant::now();
+                while wait.elapsed() < Duration::from_secs(4) {
+                    if let Some(other) = backend_root(&cand) {
+                        if same_root(&other, &root) {
+                            eprintln!(
+                                "本机后端已就绪：{}:{}（复用，根目录 {}）",
+                                cand.host, port, other
+                            );
+                            ep.port = port;
+                            return Ok(None);
+                        }
+                        break;
+                    }
+                    thread::sleep(POLL_INTERVAL);
+                }
+                last = msg;
+            }
         }
-        thread::sleep(POLL_INTERVAL);
     }
+
+    Err(if last.is_empty() {
+        format!(
+            "端口 {}–{} 都被占用，且都不是这份安装的后端；请关掉多余的播放器再试",
+            ep.port,
+            ep.port.saturating_add(PORT_TRIES - 1)
+        )
+    } else {
+        last
+    })
 }
 
 #[cfg(test)]

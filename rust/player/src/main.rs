@@ -54,10 +54,12 @@ mod live_status;
 mod model_win;
 mod models;
 mod mpv;
+mod music;
 mod ocr;
 mod playlist;
 mod positions;
 mod prefs;
+mod score;
 mod settings_float;
 #[cfg(windows)]
 mod speed_menu;
@@ -74,6 +76,8 @@ mod waveform;
 mod video_menu;
 #[cfg(windows)]
 mod win_util;
+#[cfg(windows)]
+mod winjob;
 mod workbench;
 mod yao_apps;
 
@@ -91,7 +95,7 @@ use host::{HostRect, VideoHost};
 use positions::Positions;
 use prefs::Prefs;
 use subs::Subtitles;
-use ui_types::{Caption, SettingsPage, SubtitleEditMode, UiAction, UiState, VideoImage};
+use ui_types::{Caption, MusicRepeat, SettingsPage, SubtitleEditMode, UiAction, UiState, VideoImage};
 use video::VideoSurface;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -593,6 +597,8 @@ enum ModelsResult {
     Library(Result<models::Library, String>),
     /// 一次「开始下载」请求的受理结果
     Downloaded(Result<(), String>),
+    /// 一次「删除权重」的结果：成功时带一句「删了几份、腾了多少」
+    Deleted(Result<String, String>),
     /// 模型页「重新检测」：只回一档新算出来的硬件结论
     Hardware(Result<models::Plan, String>),
 }
@@ -600,8 +606,13 @@ enum ModelsResult {
 /// 直播地址解析结果（后台线程送回主线程）
 enum LiveResult {
     Resolved(Result<live::Resolved, String>),
+    /// 电视 / 广播的频道表：(1 电视 / 2 广播, 分组, 名称, 地址)
+    Presets(Vec<(u8, String, String, String)>),
+    /// 一场直播的实时拉流速度（字节/秒）
+    Speed(f64),
+    /// 广播的实时响度（0~1，后端用 ffmpeg 解音频算的 RMS）+ 最新一段真实波形
+    Level(f32, Vec<f32>),
 }
-
 /// 直播列表的后台任务结果：一轮开播探测 / 一次录制请求
 ///
 /// 两条共用一个通道：它们本来就都是「直播列表的事」，也都是后台线程写、
@@ -611,6 +622,23 @@ enum LiveScan {
     Statuses(Result<(Vec<live_status::Status>, Vec<live_status::RecJob>), String>),
     /// 一次录制请求：地址、是不是 start、结果
     Rec(Result<live_status::RecJob, String>, bool),
+}
+
+/// 曲库轮询的后台结果。HTTP 一律在后台线程跑：这台机器上「连一个关着的
+/// 本地端口」要等好几秒超时，放在界面线程里每轮询一次就卡一次。
+enum MusicPoll {
+    /// 曲库整份状态
+    State(music::State),
+    /// 某首的进度：(id, 状态, 已生成秒数, 阶段文案)
+    Progress(String, String, f64, String),
+    /// 成品已经取回本地，附带刷新后的曲库
+    Saved(music::State),
+    /// 选中那首的封面 PNG
+    Cover(String, Vec<u8>),
+    /// 起 / 停服务的结果：(是不是 start, 结果)
+    Service(bool, Result<(), String>),
+    /// 这一轮请求结束（主线程据此解锁下一次轮询）
+    Done,
 }
 
 /// 开播检测的间隔。30 秒是折中：再密会把抖音页面刷太狠，再疏「开播了没」会明显滞后。
@@ -820,7 +848,8 @@ fn same_path(a: &Path, b: &Path) -> bool {
 
 /// 画面文字在 mpv OSD 里的固定图层 id（只我们一家用这个 id）
 const OCR_OSD_ID: i64 = 1;
-
+/// 模型设置里 ACE Music 那一行的 key（它不是识别/翻译权重，点了进音乐视图）
+const MUSIC_KEY: &str = "ace-music-flash";
 /// ASS 正文里会破坏语法的字符：大括号是描点、换行会断事件，一律换成空格
 fn ass_escape(text: &str) -> String {
     text.replace(['{', '}', '\r', '\n'], " ")
@@ -1088,6 +1117,8 @@ struct PlayerApp {
     /// 刚下完的权重点行选中时清单还是旧快照，扫不到它：记下点的是哪个模型，
     /// 清单刷回来再替他点一次
     pending_pick: Option<String>,
+    /// 点了「删除」还没确认的模型（模型名 + 点击时刻）：4 秒内再点同一行才真删
+    pending_model_delete: Option<(String, Instant)>,
     /// 下次允许再拉模型库的时刻（下载中就是轮询节拍，失败就退避）
     lib_poll_at: Instant,
     /// 上次尝试拉权重清单的时间（启动时后端可能还没起，失败隔 5 秒再试）
@@ -1098,6 +1129,44 @@ struct PlayerApp {
     plan_checking: bool,
     /// 上次提示过的「自动回落 CPU」说明：变了才再弹一次
     plan_fallback: String,
+    // ---- ACE Music：音乐生成 ----
+    /// 旁挂引擎 + 曲库（后端 `/api/music/state` 的解析结果）
+    music: music::State,
+    /// 生成表单：描述 / 歌词 / 时长 / 种子 / 先写谱，跨帧留住
+    music_form: music::Form,
+    /// 曲库搜索框里的字
+    music_search: String,
+    /// 改名的输入缓冲
+    music_rename: String,
+    /// 改名输入框开着
+    music_rename_on: bool,
+    /// 选中那首的封面：(歌曲 id, 纹理)，id 变了才重新去后端取
+    music_cover: Option<(String, egui::TextureHandle)>,
+    /// 刚从后端拿回来的封面 PNG，等下一帧有 egui 上下文时再传成纹理
+    music_cover_png: Option<(String, Vec<u8>)>,
+    /// 主画面是不是音乐生成视图（视频子窗口要让位）
+    music_view: bool,
+    /// 生成视图里看的是哪首（存 id，曲库刷新换序也不会错位）
+    music_sel: Option<String>,
+    /// 当前这首的进度：(id, 已生成秒数, 阶段文案)
+    music_progress: Option<(String, f64, String)>,
+    /// 提交 / 取音频在跑（按钮先灰）
+    music_busy: bool,
+    /// 打开了的乐谱：(歌 id, ABC 文本)；歌不对或没打开是 None
+    music_score: Option<(String, String)>,
+    /// 乐谱视图看的是 ABC 源码（true）还是画好的谱面（false）
+    music_score_tab: bool,
+    /// 谱面用白纸（true）还是跟深色主题（false）
+    music_score_paper: bool,
+    /// 一首放完怎么接：顺序 / 单曲循环 / 列表循环
+    music_repeat: MusicRepeat,
+    /// 下次轮到拉曲库 / 进度的时刻
+    music_poll_at: Instant,
+    /// 曲库轮询后台线程：结果从这里回来，界面线程不去等 HTTP
+    music_rx: std::sync::mpsc::Receiver<MusicPoll>,
+    music_tx: std::sync::mpsc::Sender<MusicPoll>,
+    /// 一轮曲库请求还在飞（防止每帧起线程）
+    music_in_flight: bool,
     /// 媒体已经加载完成（sub-add 必须等这个）
     media_loaded: bool,
     /// 正在看的抖音直播（None = 普通媒体）
@@ -1108,8 +1177,31 @@ struct PlayerApp {
     live_open: bool,
     /// 最近一次提交的地址（开始观看成功后用它进直播列表）
     live_input: String,
+    /// 电视 / 广播的频道表，给「添加直播」弹窗里的两摊用：(1 电视 / 2 广播, 名称, 地址)
+    /// 直播 / 电视 / 广播三个页签里停在哪一个：0 直播 / 1 电视 / 2 广播
+    live_tab: u8,
+    /// 电视 / 广播频道表：(1 电视 / 2 广播, 分组, 名称, 地址)
+    live_channels: Vec<(u8, String, String, String)>,
+    /// 电视/广播直链没有平台标题：解析回来后用这个补上
+    live_want_title: Option<String>,
+    /// 这次开播只「看」不进列表（电视 / 广播页签里点的频道）
+    live_keep: bool,
+    /// 现在听的是广播（音频频道）：画面区要换成收音机/频谱那块
+    live_radio: bool,
     /// 正在等后端解析（后台请求中）
     live_busy: bool,
+    /// 这一场直播当前的拉流速度（字节/秒），底栏左下角那行小字用
+    live_bps: f64,
+    /// 广播的实时响度（0~1）：频谱条按它长，不是拿时间凑的假动画
+    live_level: f32,
+    /// 最新一段真实波形（后端按 0.125 秒切出来的 64 列包络）
+    live_wave: Vec<f32>,
+    /// 下一次问响度的时间点（12 Hz）
+    live_level_due: std::time::Instant,
+    /// 上一问还没回来：别一帧起一个线程
+    live_level_in_flight: bool,
+    /// 下一次问速度的时间点（1 秒一次）
+    live_speed_due: std::time::Instant,
     /// 弹窗标题右侧的提示：进度或失败原因
     live_msg: String,
     /// 「添加直播」弹窗（原生浮窗，见 live_add.rs）
@@ -3010,6 +3102,230 @@ impl PlayerApp {
         self.control = Some(ch);
     }
 
+    /// 把音乐曲库里的一首交给播放器本体播（mp3 走音频舞台）。
+    ///
+    /// 同一首再点一下就是播/暂停——按钮上写的“播放/暂停”要照这个来。
+    fn play_music_file(&mut self, path: &str) {
+        let p = PathBuf::from(path);
+        if !p.is_file() {
+            self.toast("音频文件不在了，双击列表里的歌重新取一次");
+            return;
+        }
+        if same_media_path(&self.media, &p) {
+            if let Some(pl) = self.player.as_mut() {
+                let _ = pl.set_pause(!pl.is_paused());
+            }
+            return;
+        }
+        let switch = PendingSwitch::Media {
+            media: p.clone(),
+            subtitle: None,
+            playlist_item: None,
+        };
+        match self.prepare_switch(switch) {
+            Ok(true) => {
+                if let Err(e) = self.open_media_now(p, None) {
+                    self.toast(format!("播放失败：{e}"));
+                }
+                // 直接打开的音频不在队列里，列表不该高亮任何一项
+                self.playlist.clear_current();
+            }
+            Ok(false) => {}
+            Err(e) => self.toast(e),
+        }
+    }
+
+    /// 正在播的这首在曲库里的下标；播的是视频/别的文件时是 None。
+    fn current_music_index(&self) -> Option<usize> {
+        let id = self.music_sel.as_deref()?;
+        self.music.songs.iter().position(|s| {
+            s.id == id && !s.file.is_empty() && same_media_path(&self.media, Path::new(&s.file))
+        })
+    }
+
+    /// 一首放完：顺序接下一首（到底就停），列表循环接回第一首。
+    /// 本地还没 mp3 的歌直接跳过——别为了接一首歌去拉一次成品。
+    fn advance_music(&mut self, from: usize, wrap: bool) {
+        let n = self.music.songs.len();
+        if n == 0 {
+            return;
+        }
+        for k in 1..=n {
+            let j = if wrap {
+                (from + k) % n
+            } else {
+                if from + k >= n {
+                    continue;
+                }
+                from + k
+            };
+            let (file, id) = {
+                let s = &self.music.songs[j];
+                (s.file.clone(), s.id.clone())
+            };
+            if file.is_empty() {
+                continue;
+            }
+            self.music_sel = Some(id);
+            self.music_progress = None;
+            self.music_poll_at = Instant::now();
+            if j == from {
+                // 列表循环但曲库只有这一首：原地从头再来
+                if let Some(p) = self.player.as_mut() {
+                    let _ = p.seek(0.0);
+                    let _ = p.set_pause(false);
+                }
+            } else {
+                self.play_music_file(&file);
+            }
+            return;
+        }
+    }
+
+    /// 进音乐生成视图时把正在放的视频/音频停下：画面已经让给生成界面了，
+    /// 只剩声音在响会让人以为程序没反应。位置保留，切回去接着放。
+    ///
+    /// 例外：正在放的就是曲库里的歌。那个声音本来就是音乐页要的，
+    /// 在这儿停掉就成了「点一下音乐页就断歌」。
+    fn pause_for_music(&mut self) {
+        if self.current_music_index().is_some() {
+            return;
+        }
+        if let Some(p) = self.player.as_mut() {
+            if !p.is_paused() {
+                let _ = p.set_pause(true);
+            }
+        }
+    }
+
+    /// 曲库与进度轮询：音乐视图开着或停在「音乐」页签时每 1.5 秒一次。
+    /// 只查一首的进度（生成视图里选中的那个）；生成完成后自动把 mp3 取回来，
+    /// 列表里马上就能听，不用再去点一次「取回音频」。
+    fn tick_music(&mut self) {
+        // 先收上一轮的结果（后台线程已经把 HTTP 做完了）
+        self.poll_music();
+        // 模型设置开着也要刷：那一组里有一行是 ACE Music 的安装状态
+        #[cfg(windows)]
+        let model_open = self.model_win.is_some();
+        #[cfg(not(windows))]
+        let model_open = false;
+        let want = self.music_view || self.playlist_tab == 2 || model_open;
+        if !want || self.music_in_flight || Instant::now() < self.music_poll_at {
+            return;
+        }
+        self.music_poll_at = Instant::now() + Duration::from_millis(1500);
+        self.music_in_flight = true;
+        let ep = self.backend.clone();
+        let tx = self.music_tx.clone();
+        let sel = self.music_sel.clone();
+        // 封面：选中那首换了才去取一次（本地接口，PNG 几 KB）
+        let cached = self.music_cover.as_ref().map(|(i, _)| i.clone());
+        let pending = self.music_cover_png.as_ref().map(|(i, _)| i.clone());
+        let need_cover = sel
+            .as_ref()
+            .map(|id| Some(id) != cached.as_ref() && Some(id) != pending.as_ref())
+            .unwrap_or(false);
+        if need_cover {
+            self.music_cover = None;
+            self.music_cover_png = None;
+        }
+        let needs_save = sel
+            .as_ref()
+            .map(|id| {
+                self.music
+                    .songs
+                    .iter()
+                    .any(|s| &s.id == id && s.file.is_empty() && s.status == "complete")
+            })
+            .unwrap_or(false);
+        std::thread::spawn(move || {
+            if let Ok(st) = music::State::load(&ep) {
+                let _ = tx.send(MusicPoll::State(st));
+            }
+            let Some(id) = sel else {
+                let _ = tx.send(MusicPoll::Done);
+                return;
+            };
+            if need_cover {
+                if let Ok(bytes) = music::cover(&ep, &id) {
+                    let _ = tx.send(MusicPoll::Cover(id.clone(), bytes));
+                }
+            }
+            if let Ok((status, secs, stage)) = music::progress(&ep, &id) {
+                let _ = tx.send(MusicPoll::Progress(id.clone(), status.clone(), secs, stage));
+                if status == "complete" && needs_save {
+                    // 成品还没取回本地：这一步要转码，慢，绝不能放在界面线程
+                    if let Ok(_file) = music::save(&ep, &id) {
+                        if let Ok(st) = music::State::load(&ep) {
+                            let _ = tx.send(MusicPoll::Saved(st));
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(MusicPoll::Done);
+        });
+    }
+
+    /// 收曲库轮询结果，更新界面状态。不碰网络。
+    fn poll_music(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        loop {
+            match self.music_rx.try_recv() {
+                Ok(MusicPoll::State(st)) => {
+                    self.music = st;
+                }
+                Ok(MusicPoll::Progress(id, status, secs, stage)) => {
+                    self.music_progress = Some((id.clone(), secs, stage.clone()));
+                    if status == "failed" {
+                        self.toast(if stage.is_empty() {
+                            "生成失败".to_string()
+                        } else {
+                            format!("生成失败：{stage}")
+                        });
+                    }
+                }
+                Ok(MusicPoll::Saved(st)) => {
+                    self.music = st;
+                    self.toast("生成完成，音频已取回");
+                }
+                Ok(MusicPoll::Cover(id, bytes)) => {
+                    if self.music_sel.as_deref() == Some(id.as_str()) {
+                        self.music_cover_png = Some((id, bytes));
+                    }
+                }
+                Ok(MusicPoll::Service(start, out)) => {
+                    self.music_poll_at = Instant::now();
+                    match out {
+                        Ok(()) => self.toast(if start {
+                            "正在启动 ACE Music…（加载 6.3 GB 权重）"
+                        } else {
+                            "已停止 ACE Music 服务"
+                        }),
+                        Err(e) => self.toast(format!("ACE Music：{e}")),
+                    }
+                }
+                Ok(MusicPoll::Done) => {
+                    self.music_in_flight = false;
+                    break;
+                }
+                Err(TryRecvError::Empty) => {
+                    // 一轮还没跑完：下一帧接着收
+                    if self.music_in_flight
+                        && self.music_poll_at.elapsed() > Duration::from_secs(20)
+                    {
+                        // 兜底：线程意外死了别让轮询永远停着
+                        self.music_in_flight = false;
+                    }
+                    break;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.music_in_flight = false;
+                    break;
+                }
+            }
+        }
+    }
+
     /// 切到播放列表里的第 i 项。
     /// 返回 false 表示索引无效、引擎打开失败，或旧工作台字幕保存失败。
     fn play_index(&mut self, i: usize) -> bool {
@@ -3382,6 +3698,16 @@ impl PlayerApp {
                     self.toast(format!("开始下载失败：{e}"));
                     self.fetch_model_lib();
                 }
+                ModelsResult::Deleted(Ok(msg)) => {
+                    self.toast(msg);
+                    // 磁盘变了：库清单和可用权重都得重扫，否则行还挂在「已就绪」
+                    self.fetch_model_lib();
+                    self.fetch_models();
+                }
+                ModelsResult::Deleted(Err(e)) => {
+                    self.toast(format!("删除失败：{e}"));
+                    self.fetch_model_lib();
+                }
                 ModelsResult::Hardware(Ok(plan)) => {
                     self.plan_checking = false;
                     let label = plan.label.clone();
@@ -3432,6 +3758,116 @@ impl PlayerApp {
             let _ = tx.send(ModelsResult::Downloaded(result));
         });
         self.lib_poll_at = Instant::now() + Duration::from_millis(700);
+    }
+
+    /// 模型设置里点「删除」：第一下只把按钮变成「确认删除」，4 秒内再点一下才真删。
+    ///
+    /// 权重删了就没了（只能重下），但这张卡片是原生浮窗、没有现成的模态框，
+    /// 所以用两段式按钮代替确认对话框：不想删就不点第二下。
+    fn request_model_delete(&mut self, model: String) {
+        let now = Instant::now();
+        let confirmed = matches!(
+            &self.pending_model_delete,
+            Some((k, at)) if *k == model && now.duration_since(*at) < Duration::from_secs(4)
+        );
+        if !confirmed {
+            self.pending_model_delete = Some((model, now));
+            self.toast("再点一次「确认删除」才会删掉这份权重");
+            return;
+        }
+        self.pending_model_delete = None;
+        let ep = self.backend.clone();
+        let tx = self.models_tx.clone();
+        std::thread::spawn(move || {
+            let result = models::Library::delete(&ep, &model);
+            let _ = tx.send(ModelsResult::Deleted(result));
+        });
+    }
+
+    /// 模型设置里点音乐权重的名字：没下载就去下，下好了就切成它。
+    fn pick_music_lib(&mut self, model: String) {
+        let Some(item) = self
+            .model_lib
+            .as_ref()
+            .and_then(|l| l.models.iter().find(|m| m.model == model).cloned())
+        else {
+            self.toast("找不到这份音乐权重".to_string());
+            return;
+        };
+        if !item.exists {
+            if item.can_download() {
+                self.download_model(model);
+            } else {
+                self.toast(item.status());
+            }
+            return;
+        }
+        if item.file == self.music.active {
+            self.toast(format!("已经在用 {}", item.file));
+            return;
+        }
+        self.change_music_weight(item.file);
+    }
+
+    /// 切 ACE Music 的量化包：只管写偏好，服务要重开才会加载新权重。
+    fn change_music_weight(&mut self, file: String) {
+        match music::set_weight(&self.backend, &file) {
+            Ok(msg) => {
+                self.toast(msg);
+                self.music = music::State::default();
+                self.music_poll_at = Instant::now();
+            }
+            Err(e) => self.toast(format!("切换权重失败：{e}")),
+        }
+    }
+
+    /// 删单份量化包：两步确认，和整目录删除一致。
+    fn request_music_file_delete(&mut self, file: String) {
+        let key = format!("music:{file}");
+        let now = Instant::now();
+        let confirmed = matches!(
+            &self.pending_model_delete,
+            Some((k, at)) if *k == key && now.duration_since(*at) < Duration::from_secs(4)
+        );
+        if !confirmed {
+            self.pending_model_delete = Some((key, now));
+            self.toast(format!("再点一次「确认删除」才会删掉 {file}"));
+            return;
+        }
+        self.pending_model_delete = None;
+        let ep = self.backend.clone();
+        let tx = self.models_tx.clone();
+        std::thread::spawn(move || {
+            let result = music::remove_weight_file(&ep, &file);
+            let _ = tx.send(ModelsResult::Deleted(result));
+        });
+    }
+
+    /// ACE Music 的权重删除：同样两步，但它删的是整个权重目录，
+    /// 走 `/api/music/weights/delete`（服务在跑时后端会拒绝）。
+    fn request_music_weights_delete(&mut self) {
+        let now = Instant::now();
+        let confirmed = matches!(
+            &self.pending_model_delete,
+            Some((k, at)) if k == MUSIC_KEY && now.duration_since(*at) < Duration::from_secs(4)
+        );
+        if !confirmed {
+            self.pending_model_delete = Some((MUSIC_KEY.to_string(), now));
+            let size = self.music.size_text();
+            self.toast(if size.is_empty() {
+                "再点一次「确认删除」才会删掉 ACE Music 的权重".to_string()
+            } else {
+                format!("再点一次「确认删除」才会删掉这 {size} 权重")
+            });
+            return;
+        }
+        self.pending_model_delete = None;
+        let ep = self.backend.clone();
+        let tx = self.models_tx.clone();
+        std::thread::spawn(move || {
+            let result = music::remove_weights(&ep);
+            let _ = tx.send(ModelsResult::Deleted(result));
+        });
     }
 
     /// 模型页开着才轮询：下载中就踩着节拍问进度，没开就一声不吭。
@@ -3611,6 +4047,10 @@ impl PlayerApp {
     fn live_tick(&mut self) {
         self.poll_live_scan();
         let now = Instant::now();
+        // 直播开着的时候顺手量一下拉流速度（每秒一次，串行、不排队）
+        self.live_speed_tick(now);
+        // 广播还开着的话再量响度（12 Hz，频谱条拿它当幅度）
+        self.live_level_tick(now);
         // 兜底：探测线程要是意外死了（panic），别让列表永远停在「检测中」
         if self.live_scan_in_flight
             && now.duration_since(self.live_scan_since) > std::time::Duration::from_secs(90)
@@ -3637,6 +4077,121 @@ impl PlayerApp {
                 g.ctx
                     .request_repaint_after(self.live_scan_due.saturating_duration_since(now));
             }
+        }
+    }
+
+    /// 每秒问一次「这场直播现在拉流多快」，给底栏左下角那行小字用。
+    ///
+    /// 数字来自后端 `/api/live/speed/<room>`：它统计本机中转从 CDN 真正搬回来
+    /// 的字节（4 秒滑动窗口）。播放器这边不自己算——mpv 的缓存字节字段在
+    /// 这个绑定里拿不到，而中转的吞吐就是这条流的实际下载速率。
+    /// 广播响度表：每 80 ms 问一次后端「现在多大声」，频谱条按它长。
+    ///
+    /// 只在广播在播的时候问——后端那边第一次被问才拉 ffmpeg，
+    /// 没人问 20 秒自己收，所以停播不用专门去杀。
+    fn live_level_tick(&mut self, now: Instant) {
+        if !(self.live_radio && self.live.is_some()) {
+            self.live_level = 0.0;
+            self.live_level_in_flight = false;
+            return;
+        }
+        // 暂停了就定住：后端还在按原速喂数据，不该让画面继续动
+        if self.player.as_ref().map(|p| p.is_paused()).unwrap_or(false) {
+            if let Some(g) = self.gui.as_ref() {
+                g.ctx
+                    .request_repaint_after(std::time::Duration::from_millis(250));
+            }
+            return;
+        }
+        let Some(live) = self.live.as_ref() else {
+            return;
+        };
+        let room = live.play.rsplit('/').next().unwrap_or("").to_string();
+        if room.is_empty() {
+            return;
+        }
+        // 上一个请求卡住了就当它丢了，别把这一栏彻底停掉
+        if self.live_level_in_flight && now >= self.live_level_due {
+            self.live_level_in_flight = false;
+        }
+        if now < self.live_level_due {
+            if let Some(g) = self.gui.as_ref() {
+                g.ctx
+                    .request_repaint_after(self.live_level_due.saturating_duration_since(now));
+            }
+            return;
+        }
+        if self.live_level_in_flight {
+            return;
+        }
+        self.live_level_due = now + std::time::Duration::from_millis(80);
+        self.live_level_in_flight = true;
+        let ep = self.backend.clone();
+        let tx = self.live_tx.clone();
+        std::thread::spawn(move || {
+            let path = format!("/api/live/level/{room}");
+            let Ok(resp) = http::get(&ep, &path, None, std::time::Duration::from_millis(600))
+            else {
+                let _ = tx.send(LiveResult::Level(-1.0, Vec::new()));
+                return;
+            };
+            let Some(v) = json::Value::parse(&resp.text()) else {
+                let _ = tx.send(LiveResult::Level(-1.0, Vec::new()));
+                return;
+            };
+            let level = v.get("level").and_then(json::Value::as_f64).unwrap_or(0.0) as f32;
+            let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
+            let wave = v
+                .get("wave")
+                .and_then(|x| x.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|s| s.as_f64())
+                        .map(|s| s as f32)
+                        .collect::<Vec<f32>>()
+                })
+                .unwrap_or_default();
+            let _ = tx.send(LiveResult::Level(if ok { level } else { -1.0 }, wave));
+        });
+    }
+
+    fn live_speed_tick(&mut self, now: Instant) {
+        let Some(live) = self.live.as_ref() else {
+            self.live_bps = 0.0;
+            return;
+        };
+        // 会话 token 就是中转地址 /api/live/stream/<room> 的尾巴
+        let room = live.play.rsplit('/').next().unwrap_or("").to_string();
+        if room.is_empty() {
+            return;
+        }
+        if now < self.live_speed_due {
+            if let Some(g) = self.gui.as_ref() {
+                g.ctx.request_repaint_after(self.live_speed_due.saturating_duration_since(now));
+            }
+            return;
+        }
+        self.live_speed_due = now + std::time::Duration::from_secs(1);
+        let ep = self.backend.clone();
+        let tx = self.live_tx.clone();
+        std::thread::spawn(move || {
+            let path = format!("/api/live/speed/{room}");
+            let Ok(resp) = http::get(&ep, &path, None, std::time::Duration::from_secs(5)) else {
+                return;
+            };
+            if !resp.is_ok() {
+                return;
+            }
+            let Some(v) = json::Value::parse(&resp.text()) else {
+                return;
+            };
+            if let Some(bps) = v.get("bps").and_then(json::Value::as_f64) {
+                let _ = tx.send(LiveResult::Speed(bps));
+            }
+        });
+        // 没别的输入事件时 egui 会睡过去，按 1.1 秒叫醒它继续量
+        if let Some(g) = self.gui.as_ref() {
+            g.ctx.request_repaint_after(std::time::Duration::from_millis(1100));
         }
     }
 
@@ -3672,12 +4227,17 @@ impl PlayerApp {
         self.playlist_menu_target = None;
         self.live_menu_target = Some(index);
         if let Some(menu) = self.timeline_menu.as_ref() {
-            // 菜单只留「进录制」和「删除」：录制格式、保存目录、以及这一场的
-            // 「开播时自动录制」都在录制面板里，右键菜单保持两项很好点。
+            // 菜单只管「这一场」的入口：录制设置（自动录制开关、格式、目录、
+            // 开始/停止）、录制信息（在不在录、文件在哪、多大）、
+            // 打开录制目录、复制地址，以及删除。顺序固定，`tick_timeline_menu`
+            // 按下标分发。
             menu.open(
                 at_screen,
                 vec![
-                    ("录制…".to_string(), true),
+                    ("打开录制目录".to_string(), true),
+                    ("录制设置".to_string(), true),
+                    ("录制信息".to_string(), true),
+                    ("复制直播地址".to_string(), true),
                     ("删除这个直播".to_string(), true),
                 ],
             );
@@ -3766,6 +4326,10 @@ impl PlayerApp {
         self.live_msg.clear();
         self.live_busy = false;
         self.close_live_rec();
+        // 电视 / 广播的频道表顺手先拉一次，切到那两个页签就不用等
+        if self.live_channels.is_empty() {
+            self.fetch_live_channels();
+        }
     }
 
     /// 提交解析：请求走后台线程，解析期间画面照常播
@@ -3790,16 +4354,110 @@ impl PlayerApp {
     }
 
     fn poll_live_results(&mut self) {
-        while let Ok(LiveResult::Resolved(out)) = self.live_rx.try_recv() {
-            self.live_busy = false;
-            match out {
-                Ok(r) => self.start_live(r),
-                Err(e) => {
-                    // 弹窗留着，让人改一位再试，别逼着重打整条
-                    self.live_msg = e;
+        while let Ok(ev) = self.live_rx.try_recv() {
+            match ev {
+                LiveResult::Presets(items) => {
+                    if items.is_empty() {
+                        self.toast("频道列表没取到，检查后端是否在跑");
+                    }
+                    self.live_channels = items;
+                }
+                LiveResult::Speed(bps) => {
+                    // 只有还在直播时才采纳：刚停播那一秒飞回来的旧数字不该再显示
+                    if self.live.is_some() {
+                        self.live_bps = bps.max(0.0);
+                    }
+                }
+                LiveResult::Level(level, wave) => {
+                    self.live_level_in_flight = false;
+                    // -1 = 这一问失败了：保持原样，别让频谱条突然塌下去
+                    if level < 0.0 || !self.live_radio || self.live.is_none() {
+                        continue;
+                    }
+                    // 暂停时定住画面：暂停那一秒飞回来的旧数据也不要它
+                    if self.player.as_ref().map(|p| p.is_paused()).unwrap_or(false) {
+                        continue;
+                    }
+                    // 起音快、落音慢：和真电平表一个手感
+                    let cur = self.live_level;
+                    self.live_level = if level > cur {
+                        cur + (level - cur) * 0.55
+                    } else {
+                        cur + (level - cur) * 0.22
+                    };
+                    // 波形是后端的真实包络，直接换掉——画面里不做任何自己的动画
+                    if !wave.is_empty() {
+                        self.live_wave = wave;
+                    }
+                }
+                LiveResult::Resolved(out) => {                    self.live_busy = false;
+                    match out {
+                        Ok(mut r) => {
+                            // 电视/广播：后端只知道地址，标题用界面带过来的频道名
+                            if r.title.trim().is_empty() {
+                                if let Some(t) = self.live_want_title.take() {
+                                    r.title = t;
+                                }
+                            } else {
+                                self.live_want_title = None;
+                            }
+                            self.start_live(r)
+                        }
+                        Err(e) => {
+                            self.live_want_title = None;
+                            // 弹窗留着，让人改一位再试，别逼着重打整条
+                            self.live_msg = e;
+                        }
+                    }
                 }
             }
         }
+    }
+
+    /// 电视 / 广播的频道清单：后端给两段 M3U（各两行一组：#EXTINF, 地址），
+    /// 拉回来攒成页签里用的 `(kind, 分组, 名称, 地址)`。
+    fn fetch_live_channels(&mut self) {
+        let ep = self.backend.clone();
+        let tx = self.live_tx.clone();
+        std::thread::spawn(move || {
+            let mut out: Vec<(u8, String, String, String)> = Vec::new();
+            for (kind, name) in [(1u8, "tv"), (2u8, "radio")] {
+                let path = format!("/api/live/presets?kind={name}");
+                let Ok(resp) = http::get(&ep, &path, None, std::time::Duration::from_secs(10))
+                else {
+                    continue;
+                };
+                if !resp.is_ok() {
+                    continue;
+                }
+                // #EXTINF 一行里同时带 group="…" 和末尾的名字，地址在下一行
+                let mut meta: Option<(String, String)> = None;
+                for raw in resp.text().lines() {
+                    let line = raw.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if let Some(rest) = line.strip_prefix("#EXTINF:") {
+                        let title = rest
+                            .split_once(',')
+                            .map(|(_, n)| n.trim().to_string())
+                            .unwrap_or_default();
+                        let group = rest
+                            .split_once("group=\"")
+                            .and_then(|(_, t)| t.split_once('"').map(|(g, _)| g.to_string()))
+                            .unwrap_or_default();
+                        meta = Some((group, title));
+                    } else if line.starts_with('#') {
+                        continue;
+                    } else if let Some((group, title)) = meta.take() {
+                        if !title.is_empty() {
+                            out.push((kind, group, title, line.to_string()));
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(LiveResult::Presets(out));
+        });
     }
 
     /// 每帧把「开没开 / 解析中 / 失败原因」推给弹窗。
@@ -3913,6 +4571,117 @@ impl PlayerApp {
 
     #[cfg(not(windows))]
     fn open_live_rec_panel(&mut self, _index: usize) {}
+
+    /// 录制落到哪个目录：跟设置里的「录制路径」走，留空用默认目录
+    /// （和后端、录制面板显示的是同一份）。
+    fn live_record_dir(&self) -> PathBuf {
+        let set = self.prefs.get_or("live_dir", "").trim().to_string();
+        if set.is_empty() {
+            crate::appenv::default_record_dir()
+        } else {
+            PathBuf::from(set)
+        }
+    }
+
+    /// 直播右键「打开录制目录」。
+    #[cfg(windows)]
+    fn open_live_record_dir(&mut self) {
+        let dir = self.live_record_dir();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.toast(format!("打不开录制目录：{e}"));
+            return;
+        }
+        if let Err(e) = std::process::Command::new("explorer.exe").arg(&dir).spawn() {
+            self.toast(format!("打不开录制目录：{e}"));
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn open_live_record_dir(&mut self) {}
+
+    /// 直播右键「录制信息」：这一场在不在录、文件落在哪、多大、录了多久。
+    ///
+    /// 数据来自后台在轮询的 `/api/live/records`（`live_recs`），不额外发请求；
+    /// 用原生提示框，和录制面板、菜单不抢焦点。
+    #[cfg(windows)]
+    fn show_live_record_info(&mut self, index: usize) {
+        let Some(e) = self.live_list.entries.get(index) else {
+            return;
+        };
+        let job = self.live_recs.iter().find(|j| j.url == e.url);
+        let fmt = self.prefs.get_or("live_fmt", "flv").to_uppercase();
+        let mut lines: Vec<String> = Vec::new();
+        lines.push(format!(
+            "主播：{}",
+            if e.name.trim().is_empty() {
+                "（未命名）"
+            } else {
+                e.name.trim()
+            }
+        ));
+        lines.push(format!("地址：{}", e.url));
+        lines.push(format!("格式：{fmt}"));
+        lines.push(format!("目录：{}", self.live_record_dir().display()));
+        match job {
+            None => lines.push("状态：这一场还没有录制记录".to_string()),
+            Some(j) => {
+                let state = if j.recording {
+                    "录制中"
+                } else if j.finalizing {
+                    "正在转封装"
+                } else {
+                    "已停止"
+                };
+                lines.push(format!("状态：{state}"));
+                lines.push(format!(
+                    "文件：{}",
+                    if j.path.trim().is_empty() {
+                        "（还没生成）".to_string()
+                    } else {
+                        j.path.clone()
+                    }
+                ));
+                if j.bytes > 0 {
+                    lines.push(format!("大小：{}", human_size(j.bytes)));
+                }
+                if j.recording && j.started > 0.0 {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(0.0);
+                    let secs = (now - j.started).max(0.0) as u64;
+                    lines.push(format!(
+                        "已录：{:02}:{:02}:{:02}",
+                        secs / 3600,
+                        (secs % 3600) / 60,
+                        secs % 60
+                    ));
+                }
+                if !j.error.trim().is_empty() {
+                    lines.push(format!("提示：{}", j.error.trim()));
+                }
+            }
+        }
+        crate::dialog::message(self.hwnd() as isize, "录制信息", &lines.join("\n"));
+    }
+
+    #[cfg(not(windows))]
+    fn show_live_record_info(&mut self, _index: usize) {}
+
+    /// 直播右键「复制直播地址」：放进系统剪贴板，方便贴给别人或存到别处。
+    ///
+    /// 走 egui 的 `copy_text`：`egui-winit` 每帧末尾把输出命令交给系统剪贴板，
+    /// 比自己再写一套 Win32 `OpenClipboard` 少一堆句柄和内存归属问题。
+    fn copy_live_url(&mut self, index: usize) {
+        let Some(e) = self.live_list.entries.get(index) else {
+            return;
+        };
+        let url = e.url.clone();
+        if let Some(g) = self.gui.as_ref() {
+            g.ctx.copy_text(url);
+            self.toast("已复制直播地址");
+        }
+    }
 
     /// 每帧把这一场的状态推给面板（开 / 关 / 名字 / 是否在录 / 格式 / 目录）
     #[cfg(windows)]
@@ -4109,7 +4878,7 @@ impl PlayerApp {
             let _ = w.set_title(&self.title);
         }
         // 进列表：地址优先用用户输入，没输入就用房间号拼网页地址。
-        // `add` 自己会去重置顶并落盘，这里不必再判断是否重复。
+        // 电视 / 广播是「打开就能看」的频道，不往短视频直播列表里塞。
         let addr = if self.live_input.trim().is_empty() {
             if r.room_id.is_empty() {
                 String::new()
@@ -4121,13 +4890,15 @@ impl PlayerApp {
         };
         let name = r.label();
         self.live = Some(r);
-        // 直播列表里高亮「正在看的这一场」用；和 live_list.add 用的是同一个地址
+        // 列表里高亮「正在看的这一场」用；和 live_list.add 用的是同一个地址
         self.live_url = if addr.is_empty() {
             None
         } else {
             Some(addr.clone())
         };
-        if !addr.is_empty() {
+        let keep = self.live_keep;
+        self.live_keep = false;
+        if !addr.is_empty() && !keep {
             self.live_list.add(&addr, &name);
             // 看过的这一场立刻探一次，列表上的状态点不用等满 30 秒
             self.live_scan_due = Instant::now();
@@ -4135,6 +4906,37 @@ impl PlayerApp {
         // 直播从「现在」开始，别继承上一份媒体的暂停态
         if let Some(p) = self.player.as_mut() {
             let _ = p.set_pause(false);
+        }
+        // 新开一场：速度从零开始，第一秒就去问
+        self.live_bps = 0.0;
+        self.live_speed_due = Instant::now();
+    }
+
+    /// 切到直播页签时把正在放的本地片子收掉。
+    ///
+    /// 「播放」和「直播」是两条独立的线：进了直播页，画面区不该还挂着上一部片子
+    /// 的最后一帧（那帧会一直停在那儿，像直播页在放视频）。断点已按 position_key
+    /// 存过，下次从播放列表点回来还能接着看。
+    fn stop_video_for_live_tab(&mut self) {
+        if self.live.is_some() || self.media.as_os_str().is_empty() {
+            return;
+        }
+        if let Some(p) = self.player.as_mut() {
+            let _ = p.stop();
+        }
+        self.media = PathBuf::new();
+        self.subtitle = None;
+        self.pending_subtitle = None;
+        self.subtitles = Subtitles::default();
+        self.media_loaded = false;
+        self.has_video = false;
+        self.audio_misses = 0;
+        self.pending_seek = None;
+        self.timeline_row = None;
+        self.close_settings();
+        self.title = "SubPlayer".to_string();
+        if let Some(w) = self.window.as_ref() {
+            let _ = w.set_title(&self.title);
         }
     }
 
@@ -4144,6 +4946,7 @@ impl PlayerApp {
             return;
         }
         self.live_url = None;
+        self.live_bps = 0.0;
         if let Some(p) = self.player.as_mut() {
             let _ = p.stop();
         }
@@ -4275,6 +5078,12 @@ impl PlayerApp {
     }
 
     fn poll_video_click(&mut self, video_rect: egui::Rect, ppp: f32) {
+        // 音乐生成视图占着整个中央区，mpv 那个子窗口是藏起来的：
+        // 这儿的点击属于界面，不能再按「点画面 = 播放/暂停」处理，
+        // 否则在音乐页点任何地方都会把正在放的歌停一下。
+        if self.music_view {
+            return;
+        }
         let owner = self.hwnd() as *mut std::ffi::c_void;
         let Some((x, y)) = video_menu::poll_left_click(owner, &mut self.video_click) else {
             return;
@@ -4388,8 +5197,11 @@ impl PlayerApp {
             }
             if let Some(index) = self.live_menu_target.take() {
                 match i {
-                    0 => actions.push(UiAction::LiveRecordPanel(index)),
-                    1 => actions.push(UiAction::LiveDelete(index)),
+                    0 => self.open_live_record_dir(),
+                    1 => actions.push(UiAction::LiveRecordPanel(index)),
+                    2 => self.show_live_record_info(index),
+                    3 => self.copy_live_url(index),
+                    4 => actions.push(UiAction::LiveDelete(index)),
                     _ => {}
                 }
                 return;
@@ -4427,6 +5239,15 @@ impl PlayerApp {
         let Some(menu) = self.speed_menu.as_ref() else {
             return;
         };
+        // 先收结果再看开没开：选中一项时原生窗口会立刻把自己藏起来（emit 里
+        // ShowWindow 0），如果先判 is_open 就直接 return，picked 永远没人取，
+        // 表现就是「点菜单里的 1.25× 什么都没发生」
+        if let Some(i) = menu.poll() {
+            if let Some(v) = ui::SPEED_STEPS.get(i) {
+                actions.push(UiAction::SetSpeed(*v));
+            }
+            return;
+        }
         if !menu.is_open() {
             return;
         }
@@ -4436,12 +5257,6 @@ impl PlayerApp {
         let toggling = actions
             .iter()
             .any(|a| matches!(a, UiAction::ToggleSpeedMenu { .. }));
-        if let Some(i) = menu.poll() {
-            if let Some(v) = ui::SPEED_STEPS.get(i) {
-                actions.push(UiAction::SetSpeed(*v));
-            }
-            return;
-        }
         if !toggling && menu.away_click(self.speed_btn_rect) {
             menu.close();
         }
@@ -4511,6 +5326,10 @@ impl PlayerApp {
     /// 现在右键就是设置：置顶、字幕、模型、任务中心。
     #[cfg(windows)]
     fn poll_video_menu(&mut self, video_rect: egui::Rect, ppp: f32) {
+        // 音乐视图里没有画面可点：右键留给界面自己（曲库卡片的右键菜单）
+        if self.music_view {
+            return;
+        }
         let owner = self.hwnd() as *mut std::ffi::c_void;
         let Some((x, y)) = video_menu::poll_right_click(owner, &mut self.right_down) else {
             return;
@@ -4892,17 +5711,59 @@ impl PlayerApp {
                         .list(kind)
                         .iter()
                         .any(|c| c.key == cat.current(kind) && c.dir == item.dir);
+                    // 硬件归属：模型本身只有 CPU 侧车（Fun-ASR）就写 CPU；
+                    // 选中的那几行以后端算出来的实际档位为准——大模型同跑时
+                    // 显存不够会把识别压回 CPU，这里必须跟着变，不能骗人
+                    let live = if selected {
+                        match (kind, cat.plan.as_ref()) {
+                            (models::Kind::Asr, Some(p)) => Some(p.asr.on_gpu()),
+                            (models::Kind::Mt, Some(p)) => Some(p.mt.on_gpu()),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let dev = match live {
+                        Some(true) => "GPU",
+                        Some(false) => "CPU",
+                        None => item.device.as_str(),
+                    };
+                    // 名字后面挂容量（多文件按总和）、格式、走显卡还是 CPU
+                    let mut label = item.name.clone();
+                    if !item.size.is_empty() {
+                        label = format!("{} · {}", label, item.size);
+                    }
+                    if !item.format.is_empty() {
+                        label = format!("{} · {}", label, item.format);
+                    }
+                    if !dev.is_empty() {
+                        label = format!("{} · {}", label, dev);
+                    }
+                    // 删除按钮：磁盘上确实有、且没在下载才给（下载线程还在写文件）
+                    let can_delete = item.exists
+                        && item.state != "downloading"
+                        && item.state != "probing";
+                    let confirm_delete = can_delete
+                        && self
+                            .pending_model_delete
+                            .as_ref()
+                            .map(|(k, at)| {
+                                *k == item.model && at.elapsed() < std::time::Duration::from_secs(4)
+                            })
+                            .unwrap_or(false);
                     rows.push(model_win::Row {
                         group: if first {
                             kind.title().to_string()
                         } else {
                             String::new()
                         },
-                        label: item.name.clone(),
+                        label,
                         selected,
                         key: item.model.clone(),
                         status: item.status(),
                         can_download: item.can_download(),
+                        can_delete,
+                        confirm_delete,
                     });
                     first = false;
                 }
@@ -4910,13 +5771,26 @@ impl PlayerApp {
                     if lib.of_kind(kind).any(|i| i.dir == c.dir) {
                         continue;
                     }
+                    // 库清单里没有、但从目录扫出来的权重：照样标格式，
+                    // 后缀取 key 的最后一段（.gguf → GGUF）
+                    let ext = c
+                        .key
+                        .rsplit('.')
+                        .next()
+                        .filter(|e| *e != c.key.as_str())
+                        .map(|e| e.to_uppercase())
+                        .unwrap_or_default();
                     rows.push(model_win::Row {
                         group: if first {
                             kind.title().to_string()
                         } else {
                             String::new()
                         },
-                        label: c.short(),
+                        label: if ext.is_empty() {
+                            c.short()
+                        } else {
+                            format!("{} · {}", c.short(), ext)
+                        },
                         selected: c.key == cat.current(kind),
                         key: c.key.clone(),
                         status: if c.usable {
@@ -4925,9 +5799,115 @@ impl PlayerApp {
                             "不可用".to_string()
                         },
                         can_download: false,
+                        // 目录里多出来的权重不归模型库管：不知道它由哪几份文件组成，
+                        // 删错就是删别人的模型，这里不给按钮
+                        can_delete: false,
+                        confirm_delete: false,
                     });
                     first = false;
                 }
+            }
+        }
+        // ACE Music v1 Flash：不参与识别/翻译二选一，单独一组。
+        // 引擎（audiocpp_server）不放这里——它显示在音乐生成页标题旁；
+        // 模型设置里只列两份官方量化包，容量、格式、走显卡都写在名字后面。
+        {
+            // 官方给了两个量化包（Q8_0 6.3 GB 歌词最准 / Q4_0 4.6 GB 省显存）：
+            // 一行一份，缺的给「下载」，下了的点一下就切过去（服务需重启才生效）。
+            let active = self.music.active.clone();
+            let lib_music: Vec<models::LibModel> = self
+                .model_lib
+                .as_ref()
+                .map(|l| l.of_kind(models::Kind::Music).cloned().collect())
+                .unwrap_or_default();
+            let mut covered = Vec::new();
+            for item in lib_music {
+                covered.push(item.file.clone());
+                let in_use = item.exists && !item.file.is_empty() && item.file == active;
+                let mut label = item.name.clone();
+                for part in [&item.size, &item.format, &item.device] {
+                    if !part.is_empty() {
+                        label = format!("{label} · {part}");
+                    }
+                }
+                let key = format!("mllib:{}", item.model);
+                let confirm_delete = self
+                    .pending_model_delete
+                    .as_ref()
+                    .map(|(k, at)| *k == key && at.elapsed() < std::time::Duration::from_secs(4))
+                    .unwrap_or(false);
+                rows.push(model_win::Row {
+                    // 组名挂在第一份权重上（清单空的时候留给下面的目录扫描补）
+                    group: if covered.len() == 1 {
+                        "音乐生成".to_string()
+                    } else {
+                        String::new()
+                    },
+                    label,
+                    selected: in_use,
+                    key,
+                    status: if in_use {
+                        "使用中".to_string()
+                    } else {
+                        // 和识别/翻译那几行同一套说法：文件到齐就叫「已就绪」，
+                        // 缺的叫「未下载」，下载中带百分比
+                        item.status()
+                    },
+                    can_download: item.can_download(),
+                    // 在用的那份不给删：先切到别的再删
+                    can_delete: item.exists
+                        && !in_use
+                        && item.state != "downloading"
+                        && item.state != "probing",
+                    confirm_delete,
+                });
+            }
+            // 目录里清单之外的文件：只列量化版，能切、能删。
+            // f16 / bf16 / f32 是转换用的母版（10 GB 上下），8 GB 卡根本装不进显存，
+            // 列出来只会让人以为「还有个更好的能选」——直接不显示。
+            let variants = self.music.variants.clone();
+            let mut shown = 0usize;
+            for v in variants {
+                if covered.iter().any(|f| *f == v.file) {
+                    continue;
+                }
+                let tag = v.tag().to_ascii_lowercase();
+                if tag.contains("f16") || tag.contains("bf16") || tag.contains("f32") {
+                    continue;
+                }
+                let key = format!("music:{}", v.file);
+                let in_use = v.file == active;
+                let mut label = format!("    ace-music-v1-flash-{tag}");
+                if !v.size_text().is_empty() {
+                    label = format!("{} · {}", label, v.size_text());
+                }
+                label = format!("{label} · GGUF");
+                let confirm_delete = self
+                    .pending_model_delete
+                    .as_ref()
+                    .map(|(k, at)| *k == key && at.elapsed() < std::time::Duration::from_secs(4))
+                    .unwrap_or(false);
+                rows.push(model_win::Row {
+                    // 模型库清单没加载出来时，组名由这一行走
+                    group: if covered.is_empty() && shown == 0 {
+                        "音乐生成".to_string()
+                    } else {
+                        String::new()
+                    },
+                    label,
+                    selected: in_use,
+                    key,
+                    status: if in_use {
+                        "使用中".to_string()
+                    } else {
+                        "已就绪".to_string()
+                    },
+                    can_download: false,
+                    // 在用的那份不给删：切到别的再删
+                    can_delete: !in_use && v.mb > 0,
+                    confirm_delete,
+                });
+                shown += 1;
             }
         }
         let hint = match self.models.as_ref() {
@@ -5059,8 +6039,47 @@ impl PlayerApp {
                     self.fetch_model_lib();
                 }
                 model_win::Cmd::Recheck => self.recheck_plan(),
-                model_win::Cmd::Pick(model) => self.pick_model(&model),
-                model_win::Cmd::Download(key) => self.download_model(key),
+                model_win::Cmd::Pick(model) => {
+                    if model == MUSIC_KEY {
+                        // 这不是识别/翻译权重，点了就进音乐生成视图
+                        self.music_view = true;
+                        self.music_sel = None;
+                        self.music_progress = None;
+                        self.music_poll_at = Instant::now();
+                    } else if let Some(file) = model.strip_prefix("music:") {
+                        self.change_music_weight(file.to_string());
+                    } else if let Some(name) = model.strip_prefix("mllib:") {
+                        self.pick_music_lib(name.to_string());
+                    } else {
+                        self.pick_model(&model);
+                    }
+                }
+                model_win::Cmd::Download(key) => {
+                    match key.strip_prefix("mllib:") {
+                        Some(name) => self.download_model(name.to_string()),
+                        None => self.download_model(key),
+                    }
+                }
+                model_win::Cmd::Delete(key) => {
+                    if key == MUSIC_KEY {
+                        self.request_music_weights_delete();
+                    } else if let Some(file) = key.strip_prefix("music:") {
+                        self.request_music_file_delete(file.to_string());
+                    } else if let Some(name) = key.strip_prefix("mllib:") {
+                        let file = self
+                            .model_lib
+                            .as_ref()
+                            .and_then(|l| l.models.iter().find(|m| m.model == name).map(|m| m.file.clone()))
+                            .unwrap_or_default();
+                        if file.is_empty() {
+                            self.toast("这个权重没有可删的文件".to_string());
+                        } else {
+                            self.request_music_file_delete(file);
+                        }
+                    } else {
+                        self.request_model_delete(key);
+                    }
+                }
             }
         }
     }
@@ -6597,6 +7616,10 @@ impl PlayerApp {
         let ys = self.yao.snapshot();
         let online = if !ys.ready {
             "—".to_string()
+        } else if ys.lan > 0 {
+            // 同网段发现的台数单独标出来：只写总数的话，"2 · 未接入网络"
+            // 看着像统计出错，用户不知道多出来的那台是从局域网来的
+            format!("{}（{} {}）", ys.online, t("局域网"), ys.lan)
         } else if ys.linked {
             ys.online.to_string()
         } else {
@@ -6840,6 +7863,7 @@ impl PlayerApp {
             None => (0.0, 0.0, 100.0, false, true),
         };
         perf_phase("props", t, 8);
+        let mut t_state = Instant::now();
         // 工作台模式显示源文件名；独立模式显示本地文件名
         let media_name = if let Some(live) = self.live.as_ref() {
             format!("直播 · {}", live.label())
@@ -7091,7 +8115,22 @@ impl PlayerApp {
                 self.current_caption(position)
             },
             live_title: self.live.as_ref().map(|l| l.label()),
+            live_radio: self.live.is_some() && self.live_radio,
+            live_level: self.live_level,
+            live_wave: self.live_wave.clone(),
             live_current: self.live_url.clone(),
+            live_tab: self.live_tab,
+            // 只有电视 / 广播页签要频道表；「直播」页签只放自己的直播
+            live_presets: if self.live_tab == 0 {
+                Vec::new()
+            } else {
+                self.live_channels
+                    .iter()
+                    .filter(|c| c.0 == self.live_tab)
+                    .map(|c| (c.1.clone(), c.2.clone(), c.3.clone()))
+                    .collect()
+            },
+            live_bps: self.live_bps,
             ocr_busy: self.ocr_in_flight,
             ocr_scan: self.ocr_scan.as_ref().map(|s| (s.done, s.total)),
             ocr_lines: self
@@ -7105,6 +8144,58 @@ impl PlayerApp {
                 .map(|n| (n.start, n.end, n.text.clone(), n.translation.clone()))
                 .collect(),
             notes_tab: self.notes_tab,
+            music_view: self.music_view,
+            music_installed: self.music.installed,
+            music_running: self.music.running,
+            music_weights: self.music.weights,
+            music_line: self.music.line(),
+            music_songs: self.music.songs.clone(),
+            music_sel: self.music_sel.as_ref().and_then(|id| {
+                self.music.songs.iter().position(|s| &s.id == id)
+            }),
+            music_stage: self
+                .music_progress
+                .as_ref()
+                .map(|(_, secs, stage)| {
+                    if stage.is_empty() {
+                        format!("已生成 {}", music::clock(*secs))
+                    } else {
+                        format!("{} · {}", stage, music::clock(*secs))
+                    }
+                })
+                .unwrap_or_default(),
+            music_progress: self.music_progress.as_ref().map(|(id, secs, _)| {
+                let total = self
+                    .music
+                    .songs
+                    .iter()
+                    .find(|s| &s.id == id)
+                    .map(|s| {
+                        if s.duration > 0.5 {
+                            s.duration
+                        } else {
+                            s.seconds.max(1.0)
+                        }
+                    })
+                    .unwrap_or(1.0);
+                (*secs / total).clamp(0.0, 1.0) as f32
+            }),
+            music_secs: self.music_progress.as_ref().map(|(_, s, _)| *s).unwrap_or(0.0),
+            music_busy: self.music_busy,
+            music_hint: self.music.hint.clone(),
+            music_rename_on: self.music_rename_on,
+            music_cover: self.music_cover.as_ref().map(|(_, t)| t.clone()),
+            music_score: self.music_score.clone(),
+            music_score_tab: self.music_score_tab,
+            music_score_paper: self.music_score_paper,
+            music_playing: self
+                .music_sel
+                .as_ref()
+                .and_then(|id| self.music.songs.iter().find(|s| &s.id == id))
+                .is_some_and(|s| {
+                    !s.file.is_empty() && same_media_path(&self.media, Path::new(&s.file))
+                }),
+            music_repeat: self.music_repeat,
         };
 
         // 术语表跟着当前媒体走；媒体没在播（直接开字幕文件）就跟着字幕文件。
@@ -7117,6 +8208,7 @@ impl PlayerApp {
 
         // 画 UI，拿到交互动作和视频区矩形
         // egui_glow.run 负责：取原始输入 -> 跑 UI -> 收集绘制指令
+        perf_phase("ui_state", t_state, 10);
         let t = Instant::now();
         let mut actions: Vec<UiAction> = Vec::new();
         let mut video_rect_pts = egui::Rect::NOTHING;
@@ -7126,14 +8218,38 @@ impl PlayerApp {
             let st = &st;
             let mut table = self.table.as_mut();
             let jobs = &mut self.jobs;
+            let mut form = self.music_form.clone();
+            let search = &mut self.music_search;
+            let rename = &mut self.music_rename;
+            let cover = &mut self.music_cover;
+            let cover_png = self.music_cover_png.clone();
             gui.egui_glow.run(window, |ui| {
-                let (acts, rect) = ui::draw_with_jobs(ui, st, table.as_deref_mut(), jobs);
+                // 封面 PNG 到手了就在这一帧传成纹理（同一张只传一次）
+                if let Some((id, bytes)) = &cover_png {
+                    if cover.as_ref().map(|(i, _)| i != id).unwrap_or(true) {
+                        if let Some(tex) = cover_texture(ui.ctx(), id, bytes) {
+                            *cover = Some((id.clone(), tex));
+                        }
+                    }
+                }
+                let (acts, rect) = ui::draw_with_jobs(
+                    ui,
+                    st,
+                    table.as_deref_mut(),
+                    jobs,
+                    Some(&mut form),
+                    search,
+                    rename,
+                );
                 actions.extend(acts);
                 video_rect_pts = rect;
             });
+            // 表单缓冲要留回 main：egui 只拿到了副本，用户打的字在这里
+            self.music_form = form;
         }
 
         perf_phase("egui_layout", t, 12);
+        let t_ticks = Instant::now();
 
         // 悬浮齿轮：推状态 + 收它那边的点击（菜单/滑杆/换模型），
         // 翻译成 UiAction 后和 egui 的动作一起处理。
@@ -7145,8 +8261,15 @@ impl PlayerApp {
         self.tick_timeline_menu(&mut actions);
         // 直播列表：收探测结果、到点探测、开播自动录制（后台线程，不阻塞一帧）
         self.live_tick();
+        perf_phase("live_tick", t_ticks, 8);
+        let t_music = Instant::now();
+        // ACE Music：曲库 + 生成进度（只在音乐视图/音乐页签时轮询）
+        self.tick_music();
+        perf_phase("music_tick", t_music, 8);
+        let t_alive = Instant::now();
         #[cfg(windows)]
         self.keep_float_menus_alive();
+        perf_phase("float_alive", t_alive, 8);
 
         // 新建任务偏好即时保存；路径和临时状态不写入偏好文件。
         let job_prefs_now = self.jobs.prefs();
@@ -7162,6 +8285,7 @@ impl PlayerApp {
         }
 
         // 处理交互
+        perf_phase("ticks", t_ticks, 10);
         let t = Instant::now();
         for act in actions {
             match act {
@@ -7257,8 +8381,268 @@ impl PlayerApp {
                     }
                 }
                 UiAction::OpenModels => self.open_model_win(),
-                UiAction::SetPlaylistTab(tab) => self.playlist_tab = tab.min(2),
-                UiAction::PlayLive(url) => self.submit_live(url),
+                UiAction::SetPlaylistTab(tab) => {
+                    self.playlist_tab = tab.min(2);
+                    // 播放和直播是两条独立的线：切到直播页就把本地视频收掉（画面别留着），
+                    // 反过来回到播放页时直播也停掉，别让两边的画面/声音串在一起。
+                    if tab == 1 && self.live.is_none() {
+                        self.stop_video_for_live_tab();
+                    } else if tab == 0 && self.live.is_some() {
+                        self.stop_live();
+                    }
+                    // 切到音乐页就把曲库刷一遍：那边可能刚生成完
+                    if tab == 2 {
+                        self.pause_for_music();
+                        self.music_poll_at = Instant::now();
+                    } else if self.music_view {
+                        // 回到播放/直播页就把主画面还给视频
+                        self.music_view = false;
+                    }
+                }
+                // ---- ACE Music 音乐生成 ----
+                UiAction::OpenMusicView => {
+                    // 进音乐视图就是把画面让给生成界面：正在放的视频/音频先停下，
+                    // 不然看不见画面却还在出声
+                    self.pause_for_music();
+                    self.music_view = true;
+                    // 还没选歌就先选上第一首：底栏别空着，播放键也有个明确的对象
+                    if self.music_sel.is_none() {
+                        if let Some(s) = self.music.songs.first() {
+                            self.music_sel = Some(s.id.clone());
+                        }
+                    }
+                    self.music_poll_at = Instant::now();
+                }
+                UiAction::OpenMusic(i) => {
+                    // 单击只是「选中/展开这首」：不碰播放器。
+                    // 这里以前会顺手 play_music_file，同一首歌再点一下就成了暂停，
+                    // 表现就是「点界面任何地方歌都断」。
+                    if let Some(song) = self.music.songs.get(i) {
+                        self.music_sel = Some(song.id.clone());
+                        self.music_view = true;
+                        self.music_progress = None;
+                        self.music_poll_at = Instant::now();
+                    }
+                }
+                UiAction::NewMusic => {
+                    self.music_sel = None;
+                    self.music_view = true;
+                    self.music_progress = None;
+                    self.music_poll_at = Instant::now();
+                }
+                UiAction::MusicService(start) => {
+                    // 起停都要等后端干活（停要卸载 6 GB 权重），绝不能卡在这条线程上
+                    let ep = self.backend.clone();
+                    let tx = self.music_tx.clone();
+                    std::thread::spawn(move || {
+                        let out = music::service(&ep, start);
+                        let _ = tx.send(MusicPoll::Service(start, out));
+                    });
+                }
+                UiAction::MusicGenerate => {
+                    if self.music_busy {
+                        continue;
+                    }
+                    if !self.music_form.ready() {
+                        self.toast("先写一句描述");
+                        continue;
+                    }
+                    self.music_busy = true;
+                    let ep = self.backend.clone();
+                    match music::create(&ep, &self.music_form) {
+                        Ok(id) => {
+                            self.music_sel = Some(id);
+                            self.music_progress = None;
+                            self.music_poll_at = Instant::now();
+                            self.toast("已提交，正在生成…");
+                            if let Ok(st) = music::State::load(&ep) {
+                                self.music = st;
+                            }
+                        }
+                        Err(e) => self.toast(format!("提交失败：{e}")),
+                    }
+                    self.music_busy = false;
+                }
+                UiAction::MusicRepeatCycle => {
+                    self.music_repeat = match self.music_repeat {
+                        MusicRepeat::Off => MusicRepeat::One,
+                        MusicRepeat::One => MusicRepeat::All,
+                        MusicRepeat::All => MusicRepeat::Off,
+                    };
+                }
+                UiAction::MusicPlay(i) => {
+                    let Some(song) = self.music.songs.get(i).cloned() else {
+                        continue;
+                    };
+                    // 点播放就该出声：本地没 mp3 就先悄悄取回来再放，别让人多按一次
+                    let mut path = song.file.clone();
+                    if path.is_empty() {
+                        if !matches!(song.status.as_str(), "complete" | "stopped" | "paused") {
+                            self.toast("还在生成，完成后会自动取回来");
+                            continue;
+                        }
+                        self.music_busy = true;
+                        let ep = self.backend.clone();
+                        match music::save(&ep, &song.id) {
+                            Ok(p) => {
+                                path = p;
+                                if let Ok(st) = music::State::load(&ep) {
+                                    self.music = st;
+                                }
+                            }
+                            Err(e) => {
+                                self.music_busy = false;
+                                self.toast(format!("取音频失败：{e}"));
+                                continue;
+                            }
+                        }
+                        self.music_busy = false;
+                    }
+                    self.play_music_file(&path);
+                }
+                UiAction::MusicDelete(i) => {
+                    let Some(song) = self.music.songs.get(i).cloned() else {
+                        continue;
+                    };
+                    let ep = self.backend.clone();
+                    match music::remove(&ep, &song.id) {
+                        Ok(()) => {
+                            if self.music_sel.as_deref() == Some(song.id.as_str()) {
+                                self.music_sel = None;
+                                self.music_progress = None;
+                            }
+                            self.toast("已从曲库删除");
+                            if let Ok(st) = music::State::load(&ep) {
+                                self.music = st;
+                            }
+                        }
+                        Err(e) => self.toast(format!("删除失败：{e}")),
+                    }
+                }
+                UiAction::MusicExport(i, fmt) => {
+                    let Some(song) = self.music.songs.get(i).cloned() else {
+                        continue;
+                    };
+                    if song.file.is_empty() {
+                        self.toast("这首的音频还没到本地，先双击播放一次");
+                        continue;
+                    }
+                    self.music_busy = true;
+                    let ep = self.backend.clone();
+                    match music::export(&ep, &song.id, &fmt) {
+                        Ok(path) => self.toast(format!(
+                            "已导出 {}：{}",
+                            fmt.to_uppercase(),
+                            std::path::Path::new(&path)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or(path)
+                        )),
+                        Err(e) => self.toast(format!("导出失败：{e}")),
+                    }
+                    self.music_busy = false;
+                }
+                UiAction::MusicReveal(i) => {
+                    if let Some(song) = self.music.songs.get(i) {
+                        if song.file.is_empty() {
+                            self.toast("这首的音频还没到本地");
+                        } else {
+                            reveal_in_explorer(&song.file);
+                        }
+                    }
+                }
+                UiAction::MusicRenameStart(i) => {
+                    if let Some(song) = self.music.songs.get(i) {
+                        self.music_rename = song.title.clone();
+                        self.music_rename_on = true;
+                    }
+                }
+                UiAction::MusicRenameCommit => {
+                    let Some(id) = self.music_sel.clone() else {
+                        self.music_rename_on = false;
+                        continue;
+                    };
+                    let title = self.music_rename.trim().to_string();
+                    if title.is_empty() {
+                        self.toast("名字不能是空的");
+                        continue;
+                    }
+                    let ep = self.backend.clone();
+                    match music::rename(&ep, &id, &title) {
+                        Ok(()) => {
+                            self.music_rename_on = false;
+                            if let Ok(st) = music::State::load(&ep) {
+                                self.music = st;
+                            }
+                        }
+                        Err(e) => self.toast(format!("改名失败：{e}")),
+                    }
+                }
+                UiAction::MusicRenameCancel => self.music_rename_on = false,
+                UiAction::MusicScoreOpen(i) => {
+                    let Some(song) = self.music.songs.get(i).cloned() else {
+                        continue;
+                    };
+                    let ep = self.backend.clone();
+                    match music::score(&ep, &song.id) {
+                        Ok(text) if !text.trim().is_empty() => {
+                            self.music_score = Some((song.id.clone(), text));
+                            self.music_score_tab = false;
+                        }
+                        Ok(_) => self.toast(
+                            "这首歌没有谱：生成时要勾上「先写谱再出音乐」，重生成一首才有",
+                        ),
+                        Err(e) => self.toast(format!("取谱失败：{e}")),
+                    }
+                }
+                UiAction::MusicScoreClose => self.music_score = None,
+                UiAction::MusicScoreTab(src) => self.music_score_tab = src,
+                UiAction::MusicScorePaper(paper) => self.music_score_paper = paper,
+                UiAction::MusicScoreSave(i) => {
+                    let Some(song) = self.music.songs.get(i).cloned() else {
+                        continue;
+                    };
+                    let ep = self.backend.clone();
+                    match music::save_score(&ep, &song.id) {
+                        Ok(path) => self.toast(format!(
+                            "乐谱已存：{}",
+                            std::path::Path::new(&path)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or(path)
+                        )),
+                        Err(e) => self.toast(format!("存谱失败：{e}")),
+                    }
+                }
+                UiAction::PlayLive(url) => {
+                    self.live_keep = false;
+                    self.live_radio = false;
+                    self.submit_live(url)
+                }
+                UiAction::PlayLiveNamed(url, name) => {
+                    // 电视 / 广播页签里的频道：开着看就行，不进短视频直播列表
+                    self.live_keep = true;
+                    // 广播页签点的那一栏是纯音频：画面区换成频谱/调频那块
+                    self.live_radio = self.live_tab == 2;
+                    // 电台流常报「无视频轨」晚一拍，先把画面让出来，
+                    // 免得起播那一两秒铺一块黑，看着像没生效
+                    if self.live_radio {
+                        self.has_video = false;
+                        self.audio_misses = 0;
+                    }
+                    self.live_want_title = Some(name);
+                    self.submit_live(url);
+                }
+                UiAction::LiveTab(m) => {
+                    self.live_tab = m.min(2);
+                    // 进「电视 / 广播」也算离开播放：同一条规矩，画面不要留着
+                    if self.live_tab != 0 && self.live.is_none() {
+                        self.stop_video_for_live_tab();
+                    }
+                    if self.live_tab != 0 && self.live_channels.is_empty() {
+                        self.fetch_live_channels();
+                    }
+                }
                 UiAction::LiveOpen => {
                     self.open_live_bar();
                     // 直播地址条是右侧面板，菜单没必要继续挂着
@@ -7686,6 +9070,7 @@ impl PlayerApp {
         }
 
         perf_phase("actions", t, 12);
+        let t_floats = Instant::now();
 
         // 「添加直播」弹窗：推状态 + 收按钮。放在动作处理之后，
         // 这样点「＋」的那一帧就能把窗口摆出来，不用等下一次重绘。
@@ -7703,6 +9088,7 @@ impl PlayerApp {
         self.sync_model_win();
 
         // 视频区矩形换算成客户区物理像素，挪 mpv 的子窗口（老路子）
+        perf_phase("floats", t_floats, 10);
         let t = Instant::now();
         let ppp = self
             .gui
@@ -7731,7 +9117,12 @@ impl PlayerApp {
                 let staged = !self.media.as_os_str().is_empty()
                     || self.workbench.is_some()
                     || self.live.is_some();
-                host.show(self.has_video && staged && !self.jobs.show_new);
+                // 广播（纯音频频道）也是一样：这台子窗口只会铺一块黑，
+                // 盖住下面 egui 画的频谱/调频盘，所以一起藏起来。
+                let radio = self.live_radio && self.live.is_some();
+                host.show(
+                    self.has_video && staged && !self.jobs.show_new && !self.music_view && !radio,
+                );
             }
         }
         // 画面文字层（mpv OSD）：位置摆好、拖着走、右键删都在这个函数里
@@ -7778,6 +9169,55 @@ enum MediaKind {
     Audio,
     Subtitle,
     Other,
+}
+
+/// 在资源管理器里选中某个文件（音乐曲库「目录」按钮）。
+#[cfg(windows)]
+fn reveal_in_explorer(path: &str) {
+    let _ = std::process::Command::new("explorer.exe")
+        .arg(format!("/select,{path}"))
+        .spawn();
+}
+
+#[cfg(not(windows))]
+fn reveal_in_explorer(_path: &str) {}
+
+/// 把后端给的封面 PNG 变成一张 egui 纹理。
+fn cover_texture(
+    ctx: &egui::Context,
+    name: &str,
+    png: &[u8],
+) -> Option<egui::TextureHandle> {
+    let mut decoder = png::Decoder::new(png);
+    // 调色板 / 16 位都规整成 8 位，后面按通道数拼 RGBA
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let raw = &buf[..info.buffer_size()];
+    let rgba: Vec<u8> = match info.color_type {
+        png::ColorType::Rgba => raw.to_vec(),
+        png::ColorType::Rgb => raw
+            .chunks_exact(3)
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect(),
+        png::ColorType::Grayscale => raw.iter().flat_map(|g| [*g, *g, *g, 255]).collect(),
+        png::ColorType::GrayscaleAlpha => raw
+            .chunks_exact(2)
+            .flat_map(|p| [p[0], p[0], p[0], p[1]])
+            .collect(),
+        png::ColorType::Indexed => return None,
+    };
+    let size = [info.width as usize, info.height as usize];
+    if size[0] == 0 || size[1] == 0 || rgba.len() < size[0] * size[1] * 4 {
+        return None;
+    }
+    let img = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+    Some(ctx.load_texture(
+        format!("music-cover-{name}"),
+        img,
+        egui::TextureOptions::LINEAR,
+    ))
 }
 
 /// 列表去重：能规范化就按真实路径比，否则按平台的路径字符串比。
@@ -8522,6 +9962,21 @@ impl ApplicationHandler for PlayerApp {
                             self.positions.forget(&key);
                             self.positions.save();
                         }
+                        // 放完的是一首歌：按音乐栏选的方式接着来
+                        if reason == crate::mpv::ffi::MPV_END_FILE_REASON_EOF {
+                            if let Some(i) = self.current_music_index() {
+                                match self.music_repeat {
+                                    MusicRepeat::One => {
+                                        if let Some(p) = self.player.as_mut() {
+                                            let _ = p.seek(0.0);
+                                            let _ = p.set_pause(false);
+                                        }
+                                    }
+                                    MusicRepeat::Off => self.advance_music(i, false),
+                                    MusicRepeat::All => self.advance_music(i, true),
+                                }
+                            }
+                        }
                     }
                 }
                 EngineEvent::Idle => {}
@@ -8911,6 +10366,17 @@ fn model_hint(msg: &str) -> String {
     }
 }
 
+/// 录制大小：1 GB 以下给 MB，再大给 GB（一位小数）。
+fn human_size(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    let n = bytes as f64;
+    if n >= 1024.0 * MB {
+        format!("{:.2} GB", n / 1024.0 / MB)
+    } else {
+        format!("{:.1} MB", n / MB)
+    }
+}
+
 /// 启动失败时给用户看的一句话：能照着做的，不要「错误码 + 日志路径」。
 fn backend_hint(err: &str) -> String {
     let missing = err.contains("源码目录") || err.contains("运行时");
@@ -8990,7 +10456,7 @@ fn run() -> Result<()> {
     }
 
     // 工作台后端地址：AI 接入时也用它（不绑定任务也能列任务、翻字幕）
-    let backend_ep = http::Endpoint::parse(&args.workbench_url)
+    let mut backend_ep = http::Endpoint::parse(&args.workbench_url)
         .map_err(|e| anyhow!("工作台地址不对：{e}"))?;
 
     // 先把本机后端拉起来再开窗：窗口先出来、后端后起来的话，用户第一眼
@@ -8999,7 +10465,7 @@ fn run() -> Result<()> {
     let mut owned_backend: Option<backend::OwnedBackend> = None;
     let mut startup_hint: Option<String> = None;
     if args.control.is_none() && !args.no_window {
-        match backend::ensure(&backend_ep) {
+        match backend::ensure(&mut backend_ep) {
             Ok(owned) => owned_backend = owned,
             Err(e) => {
                 eprintln!("本机后端不可用：{e}");
@@ -9035,13 +10501,13 @@ fn run() -> Result<()> {
     // 第一波没起来：每 5 秒再试一次，成功后才补上「恢复上次任务」，
     // 免得用户一直看到「后端不可用」，也免得重试成功却回不到原来的片子。
     if args.control.is_none() && !args.no_window && startup_hint.is_some() {
-        let ep = backend_ep.clone();
+        let mut ep = backend_ep.clone();
         let tx = backend_ready_tx.clone();
         let restore = startup_restore_job.clone();
         std::thread::spawn(move || {
             for _ in 0..6 {
                 std::thread::sleep(std::time::Duration::from_secs(5));
-                if let Ok(owned) = backend::ensure(&ep) {
+                if let Ok(owned) = backend::ensure(&mut ep) {
                     let (restore_job, restore_media, restore_subtitle) =
                         restore_targets(&ep, restore.clone());
                     let _ = tx.send(BackendStartup {
@@ -9135,6 +10601,7 @@ fn run() -> Result<()> {
     let (ocr_translate_tx, ocr_translate_rx) = mpsc::channel();
     let (cue_translate_tx, cue_translate_rx) = mpsc::channel();
     let (wave_tx, wave_rx) = mpsc::channel();
+    let (music_tx, music_rx) = mpsc::channel();
     let mut app = PlayerApp {
         window: None,
         player: None,
@@ -9299,17 +10766,48 @@ fn run() -> Result<()> {
         lib_warned: false,
         lib_state_sig: String::new(),
         pending_pick: None,
+        pending_model_delete: None,
         lib_poll_at: Instant::now(),
         last_models_try: Instant::now() - Duration::from_secs(10),
         plan_warned: false,
         plan_checking: false,
         plan_fallback: String::new(),
+        music: music::State::default(),
+        music_form: music::Form::default(),
+        music_search: String::new(),
+        music_rename: String::new(),
+        music_rename_on: false,
+        music_cover: None,
+        music_cover_png: None,
+        music_view: false,
+        music_sel: None,
+        music_progress: None,
+        music_busy: false,
+        music_score: None,
+        music_score_tab: false,
+        music_score_paper: true,
+        music_repeat: MusicRepeat::Off,
+        music_poll_at: Instant::now(),
+        music_rx: music_rx,
+        music_tx: music_tx,
+        music_in_flight: false,
         media_loaded: false,
         live: None,
         live_url: None,
         live_open: false,
         live_input: String::new(),
+        live_tab: 0,
+        live_channels: Vec::new(),
+        live_keep: false,
+        live_radio: false,
+        live_want_title: None,
         live_busy: false,
+        live_bps: 0.0,
+        live_level: 0.0,
+        live_wave: Vec::new(),
+        live_level_due: Instant::now(),
+        live_level_in_flight: false,
+        live_speed_due: Instant::now(),
         live_msg: String::new(),
         live_add: None,
         live_rec_win: None,
@@ -9380,7 +10878,8 @@ impl PlayerApp {
         let (local_translate_tx, local_translate_rx) = mpsc::channel();
         let (ocr_translate_tx, ocr_translate_rx) = mpsc::channel();
         let (cue_translate_tx, cue_translate_rx) = mpsc::channel();
-    let (wave_tx, wave_rx) = mpsc::channel();
+        let (wave_tx, wave_rx) = mpsc::channel();
+        let (music_tx, music_rx) = mpsc::channel();
         let (offset_tx, offset_rx) = mpsc::channel();
         let (backend_ready_tx, backend_ready_rx) = mpsc::channel();
         PlayerApp {
@@ -9535,17 +11034,48 @@ impl PlayerApp {
             lib_warned: false,
             lib_state_sig: String::new(),
             pending_pick: None,
+            pending_model_delete: None,
             lib_poll_at: Instant::now(),
             last_models_try: Instant::now() - Duration::from_secs(10),
             plan_warned: false,
             plan_checking: false,
             plan_fallback: String::new(),
+            music: music::State::default(),
+            music_form: music::Form::default(),
+            music_search: String::new(),
+            music_rename: String::new(),
+            music_rename_on: false,
+            music_cover: None,
+            music_cover_png: None,
+            music_view: false,
+            music_sel: None,
+            music_progress: None,
+            music_busy: false,
+            music_score: None,
+            music_score_tab: false,
+            music_score_paper: true,
+            music_repeat: MusicRepeat::Off,
+            music_poll_at: Instant::now(),
+            music_rx,
+            music_tx,
+            music_in_flight: false,
             media_loaded: false,
             live: None,
             live_url: None,
             live_open: false,
             live_input: String::new(),
+        live_tab: 0,
+        live_channels: Vec::new(),
+            live_keep: false,
+            live_radio: false,
+            live_want_title: None,
             live_busy: false,
+            live_bps: 0.0,
+            live_level: 0.0,
+            live_wave: Vec::new(),
+            live_level_due: Instant::now(),
+            live_level_in_flight: false,
+            live_speed_due: Instant::now(),
             live_msg: String::new(),
             live_add: None,
             live_rec_win: None,

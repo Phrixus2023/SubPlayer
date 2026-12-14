@@ -334,8 +334,16 @@ ok("每一档都有标签和说明", all(
     _plan(v)["label"] and _plan(v)["reason"] for v in (24576, 8192, 6144, 3072, 0)))
 ok("档位名只有约定的四种", {_plan(v)["tier"] for v in (24576, 8192, 6144, 3072, 0)}
    == {"parallel", "serial", "partial", "cpu"})
-ok("显存需求随权重文件大小算（不是写死的常量）", _hw.need_mb("asr") > 0
-   and _hw.need_mb("mt") > _hw.need_mb("asr"), _hw.need_mb("mt"))
+_asr_spec = _models.asr_spec()
+_asr_mb = sum(
+    int(_mos.path.getsize(p) / 1048576)
+    for p in (_asr_spec["main"], _asr_spec["mmproj"], _asr_spec["enc"], _asr_spec["vad"])
+    if p and _mos.path.exists(p)
+)
+ok("显存需求随权重文件大小算（不是写死的常量）",
+   _hw.need_mb("asr") > _asr_mb > 0
+   and _hw.need_mb("mt") > int(_mos.path.getsize(_models.mt_path()) / 1048576) > 0,
+   (_hw.need_mb("asr"), _hw.need_mb("mt")))
 
 # ---- 抖音直播：地址归一、选流档位、没开播要说人话 ----
 from app import live as _live  # noqa: E402
@@ -1781,5 +1789,30 @@ ok("退出码 3221225786 能读懂", "Ctrl+C" in _rb.explain_code(3221225786),
    _rb.explain_code(3221225786))
 ok("有符号写法也一样", "Ctrl+C" in _rb.explain_code(-1073741510))
 ok("正常退出码不误判", _rb.explain_code(0) == "正常退出", _rb.explain_code(0))
+
+# ---- 端口自治：后端自调用必须用本进程真实端口，不能写死 8765 ----
+import os as _os  # noqa: E402
+
+from app import live_level as _ll  # noqa: E402
+
+_old_env = {k: _os.environ.get(k) for k in ("SUBTRANS_LOCAL_BASE", "SUBT_PORT")}
+_old_argv = sys.argv
+try:
+    _os.environ.pop("SUBTRANS_LOCAL_BASE", None)
+    _os.environ.pop("SUBT_PORT", None)
+    sys.argv = ["uvicorn", "app.main:app", "--port", "8766"]
+    ok("端口取自 uvicorn 的 --port", _ll._port() == 8766, str(_ll._port()))
+    ok("自调用地址跟着端口走", _ll._local_base() == "http://127.0.0.1:8766", _ll._local_base())
+    _os.environ["SUBT_PORT"] = "8767"
+    ok("环境变量优先于命令行", _ll._port() == 8767, str(_ll._port()))
+    _os.environ["SUBTRANS_LOCAL_BASE"] = "http://127.0.0.1:9001/"
+    ok("显式 origin 最优先且去掉尾斜杠", _ll._local_base() == "http://127.0.0.1:9001", _ll._local_base())
+finally:
+    for _k, _v in _old_env.items():
+        if _v is None:
+            _os.environ.pop(_k, None)
+        else:
+            _os.environ[_k] = _v
+    sys.argv = _old_argv
 
 print(f"\n{PASS} 项全部通过")

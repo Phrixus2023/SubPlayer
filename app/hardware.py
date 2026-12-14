@@ -196,8 +196,10 @@ def need_mb(kind: str) -> int:
     from . import models
 
     if kind == "asr":
-        main, proj = models.asr_paths()
-        weights = _file_mb(main) + _file_mb(proj) or FALLBACK_ASR_WEIGHTS_MB
+        spec = models.asr_spec()
+        # FunASR 是 encoder + LLM + VAD 三份一起进内存；Qwen3 是主权重 + 投影
+        sizes = [spec["main"], spec["mmproj"], spec["enc"], spec["vad"]]
+        weights = sum(_file_mb(p) for p in sizes) or FALLBACK_ASR_WEIGHTS_MB
         return weights + ASR_OVERHEAD_MB
     path = models.mt_path()
     weights = _file_mb(path) or FALLBACK_MT_WEIGHTS_MB
@@ -259,10 +261,12 @@ def fallback_note() -> str:
 
 
 def plan(hw: dict, asr_need_mb: int, mt_need_mb: int,
-         force_cpu: bool = False) -> dict:
+         force_cpu: bool = False, asr_on_cpu: bool = False) -> dict:
     """按硬件和使用量给出档位与启动参数（纯函数，测试直接喂假硬件）。
 
     `force_cpu` 来自 `SUBT_DEVICE=cpu`：显卡被别的活占着时，允许手动退回 CPU。
+    `asr_on_cpu` 是「这个识别引擎本来就不上显卡」——FunASR 侧车只有 CPU 构建，
+    它的权重照样吃内存，但不占显存，档位不能按显存装不装得下算。
     """
     vram = max(0, int(hw.get("vram_mb") or 0))
     ram = max(0, int(hw.get("ram_mb") or 0))
@@ -272,15 +276,15 @@ def plan(hw: dict, asr_need_mb: int, mt_need_mb: int,
     low_ram = bool(ram) and ram < MIN_RAM_MB
     use_gpu = (not force_cpu) and vram > 0
 
-    asr_fits = use_gpu and vram >= asr_need_mb + RESERVE_MB
+    asr_fits = use_gpu and (not asr_on_cpu) and vram >= asr_need_mb + RESERVE_MB
     mt_fits = use_gpu and vram >= mt_need_mb + RESERVE_MB
-    pair_fits = use_gpu and vram >= asr_need_mb + mt_need_mb + RESERVE_MB
+    pair_fits = use_gpu and (not asr_on_cpu) and vram >= asr_need_mb + mt_need_mb + RESERVE_MB
     if low_ram:
         # 内存不够就一律 CPU + 降档：显存再大也顶不住系统一直换页
         asr_fits = mt_fits = pair_fits = False
 
     concurrent = pair_fits
-    asr = _device(asr_fits, "asr", cores)
+    asr = _device(False, "asr", cores) if asr_on_cpu else _device(asr_fits, "asr", cores)
     mt = _device(mt_fits, "mt", cores)
 
     if low_ram:
@@ -289,7 +293,7 @@ def plan(hw: dict, asr_need_mb: int, mt_need_mb: int,
         tier = "parallel"
     elif asr_fits and mt_fits:
         tier = "serial"
-    elif asr_fits or mt_fits:
+    elif asr_fits or mt_fits or asr_on_cpu:
         tier = "partial"
     else:
         tier = "cpu"
@@ -306,7 +310,11 @@ def plan(hw: dict, asr_need_mb: int, mt_need_mb: int,
                   f"超过显存 {v}。一次只跑一个，切阶段自动换模型"
                   "（每次加载约 10–30 秒）。")
     elif tier == "partial":
-        if asr_fits:
+        if asr_on_cpu:
+            label = f"显存 {v} · 翻译用显卡，识别走 CPU"
+            reason = (f"Fun-ASR 只有 CPU 推理，权重约 {a} 进内存、不占显存；"
+                      f"翻译约 {m} 照样上显卡。识别速度约 1 倍实时，长片会比较久。")
+        elif asr_fits:
             label = f"显存 {v} · 识别用显卡，翻译用 CPU"
             reason = (f"识别约 {a} 装得下；翻译约 {m} 加余量超过显存 {v}，"
                       "只能退回 CPU。翻译会明显变慢，建议换更小的翻译权重，"
@@ -371,7 +379,14 @@ def current(force: bool = False) -> dict:
         # 权重清单读不出来也不能让播放器/状态接口跟着挂
         asr_mb, mt_mb = (FALLBACK_ASR_WEIGHTS_MB + ASR_OVERHEAD_MB,
                          FALLBACK_MT_WEIGHTS_MB + MT_OVERHEAD_MB)
-    _plan = plan(probe(force=force), asr_mb, mt_mb, force_cpu=forced_cpu())
+    try:
+        from . import models
+
+        asr_on_cpu = models.asr_spec().get("engine") == "funasr"
+    except Exception:  # noqa: BLE001
+        asr_on_cpu = False
+    _plan = plan(probe(force=force), asr_mb, mt_mb, force_cpu=forced_cpu(),
+                 asr_on_cpu=asr_on_cpu)
     # 回落记录不属于「硬件算出来的档位」，每次回填而不是塞进缓存
     _plan["fallback"] = fallback_note()
     _plan_at = now

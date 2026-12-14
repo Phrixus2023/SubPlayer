@@ -30,6 +30,8 @@ pub struct Snapshot {
     pub ready: bool,
     /// 同类在线台数（含本机）
     pub online: u32,
+    /// 其中从局域网自发现到的台数（不含本机）
+    pub lan: u32,
     /// 是否接入了真实网络（false = 只有本机自己看得见）
     pub linked: bool,
     /// 一句话说明（chip 的 hover 文案用）
@@ -282,6 +284,7 @@ fn set_note(inner: &Arc<Mutex<Snapshot>>, ready: bool, online: u32, linked: bool
     if let Ok(mut g) = inner.lock() {
         g.ready = ready;
         g.online = online;
+        g.lan = 0;
         g.linked = linked;
         g.note = note.to_string();
         // 宿主不可用（还没起来 / 挂了）时中转状态一律清零：留着上一次的
@@ -312,15 +315,21 @@ fn refresh(addr: &str, inner: &Arc<Mutex<Snapshot>>) {
     // 顺序放在前面，是为了让刷新失败的轮次也已经续上租约——网络抖一下不该
     // 让宿主把自己的主人判死。
     let _ = http_req(addr, "POST", "/api/host/ping", Some("{}"));
-    let Some(resp) = http_req(addr, "GET", "/api/apps", None) else {
+    // 只问自己这一条应用：宿主回顶层 online / lan_online 两个标量，
+    // 不用解析 peers 数组（这个极简 HTTP 客户端只认标量）。
+    let Some(resp) = http_req(addr, "GET", "/api/apps?id=subplayer", None) else {
         return;
     };
     let online = json_u32(&resp, "online").unwrap_or(0);
+    let lan = json_u32(&resp, "lan_online").unwrap_or(0);
     let linked = json_bool(&resp, "tracker").unwrap_or(false);
-    let note = if linked {
+    // 措辞按"看得见谁"分三层：同网段邻居 > 接入了网络 > 只有自己
+    let note = if lan > 0 {
+        format!("同类播放器在线 {online} 台（局域网 {lan} 台）")
+    } else if linked {
         format!("同类播放器在线 {online} 台（含你）")
     } else {
-        format!("{online} 台（仅本机可见：把节点卡放到 %APPDATA%\\SubPlayer\\yao\\tracker.card 可接入网络）")
+        format!("{online} 台（仅局域网可见：同网段自动发现，跨网段要 tracker 卡）")
     };
     // 中转状态：宿主没开 relay 时这几个字段是 false / 0 / 空串，UI 据此不显示。
     let relay_on = json_bool(&resp, "relay_on").unwrap_or(false);
@@ -331,6 +340,7 @@ fn refresh(addr: &str, inner: &Arc<Mutex<Snapshot>>) {
     if let Ok(mut g) = inner.lock() {
         g.ready = true;
         g.online = online;
+        g.lan = lan;
         g.linked = linked;
         g.note = note;
         g.relay_on = relay_on;
@@ -434,6 +444,8 @@ fn spawn_host(dir: &Path, child: &Arc<Mutex<Option<Child>>>) {
             let _ = old.wait();
         }
         if let Ok(c) = cmd.spawn() {
+            #[cfg(windows)]
+            crate::winjob::attach(c.id());
             *g = Some(c);
         }
     }
@@ -566,6 +578,13 @@ mod tests {
         let body = r#"{"apps":[{"id":"subplayer","name":"SubPlayer","online":3,"vers":["1.0.2"]}],"ok":true,"self":{},"tracker":true}"#;
         assert_eq!(json_u32(body, "online"), Some(3));
         assert_eq!(json_bool(body, "tracker"), Some(true));
+    }
+
+    #[test]
+    fn parses_lan_count() {
+        let body = r#"{"ok":true,"apps":[],"tracker":false,"online":2,"lan_online":1}"#;
+        assert_eq!(json_u32(body, "online"), Some(2));
+        assert_eq!(json_u32(body, "lan_online"), Some(1));
     }
 
     #[test]

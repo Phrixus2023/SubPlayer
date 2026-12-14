@@ -251,6 +251,7 @@ const HIT_RESCAN: i32 = 11;
 const HIT_RECHECK: i32 = 12;
 const HIT_ROW: i32 = 100; // 100..131 每一行（点名字 = 切这份）
 const HIT_DL: i32 = 1000; // 1000..1031 每行的「下载」按钮
+const HIT_DEL: i32 = 2000; // 2000..2031 每行的「删除 / 确认删除」按钮
 
 /// 交给主线程的动作
 #[derive(Debug, Clone, PartialEq)]
@@ -263,6 +264,8 @@ pub enum Cmd {
     Pick(String),
     /// 让后端挑通路下这份
     Download(String),
+    /// 删掉这份已下载的权重（后端会拒绝「正在用 / 正在下」的那份）
+    Delete(String),
 }
 
 /// 一行权重。组名只在该组第一行给出（空串表示延续上一组）。
@@ -272,9 +275,13 @@ pub struct Row {
     pub label: String,
     pub selected: bool,
     pub key: String,
-    /// 行右侧状态字：已就绪 / 缺失 2.1 GB / 下载中 42% · 魔搭 / 失败…
+    /// 行右侧状态字：已就绪 / 未下载 / 下载中 42% · 魔搭 / 失败…
     pub status: String,
     pub can_download: bool,
+    /// 磁盘上有权重、且没在下载：给「删除」按钮
+    pub can_delete: bool,
+    /// 已经点过一次删除：按钮显示成「确认删除」，4 秒后由主线程收回
+    pub confirm_delete: bool,
 }
 
 /// 运行环境（硬件 + 档位 + 两个侧车实际用的参数）
@@ -736,8 +743,9 @@ fn draw_body(hdc: HDC, inner: &mut Inner, card: RECT) {
             );
             inner.hits.push((id, row));
 
-            // 状态字右对齐；带「下载」按钮时让到按钮左边
-            let status_right = if m.can_download {
+            // 状态字右对齐；右侧有按钮（下载 / 删除）时让到按钮左边
+            let has_btn = m.can_download || m.can_delete;
+            let status_right = if has_btn {
                 row.right - BTN_W - 12
             } else {
                 row.right - 4
@@ -770,6 +778,22 @@ fn draw_body(hdc: HDC, inner: &mut Inner, card: RECT) {
                     Some(btn.right - 16),
                 );
                 inner.hits.push((dl_id, btn));
+            } else if m.can_delete {
+                // 删除是两段式：第二下才真删，按钮在这 4 秒里变成暖色的「确认删除」
+                let btn = rect(row.right - BTN_W - 2, row.top + 5, BTN_W, BTN_H);
+                let del_id = HIT_DEL + i as i32;
+                let hot = matches!(inner.hover, Some(h) if h == del_id);
+                let label = if m.confirm_delete { "确认删除" } else { "删除" };
+                let fg = if m.confirm_delete {
+                    C_WARN
+                } else if hot {
+                    C_TEXT
+                } else {
+                    C_DIM
+                };
+                round_fill(hdc, btn, if hot { C_SURFACE } else { C_RAIL }, ROUND);
+                text(hdc, inner.f_small, label, 0, btn.top + 5, fg, Some(btn.right - 14));
+                inner.hits.push((del_id, btn));
             }
             y += ROW_H;
         }
@@ -780,7 +804,7 @@ fn draw_body(hdc: HDC, inner: &mut Inner, card: RECT) {
     text(
         hdc,
         inner.f_small,
-        "点名字切换，下次转录/翻译生效；缺的权重点「下载」",
+        "点名字切换，下次转录/翻译生效；标 GPU 的显存放不下会自动退 CPU",
         l,
         y,
         C_FAINT,
@@ -887,6 +911,13 @@ fn emit(inner: &mut Inner, id: i32) {
             .get((id - HIT_DL) as usize)
             .filter(|m| m.can_download)
             .map(|m| Cmd::Download(m.key.clone()))
+    } else if (HIT_DEL..HIT_DEL + 32).contains(&id) {
+        inner
+            .view
+            .rows
+            .get((id - HIT_DEL) as usize)
+            .filter(|m| m.can_delete)
+            .map(|m| Cmd::Delete(m.key.clone()))
     } else {
         None
     };

@@ -3,8 +3,10 @@
 两件事分开：**扫清单**（`models/` 目录里有什么）和**存选择**（`work/model_settings.json`）。
 目录长什么样就按这个认：
 
-- **识别模型**：主权重（名字或目录里带 `asr`）+ 同目录的 `mmproj-*.gguf` 投影。
+- **Qwen3 识别模型**：主权重（名字或目录里带 `asr`）+ 同目录的 `mmproj-*.gguf` 投影。
   投影文件名去掉 `mmproj-` 前缀后和主权重同名，就是配套的那份；只有一个投影时也认。
+- **FunASR 识别模型**：同一目录里 `*encoder*.gguf`（声学编码器）+ `*vad*.gguf`（FSMN-VAD）
+  + 一份 LLM 权重（qwen3-0.6b-*.gguf）。三份齐全才算可用，LLM 那行就是选择时的 key。
 - **其余 gguf**：当翻译模型（对话模型，如 Hy-MT3）。
 
 切换只决定「下次启动用哪个」——正在跑的侧车由调用方停掉（见 `main.set_models`），
@@ -19,9 +21,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODELS_DIR = os.path.join(ROOT, "models")
 SETTINGS_FILE = os.path.join(ROOT, "work", "model_settings.json")
 
-# 没设置过时的默认权重（就是之前写死在代码里那两份）
-DEFAULT_ASR = "models/qwen3-asr/Qwen3-ASR-1.7B-Q8_0.gguf"
-DEFAULT_MT = "models/hy-mt3-7b/Hy-MT3-7B-Q4_K_M.gguf"
+# 没设置过时的默认权重：Cohere Transcribe 2 做识别、Hy-MT3 1.8B 做翻译。
+# 这两个是实测下来「质量够用 + 低配机器也跑得动」的组合：
+# 识别 Q8_0 约 2.2 GB、翻译 Q4_K_M 约 1.3 GB，不必上 7B 那套。
+DEFAULT_ASR = "models/cohere-transcribe-2/cohere-transcribe-2-q8_0.gguf"
+DEFAULT_MT = "models/hy-mt3-1.8b/Hy-MT3-1.8B-Q4_K_M.gguf"
 
 
 # ---------- 路径 ----------
@@ -55,7 +59,26 @@ def _size_label(size: int) -> str:
 
 def _looks_like_asr(name: str, folder: str) -> bool:
     words = f"{name} {folder}".lower()
-    return any(tag in words for tag in ("asr", "whisper", "sensevoice", "paraformer"))
+    return any(
+        tag in words
+        for tag in ("asr", "whisper", "sensevoice", "paraformer", "cohere", "transcribe")
+    )
+
+
+def _is_cohere(name: str, folder: str) -> bool:
+    """Cohere Transcribe（CrispASR 的 cohere 后端）：单份 gguf，没有 mmproj 投影。"""
+    words = f"{name} {folder}".lower()
+    return "cohere" in words or "transcribe" in words
+
+
+def _is_encoder(name: str) -> bool:
+    """FunASR 的声学编码器权重（funasr-encoder-f16.gguf）。"""
+    return "encoder" in name.lower()
+
+
+def _is_vad(name: str) -> bool:
+    """FSMN-VAD（fsmn-vad.gguf）。"""
+    return "vad" in name.lower()
 
 
 def _projection_for(name: str, projs: list[str]) -> str | None:
@@ -73,9 +96,10 @@ def _projection_for(name: str, projs: list[str]) -> str | None:
 def scan(models_dir: str = MODELS_DIR, root: str = ROOT) -> dict:
     """扫目录，返回 `{"asr": [...], "mt": [...]}`。
 
-    每项：`{key, name, dir, size, usable, mmproj, note}`；`key` 是仓库内相对路径。
-    识别模型缺 `mmproj` 时 `usable=False` 并给一句 `note`——这种权重 llama-server
-    起不来，界面上要标出来而不是让人选了再报错。
+    每项：`{key, name, dir, size, usable, mmproj, note, engine, enc, vad}`；
+    `key` 是仓库内相对路径，`engine` 是 `qwen3` 或 `funasr`。
+    识别模型缺配套文件时 `usable=False` 并给一句 `note`——这种权重起不来，
+    界面上要标出来而不是让人选了再报错。
     """
     asr: list[dict] = []
     mt: list[dict] = []
@@ -84,12 +108,41 @@ def scan(models_dir: str = MODELS_DIR, root: str = ROOT) -> dict:
 
     for folder, dirs, files in os.walk(models_dir):
         dirs.sort()
+        # ACE Music 的 DiT / 解码器 / LM 权重也放在 models/ 下，
+        # 但它们是音乐引擎的零件，既不是识别也不是翻译模型，别扫进清单
+        rel_parts = _rel(folder, root).lower().split("/")
+        if any(p.startswith("ace-music") for p in rel_parts):
+            dirs[:] = []
+            continue
         ggufs = sorted(f for f in files if f.lower().endswith(".gguf"))
         if not ggufs:
             continue
+        folder_name = os.path.basename(folder)
+        encoder = next((f for f in ggufs if _is_encoder(f)), None)
+        if encoder:
+            # FunASR 组：encoder + LLM + VAD 三件套，整体算一个识别模型。
+            # 编码器和 VAD 不是可选权重，不能落进翻译清单里。
+            vad = next((f for f in ggufs if _is_vad(f)), None)
+            parts = [encoder] + ([vad] if vad else [])
+            for name in [f for f in ggufs if f not in parts]:
+                full = os.path.join(folder, name)
+                entry = {
+                    "key": _rel(full, root),
+                    "name": name,
+                    "dir": _rel(folder, root),
+                    "size": _size_label(os.path.getsize(full)),
+                    "usable": bool(vad),
+                    "mmproj": None,
+                    "note": "" if vad else "缺 FSMN-VAD（fsmn-vad.gguf），起不来",
+                    "engine": "funasr",
+                    "enc": _rel(os.path.join(folder, encoder), root),
+                    "vad": _rel(os.path.join(folder, vad), root) if vad else "",
+                }
+                asr.append(entry)
+            continue
+
         projs = [f for f in ggufs if f.lower().startswith("mmproj")]
         mains = [f for f in ggufs if f not in projs]
-        folder_name = os.path.basename(folder)
         for name in mains:
             full = os.path.join(folder, name)
             is_asr = _looks_like_asr(name, folder_name)
@@ -101,8 +154,16 @@ def scan(models_dir: str = MODELS_DIR, root: str = ROOT) -> dict:
                 "usable": True,
                 "mmproj": None,
                 "note": "",
+                "engine": "qwen3",
+                "enc": "",
+                "vad": "",
             }
             if is_asr:
+                if _is_cohere(name, folder_name):
+                    # Cohere Transcribe 走 CrispASR，不靠 mmproj，一份权重就能跑
+                    entry["engine"] = "cohere"
+                    asr.append(entry)
+                    continue
                 pick = _projection_for(name, projs)
                 if pick:
                     entry["mmproj"] = _rel(os.path.join(folder, pick), root)
@@ -207,16 +268,40 @@ def set_settings(asr: str | None = None, mt: str | None = None,
 
 # ---------- 给推理侧用 ----------
 
+def asr_spec(models_dir: str = MODELS_DIR, settings_file: str = SETTINGS_FILE,
+             root: str = ROOT) -> dict:
+    """当前识别模型跑哪个引擎、用哪些文件。
+
+    `{engine, main, mmproj, enc, vad}`，路径都是绝对路径，缺的项是空串：
+    - `engine=qwen3`：`main` 主权重 + `mmproj` 投影，走 llama-server；
+    - `engine=funasr`：`enc` 声学编码器 + `main` LLM + `vad` FSMN-VAD，走 FunASR 侧车。
+
+    扫不到（权重放在 models/ 之外）时按 qwen3 处理，和旧行为一致。
+    """
+    key = current(models_dir, settings_file, root)["asr"]
+    hit = find(scan(models_dir, root)["asr"], key)
+    spec = {
+        "engine": "qwen3",
+        "main": resolve(key, root) or "",
+        "mmproj": "",
+        "enc": "",
+        "vad": "",
+    }
+    if hit is None:
+        return spec
+    spec["engine"] = hit.get("engine") or "qwen3"
+    for field in ("mmproj", "enc", "vad"):
+        rel = hit.get(field)
+        if rel:
+            spec[field] = resolve(rel, root) or ""
+    return spec
+
+
 def asr_paths(models_dir: str = MODELS_DIR, settings_file: str = SETTINGS_FILE,
               root: str = ROOT) -> tuple[str, str]:
-    """当前识别权重的 (主权重, mmproj)；缺投影时第二项是空串。"""
-    key = current(models_dir, settings_file, root)["asr"]
-    catalog = scan(models_dir, root)
-    hit = find(catalog["asr"], key)
-    if hit and hit["mmproj"]:
-        return resolve(key, root) or "", resolve(hit["mmproj"], root) or ""
-    path = resolve(key, root) or ""
-    return path, ""
+    """当前识别权重的 (主权重, mmproj)。FunASR 模型没有投影，第二项是空串。"""
+    spec = asr_spec(models_dir, settings_file, root)
+    return spec["main"], spec["mmproj"]
 
 
 def mt_path(models_dir: str = MODELS_DIR, settings_file: str = SETTINGS_FILE,

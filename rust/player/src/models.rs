@@ -19,6 +19,8 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 pub enum Kind {
     Asr,
     Mt,
+    /// 音乐生成的权重（ACE Music 的 GGUF 量化包）：不参与识别/翻译二选一
+    Music,
 }
 
 impl Kind {
@@ -26,6 +28,7 @@ impl Kind {
         match self {
             Kind::Asr => "识别模型",
             Kind::Mt => "翻译模型",
+            Kind::Music => "音乐生成",
         }
     }
 
@@ -34,15 +37,16 @@ impl Kind {
         match self {
             Kind::Asr => "asr",
             Kind::Mt => "mt",
+            Kind::Music => "music",
         }
     }
 
     /// 后端模型库里的 `kind` 字段
     pub fn from_field(s: &str) -> Kind {
-        if s == "mt" {
-            Kind::Mt
-        } else {
-            Kind::Asr
+        match s {
+            "mt" => Kind::Mt,
+            "music" => Kind::Music,
+            _ => Kind::Asr,
         }
     }
 
@@ -51,6 +55,7 @@ impl Kind {
         match self {
             Kind::Asr => "下次转录",
             Kind::Mt => "下次翻译",
+            Kind::Music => "下次生成音乐",
         }
     }
 }
@@ -273,6 +278,8 @@ impl Catalog {
         match kind {
             Kind::Asr => &self.asr,
             Kind::Mt => &self.mt,
+            // 音乐权重不在扫描清单里（由模型库 + 音乐引擎状态管）
+            Kind::Music => &[],
         }
     }
 
@@ -280,6 +287,7 @@ impl Catalog {
         match kind {
             Kind::Asr => &self.current_asr,
             Kind::Mt => &self.current_mt,
+            Kind::Music => "",
         }
     }
 
@@ -292,6 +300,7 @@ impl Catalog {
         match kind {
             Kind::Asr => self.running_asr,
             Kind::Mt => self.running_mt,
+            Kind::Music => false,
         }
     }
 
@@ -377,7 +386,14 @@ pub struct LibModel {
     pub name: String,
     /// 人话大小（整个模型，如 `2.4 GB`）
     pub size: String,
+    /// 权重格式（按文件后缀，如 `GGUF`）
+    pub format: String,
+    /// 第一份文件的文件名（单文件模型拿它跟「当前在用哪份」对号）
+    pub file: String,
     pub note: String,
+    /// 这个模型本身跑在哪种硬件上（`GPU` / `CPU`，后端 model_lib 给的）。
+    /// Fun-ASR 的侧车只有 CPU 构建，所以它永远是 CPU；其余 GGUF 都上显卡。
+    pub device: String,
     /// 模型所在的目录（判断「当前选中的是不是这个模型」用）
     pub dir: String,
     /// 所有文件都到齐了
@@ -419,7 +435,8 @@ impl LibModel {
                 }
             }
             "done" if self.exists => "已就绪".to_string(),
-            _ => format!("缺失 {}", self.size),
+            // 容量已经跟在名字后面了，这里不再重复一遍大小
+            _ => "未下载".to_string(),
         }
     }
 
@@ -472,6 +489,28 @@ impl Library {
         Ok(())
     }
 
+    /// 删掉一个模型已下载的权重（正在用 / 正在下的会被后端拒，理由是原文）
+    pub fn delete(ep: &Endpoint, model: &str) -> Result<String, String> {
+        let mut body = Value::object();
+        body.set("key", Value::from(model));
+        let resp = http::post_json(ep, "/api/models/delete", &body.to_json(), TIMEOUT)?;
+        if !resp.is_ok() {
+            return Err(format!("HTTP {}：{}", resp.status, brief(&resp.text())));
+        }
+        let v = Value::parse(&resp.text());
+        let n = v
+            .as_ref()
+            .and_then(|x| x.get("removed"))
+            .and_then(|x| x.as_f64())
+            .unwrap_or(0.0) as u64;
+        let freed = v
+            .as_ref()
+            .and_then(|x| x.get("freed"))
+            .and_then(|x| x.as_f64())
+            .unwrap_or(0.0);
+        Ok(format!("已删除 {n} 份权重（释放 {:.1} GB）", freed / 1024.0 / 1024.0 / 1024.0))
+    }
+
     pub fn of_kind(&self, kind: Kind) -> impl Iterator<Item = &LibModel> {
         self.models.iter().filter(move |i| i.kind == kind)
     }
@@ -492,7 +531,10 @@ fn item_from_json(v: &Value) -> Option<LibModel> {
         kind,
         name: v.get("name").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
         size: v.get("size").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
+        format: v.get("format").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
+        file: v.get("file").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
         note: v.get("note").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
+        device: v.get("device").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
         dir: v.get("dir").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
         exists: v.get("exists").and_then(|x| x.as_bool()).unwrap_or(false),
         state: v.get("state").and_then(|x| x.as_str()).unwrap_or("missing").to_string(),

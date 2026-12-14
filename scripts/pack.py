@@ -32,10 +32,14 @@ ITEMS = [
     (ROOT / "app", "app", "Python 后端"),
     (ROOT / "docs", "docs", "帮助文档与截图"),
     (ROOT / "vendor" / "llama", "vendor/llama", "llama.cpp 侧车"),
+    (ROOT / "vendor" / "funasr", "vendor/funasr", "FunASR llama.cpp 侧车（CPU）"),
     (ROOT / "vendor" / "mpv", "vendor/mpv", "libmpv"),
     (ROOT / "vendor" / "ffmpeg", "vendor/ffmpeg", "ffmpeg / ffprobe"),
-    # OCR 权重只有 31 MB，但不随包带的话新机器上的「模型」面板也下不到它——
+    # OCR 权重只有 25 MB，但不随包带的话新机器上的「模型」面板也下不到它——
     # 识图会直接报「OCR 模型缺失」。ASR / 翻译权重几个 GB，仍走应用内下载。
+    # 音乐生成用的 audio.cpp 服务端。分发包里必须是 Vulkan 版（体积比 CUDA 版小一半，
+    # 且不依赖 cublas/cufft 那几个上百 MB 的库）；backend.txt 决定运行时用哪个后端。
+    (ROOT / "tools" / "audiocpp" / "dist", "tools/audiocpp/dist", "audio.cpp 服务端（Vulkan）"),
     (ROOT / "models" / "ocr", "models/ocr", "PP-OCR 权重（识图必需）"),
     (ROOT / "LICENSE", "LICENSE", ""),
     (ROOT / "requirements.txt", "requirements.txt", ""),
@@ -54,11 +58,15 @@ REQUIRED = [
     "vendor/python/Lib/site-packages/onnxruntime/__init__.py",
     "vendor/python/Lib/site-packages/av/__init__.py",
     "vendor/llama/llama-server.exe",
+    "vendor/funasr/llama-funasr-cli.exe",
     "vendor/mpv/libmpv-2.dll",
     "vendor/ffmpeg/bin/ffmpeg.exe",
     "vendor/ffmpeg/bin/ffprobe.exe",
     "models/ocr/det.onnx",
     "models/ocr/rec.onnx",
+    "tools/audiocpp/dist/audiocpp_server.exe",
+    "tools/audiocpp/dist/backend.txt",
+    "tools/audiocpp/dist/vulkan-1.dll",
     "docs/help-zh.html",
 ]
 

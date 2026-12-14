@@ -1,0 +1,34 @@
+<Configuration>
+  <VGpu>Enable</VGpu>
+  <Networking>Enable</Networking>
+  <MemoryInMB>8192</MemoryInMB>
+  <MappedFolders>
+    <!-- 安装包：只读挂进去，不会复制一份 -->
+    <MappedFolder>
+      <HostFolder>D:\Work\OpenCodeProject\subtrans\dist\installer</HostFolder>
+      <SandboxFolder>C:\installer</SandboxFolder>
+      <ReadOnly>true</ReadOnly>
+    </MappedFolder>
+    <!-- 测试脚本 -->
+    <MappedFolder>
+      <HostFolder>D:\Work\OpenCodeProject\subtrans\scripts\sandbox</HostFolder>
+      <SandboxFolder>C:\sandbox</SandboxFolder>
+      <ReadOnly>true</ReadOnly>
+    </MappedFolder>
+    <!-- 样本片：没有就跳过播放，只验安装与启动 -->
+    <MappedFolder>
+      <HostFolder>D:\Work\OpenCodeProject\subtrans\samples</HostFolder>
+      <SandboxFolder>C:\samples</SandboxFolder>
+      <ReadOnly>true</ReadOnly>
+    </MappedFolder>
+    <!-- 结果回写：日志和截图落这里，沙箱关掉也不丢 -->
+    <MappedFolder>
+      <HostFolder>D:\Work\OpenCodeProject\subtrans\.tmp\sandbox-out</HostFolder>
+      <SandboxFolder>C:\out</SandboxFolder>
+      <ReadOnly>false</ReadOnly>
+    </MappedFolder>
+  </MappedFolders>
+  <LogonCommand>
+    <Command>powershell.exe -ExecutionPolicy Bypass -NoProfile -File C:\sandbox\smoke.ps1</Command>
+  </LogonCommand>
+</Configuration>

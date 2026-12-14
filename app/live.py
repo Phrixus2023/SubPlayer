@@ -96,6 +96,19 @@ PLATFORM_SPECS: tuple[dict, ...] = (
 DOUYIN_SPEC = PLATFORM_SPECS[0]
 _SPEC_BY_KEY = {s["key"]: s for s in PLATFORM_SPECS}
 
+# 电视 / 广播那种「本来就是直链」的地址：不解析、不套平台，直接中转给 mpv。
+# hosts 留空——它不该被 detect_platform 认出来（那儿的报错还要列平台名）。
+DIRECT_SPEC = {"key": "direct", "name": "电视/广播", "hosts": (), "referer": ""}
+_SPEC_BY_KEY["direct"] = DIRECT_SPEC
+
+# 这些后缀的地址不用问任何平台，自己就是能播的流
+_DIRECT_SUFFIX = (".m3u8", ".flv", ".mp3", ".aac", ".m4a", ".mp4")
+
+
+def is_direct_stream(url: str) -> bool:
+    path = urllib.parse.urlparse((url or "").strip()).path.lower()
+    return path.endswith(_DIRECT_SUFFIX) or ".m3u8" in (url or "").lower()
+
 # enter 接口的固定参数（抄的是网页版的请求）
 BASE_QUERY = {
     "aid": "6383",
@@ -148,13 +161,16 @@ def parse_room(text: str) -> tuple[str, str]:
     s = (text or "").strip()
     if not s:
         raise LiveError("还没填直播间地址")
-    m = re.search(r"live\.douyin\.com/(\d{5,})", s)
+    # 数字后面不能紧跟字母数字（用 ASCII 类，`\w` 会把中文也算进去）：
+    # `live.douyin.com/3666666vivi` 这种「数字打头的抖音号」不能被截成
+    # `3666666`，否则拿一个不存在的房间号去解析，明明在播也会报「没找到」。
+    m = re.search(r"live\.douyin\.com/(\d{5,})(?![A-Za-z0-9_])", s)
     if m:
         return "rid", m.group(1)
     # 抖音号形式的房间地址（如 live.douyin.com/yall1102）：StreamCap 支持，
     # 网页版也真能打开；只认纯数字会把这种地址当成短链，最后拿到的是内部
     # 数字 ID，再拿去解析就找不到房间了。
-    m = re.search(r"live\.douyin\.com/([A-Za-z0-9_]{2,32})(?:[/?#]|$)", s)
+    m = re.search(r"live\.douyin\.com/([A-Za-z0-9_]{2,32})(?=[\s/?#\"'）】]|$)", s)
     if m:
         return "rid", m.group(1)
     if re.fullmatch(r"[A-Za-z0-9_]{2,32}", s):
@@ -315,17 +331,31 @@ def _enter(op: urllib.request.OpenerDirector, rid: str) -> dict:
         raise LiveError("抖音返回的不是 JSON，可能改版了") from e
 
 
-def resolve(text: str) -> dict:
+def resolve(text: str, title: str = "") -> dict:
     """完整解析：地址 → 直链。
 
     先走 StreamGet（StreamCap 同款）。抖音在 StreamGet 不可用时还能退回
     自研的 enter 接口；其他平台没有兜底，StreamGet 报什么就原样带给用户。
     返回的 ``room_id`` 是不透明会话 token，播放器/录制端凭它回调本机中转。
+
+    电视/广播给的本身就是 m3u8/flv，不走任何平台解析，直接建会话。
     """
     global _sg_down_at
 
     known, source, token = _source_of(text)
     kind, value = parse_room(source)
+    if kind == "url" and is_direct_stream(value):
+        out = {
+            "url": value,
+            "quality": "直连",
+            "title": title or "",
+            "platform": "direct",
+            "platform_name": DIRECT_SPEC["name"],
+        }
+        if ".m3u8" in value.lower():
+            out["hls"] = value
+        out["room_id"] = token or _new_session(DIRECT_SPEC, value, out)
+        return out
     if kind == "url":
         spec = known or detect_platform(value)
         # 只有抖音的 App 短链值得跟跳转；其他平台跟一次只会白等。
@@ -726,14 +756,58 @@ def open_stream(room: str, attempts: int = 2):
     ) from last
 
 
-def pump(resp, chunk: int = 64 * 1024):
-    """把已经连上的上游响应原样倒出去；客户端断开时上游一起关掉。"""
+def pump(resp, chunk: int = 256 * 1024, room: str = ""):
+    """把已经连上的上游响应原样倒出去；客户端断开时上游一起关掉。
+
+    给了 ``room`` 就顺手记一笔字节数，`/api/live/speed/<room>` 用它算拉流速度
+    （界面上那行「↓ x MB/s」打开直播时就在看这个数）。
+    """
     with resp:
         while True:
             block = resp.read(chunk)
             if not block:
                 break
+            if room:
+                note_bytes(room, len(block))
             yield block
+
+
+# ---- 拉流速度：滑动窗口累计字节 ----
+
+# 4 秒窗口：够平滑，又不会把「刚卡了 2 秒」糊掉
+_SPEED_WINDOW = 4.0
+_speed_samples: dict[str, list[tuple[float, int]]] = {}
+_speed_lock = threading.Lock()
+
+
+def note_bytes(room: str, nbytes: int) -> None:
+    now = time.time()
+    with _speed_lock:
+        samples = _speed_samples.setdefault(room, [])
+        samples.append((now, nbytes))
+        cut = now - _SPEED_WINDOW - 1.0
+        while samples and samples[0][0] < cut:
+            samples.pop(0)
+        # 一场直播最多留两屏窗口，防止长时间开着把内存拖大
+        if len(samples) > 4096:
+            del samples[:-2048]
+        if len(_speed_samples) > 64:
+            for old in [k for k, v in _speed_samples.items() if not v][:32]:
+                _speed_samples.pop(old, None)
+
+
+def speed_bps(room: str) -> float:
+    """最近 4 秒的平均拉流速率（字节/秒）；没有数据时返回 0。"""
+    now = time.time()
+    with _speed_lock:
+        samples = [s for s in (_speed_samples.get(room) or []) if s[0] >= now - _SPEED_WINDOW]
+    if not samples:
+        return 0.0
+    span = now - samples[0][0]
+    if span < 0.4:
+        # 刚开始拉（一个采样的跨度太小），把分母托到 0.4 秒，别报一个爆表的值
+        span = 0.4
+    return sum(n for _, n in samples) / span
 
 
 # ---- HLS：重写播放列表，分片仍由本机带请求头中转 ----
@@ -741,6 +815,8 @@ def pump(resp, chunk: int = 64 * 1024):
 _HLS_TTL = 30 * 60.0
 _HLS_MAX_TOKENS = 1024
 _hls_tokens: dict[str, tuple[float, str, dict]] = {}
+# 令牌 → 这场直播的会话 token（算拉流速度时用来归堆）
+_token_room: dict[str, str] = {}
 _hls_lock = threading.Lock()
 _URI_ATTR = re.compile(r'URI="([^"]+)"')
 
@@ -754,24 +830,38 @@ def _url_suffix(url: str) -> str:
     return ""
 
 
-def register_hls_url(url: str, headers: dict | None = None) -> str:
-    """登记一个允许经本机 HLS 接口访问的 CDN URL，返回随机令牌。"""
+def register_hls_url(url: str, headers: dict | None = None, room: str = "") -> str:
+    """登记一个允许经本机 HLS 接口访问的 CDN URL，返回随机令牌。
+
+    ``room`` 是这场直播的会话 token：分片经本机中转时按它累计字节，
+    界面上那个「↓ x MB/s」才对得上号。
+    """
     now = time.time()
     with _hls_lock:
         expired = [k for k, (exp, _, _) in _hls_tokens.items() if exp <= now]
         for k in expired:
             _hls_tokens.pop(k, None)
+            _token_room.pop(k, None)
         if len(_hls_tokens) >= _HLS_MAX_TOKENS:
             # 正常一路直播只保留最近几张播放列表的分片；极端情况下先清最旧的。
             for k in sorted(_hls_tokens, key=lambda k: _hls_tokens[k][0])[:128]:
                 _hls_tokens.pop(k, None)
+                _token_room.pop(k, None)
         token = secrets.token_urlsafe(24)
         _hls_tokens[token] = (
             now + _HLS_TTL,
             url,
             dict(headers or _pull_headers()[0]),
         )
+        if room:
+            _token_room[token] = room
         return token
+
+
+def hls_room(token: str) -> str:
+    """令牌属于哪场直播（没登记过就返回空串）。"""
+    with _hls_lock:
+        return _token_room.get(token, "")
 
 
 def take_hls_url(token: str) -> tuple[str, dict]:
@@ -794,12 +884,14 @@ def rewrite_playlist(
     local_base_url: str,
     register=register_hls_url,
     headers: dict | None = None,
+    room: str = "",
 ) -> str:
     """把 m3u8 里的 URI 全部换成本机令牌地址。
 
     ``cdn_base_url`` 用于解析相对分片地址（应是播放列表的最终响应 URL），
     ``local_base_url`` 是写给 mpv 的本机后端 origin。``headers`` 是后续分片
-    请求要带的头（不同平台的 CDN 要求不一样）。
+    请求要带的头（不同平台的 CDN 要求不一样）。``room`` 会记在令牌上，
+    分片流经本机时按它累计字节，用来算界面上那行拉流速度。
     """
     local_base = local_base_url.rstrip("/")
     master = "#EXT-X-STREAM-INF" in text
@@ -810,7 +902,10 @@ def rewrite_playlist(
         if urllib.parse.urlparse(absolute).scheme not in ("http", "https"):
             # 播放列表来自外部 CDN，不能借它让本机访问 file/data 等协议。
             raise LiveError("HLS 播放列表包含不支持的资源地址")
-        token = register(absolute, headers)
+        if room:
+            token = register(absolute, headers, room)
+        else:
+            token = register(absolute, headers)
         kind = ".m3u8" if playlist else _url_suffix(absolute)
         return f"{local_base}/api/live/hls/{token}{kind}"
 

@@ -9,10 +9,13 @@
 实现刻意绕开 rapidocr/opencv/paddle 那一整串依赖（装下来近 100MB），
 只用项目里本来就有的 onnxruntime + numpy + av：
 
-  det  → PP-OCRv4 mobile 检测模型，只用来算「哪里像文字」的概率图；
+  det  → PP-OCRv5 mobile 检测模型，只用来算「哪里像文字」的概率图；
          行/列切分直接用投影，字幕这种横排文本足够，省掉 DB 的轮廓后处理
          （那一步要 pyclipper + shapely，而它们只为真斜框服务）。
-  rec  → PP-OCRv4 mobile 识别模型，CTC 贪心解码，字典存在 onnx 元数据里。
+  rec  → PP-OCRv4 japan mobile 识别模型，CTC 贪心解码，字典存在 onnx 元数据里。
+         识别没有跟着换成 v5 mobile：v5 的多语种 rec 在动画日文上实测更差
+         （「飛鳥ケンジ」认成「飛鳥ケンン」、「地球防衛軍基地」三个字错），
+         v4 japan 是专为日文训的；v5 只保留了检测那半（误检少、速度也快）。
 """
 from __future__ import annotations
 

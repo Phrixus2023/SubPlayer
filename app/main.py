@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import logging
 import os
+import threading
 import time
 from logging.handlers import RotatingFileHandler
 from typing import Literal
@@ -203,6 +204,11 @@ def status():
         "translate_model": os.path.basename(translate_model_path() or ""),
         "languages": LANG_NAMES,
         "asr_languages": ASR_LANGS,
+        # 本进程的真实根目录与录制默认目录。端口被别的实例占着时，播放器
+        # 靠它判断「连上的后端是不是我这一份」——不是就换端口自己起，
+        # 免得录制的文件悄悄写到另一个安装目录里。
+        "root": ROOT,
+        "recordings": os.path.join(ROOT, "work", "recordings"),
         # 这台机器能怎么跑（串行/并行/CPU）：界面据此提示，播放器模型面板也显示
         "plan": hardware.current(),
     }
@@ -492,6 +498,8 @@ class LiveReq(Schema):
     extra = "forbid"
 
     url: str = ""
+    # 电视/广播这类直链没有平台标题，界面把频道名带过来
+    title: str = ""
 
 
 def _models_payload() -> dict:
@@ -530,7 +538,6 @@ def set_models(req: ModelsReq):
     实际推理的是 B，出了问题根本查不出来。停掉不影响已有任务数据，下次转录/翻译自动重启。
     """
     from . import models as models_mod
-    from .asr_engine import get_engine
 
     # 必须先于任何设置写入/侧车停止检查；闸门持有任务锁直到切换结束，
     # 与 submit/resume 的状态迁移互斥，避免检查后刚好挤进新任务。
@@ -544,9 +551,10 @@ def set_models(req: ModelsReq):
 
             stopped = []
             if after["asr"] != before["asr"]:
-                eng = get_engine()
-                if eng.ready:
-                    eng.unload()
+                # 引擎可能整个换了（Qwen3 ⇄ FunASR）：两个都停，别让旧侧车继续占显存
+                from .asr_engine import unload_all
+
+                if unload_all():
                     stopped.append("识别")
                 log.info("识别模型切到 %s", after["asr"])
             if after["mt"] != before["mt"]:
@@ -589,6 +597,255 @@ def models_download(req: ModelDownloadReq):
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     return {"job": job}
+
+
+@app.post("/api/models/delete")
+def models_delete(req: ModelDownloadReq):
+    """删掉一个模型已下载的权重（模型名，不是文件路径）。
+
+    正在用的那一份、正在下载的那一份都会被拒，理由直接回给界面显示。
+    """
+    from . import model_lib
+
+    try:
+        return model_lib.remove(req.key)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    except RuntimeError as e:
+        raise HTTPException(409, str(e)) from e
+
+
+class MusicCreateReq(Schema):
+    """生成一首歌：描述必填，其余按官方 API 的默认值。"""
+
+    extra = "forbid"
+
+    caption: str
+    lyrics: str = ""
+    duration: float = 60.0
+    seed: int = -1
+    abc: bool = False
+    # 以下都是可选的透传参数，空着就用官方默认
+    bpm: float | None = None
+    keyscale: str = ""
+    timesignature: str = ""
+    max_duration: float | None = None
+    steps: int | None = None
+    sampler: str = ""
+    cfg_scale: float | None = None
+    redo: int | None = None
+    streaming: bool | None = None
+    score: str = ""
+    concurrency: int | None = None
+
+
+class MusicExportReq(Schema):
+    extra = "forbid"
+
+    id: str
+    format: str = "wav"
+
+
+class MusicRenameReq(Schema):
+    extra = "forbid"
+
+    id: str
+    title: str
+
+
+class MusicWeightReq(Schema):
+    extra = "forbid"
+
+    file: str
+
+
+@app.post("/api/music/weights/active")
+def music_weight_active(req: MusicWeightReq):
+    """换 ACE Music 的量化包（q8_0 / q4_0 / f16），下次启动服务生效。"""
+    from . import music
+
+    try:
+        return music.set_weight(req.file)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    except RuntimeError as e:
+        raise HTTPException(409, str(e)) from e
+
+
+@app.post("/api/music/weights/file")
+def music_weight_file_delete(req: MusicWeightReq):
+    """删掉某一份没在用的量化包。"""
+    from . import music
+
+    try:
+        return music.remove_weight_file(req.file)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e)) from e
+    except RuntimeError as e:
+        raise HTTPException(409, str(e)) from e
+
+
+class MusicSongReq(Schema):
+    extra = "forbid"
+
+    id: str
+
+
+class MusicActionReq(Schema):
+    extra = "forbid"
+
+    action: Literal["start", "stop"]
+
+
+@app.get("/api/music/state")
+def music_state():
+    """ACE Music 旁挂引擎的全貌：装没装、服务状态、权重、曲库。"""
+    from . import music
+
+    return music.state()
+
+
+@app.post("/api/music/service")
+def music_service(req: MusicActionReq):
+    """起/停音乐引擎（audio.cpp）。启动要加载 6.3 GB 权重，所以后台进行、立刻返回。"""
+    from . import music
+
+    try:
+        return music.start() if req.action == "start" else music.stop()
+    except RuntimeError as e:
+        raise HTTPException(409, str(e)) from e
+
+
+@app.post("/api/music/create")
+def music_create(req: MusicCreateReq):
+    """提交一首歌，立刻返回 id；进度走 `/api/music/progress`。"""
+    from . import music
+
+    if not req.caption.strip():
+        raise HTTPException(400, "描述不能为空")
+    options = {
+        "bpm": req.bpm,
+        "keyscale": req.keyscale,
+        "timesignature": req.timesignature,
+        "max_duration": req.max_duration,
+        "steps": req.steps,
+        "sampler": req.sampler,
+        "cfg_scale": req.cfg_scale,
+        "redo": req.redo,
+        "streaming": req.streaming,
+        "score": req.score,
+        "concurrency": req.concurrency,
+    }
+    try:
+        return music.create(req.caption.strip(), req.lyrics, req.duration, req.seed, req.abc, options)
+    except RuntimeError as e:
+        raise HTTPException(409, str(e)) from e
+
+
+@app.get("/api/music/progress")
+def music_progress(id: str = ""):
+    """一首歌到哪了：状态、已生成秒数、当前阶段。"""
+    from . import music
+
+    if not id:
+        raise HTTPException(400, "缺 id")
+    return music.progress(id)
+
+
+@app.post("/api/music/save")
+def music_save(req: MusicSongReq):
+    """把成品从服务取回来落到 `work/music/`，返回本地文件路径。"""
+    from . import music
+
+    try:
+        return music.save(req.id)
+    except RuntimeError as e:
+        raise HTTPException(409, str(e)) from e
+
+
+@app.post("/api/music/delete")
+def music_delete(req: MusicSongReq):
+    """从本地曲库删一首（连带删掉落盘的 mp3）。"""
+    from . import music
+
+    try:
+        return music.remove(req.id)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    except RuntimeError as e:
+        raise HTTPException(409, str(e)) from e
+
+
+@app.get("/api/music/cover")
+def music_cover(id: str = ""):
+    """这首歌的封面（直接回 PNG 字节）。"""
+    from . import music
+
+    if not id:
+        raise HTTPException(400, "缺 id")
+    try:
+        data = music.cover(id)
+    except RuntimeError as e:
+        raise HTTPException(409, str(e)) from e
+    return Response(data, media_type="image/png")
+
+
+@app.post("/api/music/export")
+def music_export(req: MusicExportReq):
+    """把已取回的音频转成 wav / flac。"""
+    from . import music
+
+    try:
+        return music.export(req.id, req.format)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    except RuntimeError as e:
+        raise HTTPException(409, str(e)) from e
+
+
+@app.post("/api/music/rename")
+def music_rename(req: MusicRenameReq):
+    """改曲库里的显示名。"""
+    from . import music
+
+    try:
+        return music.rename(req.id, req.title)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.get("/api/music/score")
+def music_score(id: str = ""):
+    """这首歌的 ABC 谱（文本）。没谱返回空串，界面据此提示。"""
+    from . import music
+
+    if not id:
+        raise HTTPException(400, "缺 id")
+    return music.score(id)
+
+
+@app.post("/api/music/score/save")
+def music_score_save(req: MusicSongReq):
+    """把谱另存成 .abc，放在 mp3 旁边。"""
+    from . import music
+
+    try:
+        return music.save_score(req.id)
+    except RuntimeError as e:
+        raise HTTPException(409, str(e)) from e
+
+
+@app.post("/api/music/weights/delete")
+def music_weights_delete():
+    """删掉 ACE Music 的整个权重目录（服务在跑时拒绝）。"""
+    from . import music
+
+    try:
+        return music.remove_weights()
+    except RuntimeError as e:
+        raise HTTPException(409, str(e)) from e
 
 
 class OcrFrameReq(Schema):
@@ -690,7 +947,7 @@ def live_resolve(req: LiveReq, request: Request):
     from . import live
 
     try:
-        out = live.resolve(req.url)
+        out = live.resolve(req.url, req.title)
     except live.LiveError as e:
         raise HTTPException(400, str(e)) from e
     except Exception as e:  # noqa: BLE001
@@ -704,6 +961,18 @@ def live_resolve(req: LiveReq, request: Request):
         base = str(request.base_url).rstrip("/")
         out = {**out, "play_url": f"{base}/api/live/stream/{room}"}
     return out
+
+
+@app.get("/api/live/presets")
+def live_presets(kind: str = "tv"):
+    """电视 / 广播的预置频道（M3U 文本，播放器直接按两行一组读）。"""
+    from . import iptv
+
+    return Response(
+        content=iptv.m3u(kind),
+        media_type="text/plain; charset=utf-8",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/api/live/stream/{room}")
@@ -733,7 +1002,7 @@ def live_stream(room: str, request: Request):
                 pass
         raise HTTPException(502, str(flv_error)) from flv_error
     return StreamingResponse(
-        live.pump(stream),
+        live.pump(stream, room=room),
         media_type="video/x-flv",
         headers={"Cache-Control": "no-store"},
     )
@@ -748,7 +1017,9 @@ def _live_hls_room(room: str, request: Request):
         text = upstream.read(2 * 1024 * 1024).decode("utf-8-sig", "replace")
         upstream.close()
         local_origin = str(request.base_url).rstrip("/")
-        playlist = live.rewrite_playlist(text, cdn_url, local_origin, headers=headers)
+        playlist = live.rewrite_playlist(
+            text, cdn_url, local_origin, headers=headers, room=room
+        )
     except live.LiveError as e:
         raise HTTPException(502, str(e)) from e
     except Exception as e:  # noqa: BLE001
@@ -774,6 +1045,7 @@ def live_hls_resource(token_with_suffix: str, request: Request):
         raise HTTPException(502, f"读取直播资源失败：{e}") from e
 
     cdn_url = upstream.geturl()
+    room = live.hls_room(token)
     is_playlist = (
         token_with_suffix.lower().endswith(".m3u8")
         or ".m3u8" in cdn_url.split("?", 1)[0].lower()
@@ -781,9 +1053,15 @@ def live_hls_resource(token_with_suffix: str, request: Request):
     if is_playlist:
         try:
             text = upstream.read(2 * 1024 * 1024).decode("utf-8-sig", "replace")
+            if room:
+                live.note_bytes(room, len(text))
             headers = live.take_hls_url(token)[1]
             playlist = live.rewrite_playlist(
-                text, cdn_url, str(request.base_url).rstrip("/"), headers=headers
+                text,
+                cdn_url,
+                str(request.base_url).rstrip("/"),
+                headers=headers,
+                room=room,
             )
         finally:
             upstream.close()
@@ -794,10 +1072,42 @@ def live_hls_resource(token_with_suffix: str, request: Request):
         )
 
     return StreamingResponse(
-        live.pump(upstream),
+        live.pump(upstream, room=room),
         media_type="video/mp2t" if ".ts" in cdn_url else "application/octet-stream",
         headers={"Cache-Control": "no-store"},
     )
+
+
+@app.get("/api/live/level/{room}")
+def live_level(room: str):
+    """这场直播当前的响度（0~1）与 dB，给频谱条用。
+
+    第一次问就把只解音频的 ffmpeg 拉起来，读本机中转的同一条流；
+    没人问 20 秒自动收掉。
+    """
+    from . import live_level as meter
+
+    return meter.level(room)
+
+
+@app.post("/api/live/level/stop/{room}")
+def live_level_stop(room: str):
+    """停掉某个房间的响度表（切台/停播时）。"""
+    from . import live_level as meter
+
+    return meter.stop(room)
+
+
+@app.get("/api/live/speed/{room}")
+def live_speed(room: str):
+    """这场直播最近 4 秒的拉流速度（字节/秒）。
+
+    播放器底栏那行「↓ x MB/s」每秒问一次——它量的就是本机中转真正从 CDN
+    搬回来的字节，卡不卡一眼看得出来。
+    """
+    from . import live
+
+    return {"bps": round(live.speed_bps(room))}
 
 
 class LiveStatusReq(Schema):
@@ -1009,3 +1319,34 @@ def job_offset(job_id: str, req: OffsetReq):
     except KeyError as e:
         raise HTTPException(404, "任务不存在") from e
     return {"offset": job.sub_offset}
+
+
+def _watch_parent() -> None:
+    """播放器没了（关窗口、崩溃、被安装程序收掉），后端也别赖着。
+
+    播放器拉起后端时把自身 pid 放进 SUBT_PARENT_PID。这里等它退出，先把音乐
+    引擎收掉，再硬退——不然 pythonw 会一直占着安装目录里的 vendor\\python，
+    覆盖安装删不掉文件，升级就失败。
+    """
+    raw = os.environ.get("SUBT_PARENT_PID", "").strip()
+    if os.name != "nt" or not raw.isdigit():
+        return
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    synchronize = 0x00100000
+    handle = kernel32.OpenProcess(synchronize, False, int(raw))
+    if not handle:
+        return
+    kernel32.WaitForSingleObject(handle, 0xFFFFFFFF)
+    try:
+        from . import audiocpp
+
+        if audiocpp.running():
+            audiocpp.stop()
+    except Exception:
+        pass
+    os._exit(0)
+
+
+threading.Thread(target=_watch_parent, name="parent-watch", daemon=True).start()

@@ -1,0 +1,33 @@
+<Configuration>
+  <!-- 干净机器验证：装完能起来就是通过。渲染用 Mesa 软件 OpenGL 兜底，
+       因为沙盒直通的 Intel 老驱动会让 OpenGL 上下文直接崩。 -->
+  <VGpu>Enable</VGpu>
+  <Networking>Enable</Networking>
+  <MemoryInMB>8192</MemoryInMB>
+  <MappedFolders>
+    <!-- 安装包 -->
+    <MappedFolder>
+      <HostFolder>D:\Work\OpenCodeProject\subtrans\dist\installer</HostFolder>
+      <SandboxFolder>C:\installer</SandboxFolder>
+      <ReadOnly>true</ReadOnly>
+    </MappedFolder>
+    <!-- Mesa 软件 OpenGL 的两个 DLL -->
+    <MappedFolder>
+      <HostFolder>D:\Work\OpenCodeProject\subtrans\.tmp\sandbox-kit</HostFolder>
+      <SandboxFolder>C:\kit</SandboxFolder>
+      <ReadOnly>true</ReadOnly>
+    </MappedFolder>
+    <!-- 测试样本 -->
+    <MappedFolder>
+      <HostFolder>D:\Work\OpenCodeProject\subtrans\samples</HostFolder>
+      <SandboxFolder>C:\samples</SandboxFolder>
+      <ReadOnly>true</ReadOnly>
+    </MappedFolder>
+    <!-- 截图和日志回写 -->
+    <MappedFolder>
+      <HostFolder>D:\Work\OpenCodeProject\subtrans\.tmp\sandbox-out</HostFolder>
+      <SandboxFolder>C:\out</SandboxFolder>
+      <ReadOnly>false</ReadOnly>
+    </MappedFolder>
+  </MappedFolders>
+</Configuration>

@@ -30,9 +30,17 @@ pub fn session_dir() -> PathBuf {
 }
 
 /// 从当前 exe 往上找含 `app\main.py` 的目录（和后端起后端时同一套判定）。
-fn install_root() -> Option<PathBuf> {
+pub fn install_root() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     crate::backend::find_project_root(&exe)
+}
+
+/// 录像的默认目录：和后端 `app/live_rec.py` 的 `OUT_DIR` 同构，
+/// 就是安装根目录下的 `work/recordings`。
+pub fn default_record_dir() -> PathBuf {
+    install_root()
+        .map(|root| root.join("work").join("recordings"))
+        .unwrap_or_else(|| PathBuf::from("work").join("recordings"))
 }
 
 /// 老目录有、新目录还没有时，把小文件搬一份过去。

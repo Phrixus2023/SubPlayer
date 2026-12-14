@@ -8,7 +8,7 @@ Your media never leaves its original path — nothing is copied, nothing is uplo
 
 Windows 10/11 · Rust + egui + libmpv for the UI · Python backend bound to `127.0.0.1` only · llama.cpp for local inference
 
-**Download:** [SubPlayer 0.8.0 installer](https://github.com/Phrixus2023/SubPlayer/releases/download/v0.8.0/SubPlayer-0.8.0-Setup.exe) (Windows, 252 MB; Python runtime, ffmpeg and OCR weights included, model weights download in-app).
+**Download:** [latest SubPlayer installer](https://github.com/Phrixus2023/SubPlayer/releases/latest) (Windows, 270 MB; Python runtime, ffmpeg, OCR weights and the music engine included; model weights download in-app).
 
 **English** · [中文](README.zh-CN.md)
 
@@ -26,6 +26,7 @@ The UI ships in 11 languages and you can switch at any time in Settings. The sam
 - **Resumable.** Cancel, crash, or shut down and it stops on a ~20 s window boundary; hit **Continue** and it picks up from there instead of re-chewing the whole file.
 - **One layout discipline.** On-screen subtitles and the exported ASS share the same parameters and line-breaking rules (30 CJK characters, 70 Latin characters per line, max two lines), so what looks right on screen looks the same in the file.
 - **Text burned into the picture is capturable.** One click reads the frame for hard subtitles and signs, or the whole film can be scanned automatically (one frame every 2 seconds); the result becomes **its own track and never overwrites an existing line**, can be dragged into place, and is remembered in `.ass.ocr.tsv` alongside the subtitles.
+- **Local music generation too.** The Music tab turns the centre into a generation view (caption, lyrics, duration, BPM, key, time signature). It runs on a bundled GGUF engine over Vulkan — no torch, no second runtime — and the result is a local mp3 in the same list you play from.
 
 ## Interface
 
@@ -71,12 +72,23 @@ You can also edit in place over the picture: click a displayed subtitle, type, p
 
 ## Playlist and live list
 
-The handle on the left opens three tabs: **Video / Live / Audio**:
+The handle on the left opens three tabs: **Play / Live / Music**. Audio files sit in the Play tab next
+to videos and are marked with a ♪ prefix:
 
-- **Drag to reorder**: hold a card, drop it on another card, the list swaps immediately; ordering stays inside one tab
+- **Drag to reorder**: hold a card, drop it on another card, the list swaps immediately; audio and video share one page, so they mix freely
 - Click a title to play; the right-click menu offers transcribe, open task, cancel / resume, remove from list, close current task
 - "Remove from list" also clears that file's transcription task record; the video and saved subtitle on disk are left alone
 - Each live row is one stream address, with a status dot for on air / off air / unreachable; right-click for auto-record and delete
+
+## Music generation
+
+The **Music** tab is not only a list — switching to it swaps the centre for the generation view: caption, lyrics, duration, BPM, key and time signature on the left, service state and the song list on the right.
+
+- **Engine:** bundled `audiocpp_server` (audio.cpp, GGUF + Vulkan). Nothing to install, no PyTorch, no Python inference stack; it can fall back to CPU when VRAM is short
+- **Weights are not in the installer:** Settings → Models → Music generation offers **Q8_0 (6.3 GB, most accurate lyrics)** and **Q4_0 (4.6 GB, tight VRAM)**, downloaded from ModelScope → HF mirror → HuggingFace. A downloaded row reads “ready”, the one loaded by the engine reads “in use”
+- **Generation:** fill in a caption (lyrics optional), default 3 minutes; tick “score first” to have ABC notation written before rendering, viewable and exportable as `.abc`
+- **Results:** converted to mp3 under `work/music/songs`, played from the shared bottom control bar; right-click for rename, wav / flac export, score export, folder, delete
+- **VRAM discipline:** the engine holds 5–6 GB, so it stops itself after about 30 s idle and hands VRAM back to the player and to ASR/MT; click the service button again when you want more
 
 ## Quick start
 
@@ -113,8 +125,11 @@ python -m venv .venv
 
 Model list:
 
-- `models/qwen3-asr/` — Qwen3-ASR-1.7B (GGUF Q8\_0, about 2.0 GB, multilingual ASR)
-- `models/hy-mt3-7b/` — Tencent Hunyuan Hy-MT3-7B (GGUF Q4\_K\_M, about 4.8 GB, dedicated MT, Apache 2.0)
+- `models/qwen3-asr/` — Qwen3-ASR-1.7B (GGUF Q8\_0, about 2.0 GB, multilingual ASR, GPU)
+- `models/fun-asr-nano/` — Alibaba Fun-ASR-Nano (encoder + Qwen3-0.6B + FSMN-VAD, about 1.2 GB, zh/en/ja + Chinese dialects, CPU-only)
+- `models/hy-mt3-7b/` — Tencent Hunyuan Hy-MT3-7B (GGUF Q4\_K\_M, about 4.8 GB, dedicated MT, Apache 2.0, GPU)
+- `models/hy-mt3-1.8b/` — Tencent Hunyuan Hy-MT3-1.8B (GGUF Q4\_K\_M, about 1.3 GB, lightweight MT for tight VRAM, GPU)
+- `models/ace-music-v1-flash/` — ACE Music v1 Flash (GGUF: `-q8_0` about 6.3 GB or `-q4_0` about 4.6 GB, song generation, GPU over Vulkan). Download both from Settings → Models → Music generation; the installer ships neither
 
 ### 4. Launch
 
@@ -180,6 +195,7 @@ Not in the repo: `models/`, `vendor/llama/`, `work/`, `logs/`, `.venv/`, `rust/p
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `SUBT_PORT` | 8765 | Backend port; bind address is fixed at `127.0.0.1`. `start.py` turns it into `--workbench-url` |
+| `SUBTRANS_LOCAL_BASE` | the backend's own port | Origin the backend uses for its **self-calls** (spectrum ffmpeg, recording readback, local URLs handed to mpv). The player sets it when spawning the backend, so a backend pushed to 8766/8767 still talks to itself and keeps working |
 | `SUBT_ASR_PORT` | 8091 | ASR sidecar port |
 | `SUBT_MT_PORT` | 8090 | Translation service port |
 | `SUBT_MT_MODEL` | `models/hy-mt3-7b/…gguf` | Translation weight path |
@@ -203,6 +219,14 @@ Limits (all real, stated up front so you don't trip over them):
 - **Scope**: personal, local use. No web workbench, no LAN sharing, no remote uploads. Moving machines means installing a fresh copy there.
 - **Live streams**: Douyin resolution depends on the platform's auth and risk control and may break at any time — an experimental feature.
 - **What OCR trades off**: manual **OCR** reads only the frame at the playhead, at higher precision; **Scan whole film** samples one frame every 2 seconds and needs the same text on two consecutive frames before it records anything, so a momentary flash can be missed and pure digits/symbols are dropped as debris. Clean, high-contrast static text works best; scrolling credits, motion blur and low-res frames will mangle characters, so treat it as a first pass and fix records afterwards.
+
+## Release
+
+```
+pwsh -File scripts\release.ps1 -Version 0.9.5
+```
+
+One command does the whole chain: bump the version in `Cargo.toml` and `installer/subplayer.iss`, rebuild the player, stage `dist/SubPlayer`, compile the Inno Setup installer, then verify it. Verification installs silently into `.tmp\relcheck-<ver>` (never your real install directory), launches it with a blank `APPDATA` / `LOCALAPPDATA` / `USERPROFILE` so it behaves like a fresh machine, checks the backend endpoints (model list still empty, music engine present but weights missing, TV/radio presets, port autonomy), then reinstalls **while the player is still running** — the upgrade path that used to fail because the leftover `pythonw`/`yaoapp` locked `vendor\python` — confirms the interpreter survived, uninstalls, restores your existing uninstall record and Start-menu shortcut, and confirms the copy you already have is byte-identical. Flags: `-NoVerify` (package only), `-OnlyVerify` (re-verify an existing installer).
 
 ## Tests
 

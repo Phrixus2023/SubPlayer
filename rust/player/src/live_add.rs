@@ -586,11 +586,13 @@ fn hide_window(hwnd: HWND) {
 // 按钮行顺势下移。这样不用第二个窗口，也不会有浮层盖住按钮、层级打架的问题，
 // 收起后卡片又回到一行的高度。
 
-/// 面板整体矩形（始终按展开状态算，收起时只是不画、窗口变矮）
+/// 面板整体矩形（3 列，行数按平台个数算；收起时只是不画、窗口变矮）
 fn pick_rect() -> (i32, i32, i32, i32) {
     let l = PAD;
     let t = FIELD_Y + FIELD_H + PICK_GAP;
-    (l, t, l + PICK_W, t + PICK_H)
+    let rows = ((PLATFORMS.len() as i32) + PICK_COLS - 1) / PICK_COLS;
+    let h = PICK_PAD * 2 + PICK_ROW_H * rows.max(1);
+    (l, t, l + PICK_W, t + h)
 }
 
 /// 第 idx 个平台格子的矩形
@@ -632,8 +634,8 @@ fn row_y(pick_open: bool) -> i32 {
 }
 
 /// 窗口客户区高度：按面板开合算，收起就是常量 H
-fn dialog_h(pick_open: bool) -> i32 {
-    if pick_open {
+fn dialog_h() -> i32 {
+    if with_state(|i| i.pick_open).unwrap_or(false) {
         row_y(true) + BTN_H + BOTTOM
     } else {
         H
@@ -652,7 +654,21 @@ unsafe fn set_pick_open(open: bool) {
         i.pick_open = open;
         i.pick_hover = None;
     });
-    let h = dialog_h(open);
+    resize_to_contents(hwnd);
+    // 面板的格子都画在弹窗自己身上，焦点仍应留在输入框里，用户能接着打字；
+    // 收起时也是同一套逻辑。
+    if let Some(field) = with_state(|i| i.field) {
+        let _ = SetFocus(field);
+    }
+    let _ = InvalidateRect(hwnd, null(), false);
+}
+
+/// 按「当前面板内容」重算窗口高度并摆回屏幕上。
+///
+/// 高度变化只改下沿，左上角不动，所以里的输入框、按钮都不会跳位；
+/// 只有按钮行随 `row_y` 下移。往下长会顶出屏幕时把窗口整体上移一点。
+unsafe fn resize_to_contents(hwnd: HWND) {
+    let h = dialog_h();
     let mut r = RECT::default();
     if GetWindowRect(hwnd, &mut r) == 0 {
         return;
@@ -673,12 +689,6 @@ unsafe fn set_pick_open(open: bool) {
     );
     let rgn = CreateRoundRectRgn(0, 0, W + 1, h + 1, ROUND, ROUND);
     SetWindowRgn(hwnd, rgn, true);
-    // 面板的格子都画在弹窗自己身上，焦点仍应留在输入框里，用户能接着打字；
-    // 收起时也是同一套逻辑。
-    if let Some(field) = with_state(|i| i.field) {
-        let _ = SetFocus(field);
-    }
-    let _ = InvalidateRect(hwnd, null(), false);
 }
 
 /// 选中某个平台：换输入框前缀/提示、收起面板、焦点还给输入框
@@ -852,8 +862,8 @@ unsafe fn paint(hwnd: HWND, hdc: HDC) {
         TextOutW(mem, PAD + 1, HINT_Y, hint.as_ptr(), hint.len() as i32 - 1);
     }
 
-    // 平台面板：3×3 铺在输入区下面。底下一块浅色圆角板，格子里放平台名，
-    // 当前平台用强调色 + 淡底，鼠标停的那格用实底。
+    // 面板：3 列铺在输入区下面。底下一块浅色圆角板，格子里放平台名，
+    // 当前平台用强调色，鼠标停的那格用实底。
     if pick_open {
         let (pl, pt, pr, pb) = pick_rect();
         let pbg = CreateSolidBrush(rgb(C_SURFACE));
@@ -1305,6 +1315,7 @@ impl LiveAdd {
                 i.hover = None;
                 i.pressed = None;
                 i.picking = None;
+                i.pick_hover = None;
                 i.msg.clear();
                 i.busy = false;
                 // 基线对齐「此刻鼠标按没按着」：弹窗多半是被这次点击打开的，

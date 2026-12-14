@@ -241,6 +241,7 @@ const TABLE: &[(&str, [&str; 10])] = &[
     ("实验", ["Experimental", "実験的", "실험적", "Эксперимент", "Expérimental", "Experimentell", "Experimental", "Experimental", "Sperimentale", "آزمایشی"]),
     ("关", ["Off", "オフ", "꺼짐", "Выкл.", "Désactivé", "Aus", "Desactivado", "Desativado", "Disattivato", "خاموش"]),
     ("仅局域网", ["LAN only", "LAN のみ", "LAN 전용", "Только LAN", "LAN uniquement", "Nur LAN", "Solo LAN", "Apenas LAN", "Solo LAN", "فقط شبکه محلی"]),
+    ("局域网", ["LAN", "LAN", "LAN", "LAN", "LAN", "LAN", "LAN", "LAN", "LAN", "LAN"]),
     ("节点", ["nodes", "ノード", "노드", "узлов", "nœuds", "Knoten", "nodos", "nós", "nodi", "گره"]),
     ("新建转录…", ["New transcription…", "新規文字起こし…", "새 전사…", "Новая расшифровка…", "Nouvelle transcription…", "Neue Transkription…", "Nueva transcripción…", "Nova transcrição…", "Nuova trascrizione…", "رونویسی جدید…"]),
     ("跟随系统", ["Follow system", "システムに従う", "시스템 설정", "Как в системе", "Suivre le système", "Systemeinstellung", "Seguir el sistema", "Seguir o sistema", "Segui il sistema", "پیروی از سیستم"]),

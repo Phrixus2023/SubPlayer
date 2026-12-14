@@ -127,7 +127,11 @@ fn visuals() -> Visuals {
     v.window_corner_radius = CornerRadius::same(R_WIN);
     v.menu_corner_radius = CornerRadius::same(R_CARD);
     v.selection.bg_fill = ACCENT.gamma_multiply(0.35);
-    v.selection.stroke = Stroke::new(1.0, TEXT);
+    // 输入框获得焦点时，egui 用 selection.stroke 给整个框描一圈；默认是近白色 TEXT，
+    // 在深色底上就是一道刺眼的白边。这里换成悬停时那档蓝（ACCENT 系），
+    // 聚焦只是「亮一格」，不再跳白。颜色不能再暗下去：选中文字的前景色也取自这里，
+    // 压到 0.7 倍会和选区底色糊在一起。
+    v.selection.stroke = Stroke::new(1.0, ACCENT);
     v.hyperlink_color = ACCENT;
     v.warn_fg_color = WARN;
     v.error_fg_color = Color32::from_rgb(240, 120, 120);

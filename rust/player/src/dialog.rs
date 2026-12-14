@@ -8,7 +8,7 @@
 //! 原生调用能把 owner 传进去，对话框是模态的，也不会另起 Python/tkinter 进程。
 
 #[allow(unused_imports)] // pick_media_files 暂时没有入口（「添加」按钮已撤），留着备用
-pub use imp::{pick_folder, pick_media_files, pick_subtitle, save_subtitle_as};
+pub use imp::{message, pick_folder, pick_media_files, pick_subtitle, save_subtitle_as};
 
 #[cfg(windows)]
 mod imp {
@@ -69,6 +69,36 @@ mod imp {
     /// 把一段字符串变成 Win32 要的 `\0` 结尾 UTF-16
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// 一个原生提示框（只有一个「确定」）。
+    ///
+    /// 「录制信息」这类只读内容不适合再开一个浮窗：模态对话框最省事，也不会
+    /// 和录制面板、菜单抢焦点。
+    pub fn message(owner: isize, title: &str, body: &str) {
+        #[link(name = "user32")]
+        extern "system" {
+            // 和 main.rs 里启动失败那个声明保持同一套类型，否则链接器没问题、
+            // 编译器会给一条 clashing_extern_declarations 警告。
+            fn MessageBoxW(
+                hwnd: *mut std::ffi::c_void,
+                text: *const u16,
+                caption: *const u16,
+                ty: u32,
+            ) -> i32;
+        }
+        const MB_OK: u32 = 0x0000_0000;
+        const MB_ICONINFORMATION: u32 = 0x0000_0040;
+        let body_w = wide(body);
+        let title_w = wide(title);
+        unsafe {
+            MessageBoxW(
+                owner as *mut std::ffi::c_void,
+                body_w.as_ptr(),
+                title_w.as_ptr(),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
     }
 
     /// 可一次选择多个媒体文件；取消或失败返回空列表。
@@ -459,5 +489,9 @@ mod imp {
 
     pub fn pick_folder(_owner: isize, _title: &str) -> Option<PathBuf> {
         None
+    }
+
+    pub fn message(_owner: isize, title: &str, body: &str) {
+        eprintln!("{title}: {body}");
     }
 }

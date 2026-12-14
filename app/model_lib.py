@@ -51,9 +51,27 @@ SOURCE_ORDER = ["魔搭", "HF 镜像", "HuggingFace"]
 
 # 界面上的「一行」= 一个模型（MODELS）；一个模型可能由多份文件组成（LIB），
 # 比如识别模型 = 主权重 + mmproj 投影。下载以模型为单位：点一次就把缺的文件全补齐。
+# `device` 是这个模型**本身的**硬件归属：GGUF 侧车能不能上显卡。
+# Fun-ASR-Nano 的 llama-funasr 只有 CPU 构建，其余都是 llama-server（Vulkan/CUDA）；
+# 显卡装不下时 GPU 模型会自动退回 CPU，实际档位看「运行环境」那一行。
 MODELS = {
-    "qwen3-asr": {"kind": "asr", "name": "Qwen3-ASR-1.7B", "note": "识别 · 多语言"},
-    "hy-mt3-7b": {"kind": "mt", "name": "Hy-MT3-7B", "note": "翻译 · 中英日"},
+    "qwen3-asr": {"kind": "asr", "name": "Qwen3-ASR-1.7B", "note": "识别 · 多语言", "device": "GPU"},
+    "fun-asr-nano": {"kind": "asr", "name": "Fun-ASR-Nano", "note": "识别 · 中英日 + 方言", "device": "CPU"},
+    "cohere-transcribe-2": {
+        "kind": "asr", "name": "Cohere Transcribe 2", "note": "识别 · 14 语种 · 词级时间戳",
+        "device": "GPU",
+    },
+    "hy-mt3-7b": {"kind": "mt", "name": "Hy-MT3-7B", "note": "翻译 · 中英日", "device": "GPU"},
+    "hy-mt3-1.8b": {"kind": "mt", "name": "Hy-MT3-1.8B", "note": "翻译 · 中英日 · 轻量", "device": "GPU"},
+    # 音乐生成：官方公开的两个 GGUF 量化包，一份一个模型（界面上两行，选哪份就用哪份）
+    "ace-music-q8": {
+        "kind": "music", "name": "ACE Music v1 Flash Q8_0",
+        "note": "音乐生成 · 歌词最准", "device": "GPU",
+    },
+    "ace-music-q4": {
+        "kind": "music", "name": "ACE Music v1 Flash Q4_0",
+        "note": "音乐生成 · 省显存", "device": "GPU",
+    },
 }
 
 # 每份文件：模型名（MODELS 的键）、仓库内相对 key（和 models.scan 的 key 一致）、字节数、三个源上的 repo
@@ -81,6 +99,49 @@ LIB = [
         "note": "投影",
     },
     {
+        "model": "fun-asr-nano",
+        "key": "models/fun-asr-nano/funasr-encoder-f16.gguf",
+        "size": 469331008,
+        "repos": {
+            "魔搭": "FunAudioLLM/Fun-ASR-Nano-GGUF",
+            "HF 镜像": "FunAudioLLM/Fun-ASR-Nano-GGUF",
+            "HuggingFace": "FunAudioLLM/Fun-ASR-Nano-GGUF",
+        },
+        "note": "声学编码器",
+    },
+    {
+        "model": "fun-asr-nano",
+        "key": "models/fun-asr-nano/qwen3-0.6b-q8_0.gguf",
+        "size": 804753280,
+        "repos": {
+            "魔搭": "FunAudioLLM/Fun-ASR-Nano-GGUF",
+            "HF 镜像": "FunAudioLLM/Fun-ASR-Nano-GGUF",
+            "HuggingFace": "FunAudioLLM/Fun-ASR-Nano-GGUF",
+        },
+        "note": "LLM 解码器",
+    },
+    {
+        "model": "fun-asr-nano",
+        "key": "models/fun-asr-nano/fsmn-vad.gguf",
+        "size": 1720512,
+        "repos": {
+            "魔搭": "FunAudioLLM/fsmn-vad-GGUF",
+            "HF 镜像": "FunAudioLLM/fsmn-vad-GGUF",
+            "HuggingFace": "FunAudioLLM/fsmn-vad-GGUF",
+        },
+        "note": "FSMN-VAD 切段",
+    },
+    {
+        "model": "cohere-transcribe-2",
+        "key": "models/cohere-transcribe-2/cohere-transcribe-2-q8_0.gguf",
+        "size": 2313732064,
+        "repos": {
+            "HF 镜像": "cstr/cohere-transcribe-2.0-GGUF",
+            "HuggingFace": "cstr/cohere-transcribe-2.0-GGUF",
+        },
+        "note": "Q8_0 权重",
+    },
+    {
         "model": "hy-mt3-7b",
         "key": "models/hy-mt3-7b/Hy-MT3-7B-Q4_K_M.gguf",
         "size": 5145531232,
@@ -90,6 +151,39 @@ LIB = [
             "HuggingFace": "tencent/Hy-MT3-7B-GGUF",
         },
         "note": "翻译权重",
+    },
+    {
+        "model": "hy-mt3-1.8b",
+        "key": "models/hy-mt3-1.8b/Hy-MT3-1.8B-Q4_K_M.gguf",
+        "size": 1348432160,
+        "repos": {
+            "魔搭": "Tencent-Hunyuan/Hy-MT3-1.8B-GGUF",
+            "HF 镜像": "tencent/Hy-MT3-1.8B-GGUF",
+            "HuggingFace": "tencent/Hy-MT3-1.8B-GGUF",
+        },
+        "note": "翻译权重",
+    },
+    {
+        "model": "ace-music-q8",
+        "key": "models/ace-music-v1-flash/ace-music-v1-flash-q8_0.gguf",
+        "size": 6772986560,
+        "repos": {
+            "魔搭": "audio-cpp/ACE-Music-V1-Flash-GGUF",
+            "HF 镜像": "audio-cpp/ACE-Music-V1-Flash-GGUF",
+            "HuggingFace": "audio-cpp/ACE-Music-V1-Flash-GGUF",
+        },
+        "note": "Q8_0 单文件权重",
+    },
+    {
+        "model": "ace-music-q4",
+        "key": "models/ace-music-v1-flash/ace-music-v1-flash-q4_0.gguf",
+        "size": 4889678528,
+        "repos": {
+            "魔搭": "audio-cpp/ACE-Music-V1-Flash-GGUF",
+            "HF 镜像": "audio-cpp/ACE-Music-V1-Flash-GGUF",
+            "HuggingFace": "audio-cpp/ACE-Music-V1-Flash-GGUF",
+        },
+        "note": "Q4_0 单文件权重",
     },
 ]
 
@@ -256,9 +350,14 @@ def inventory() -> list[dict]:
                 "kind": meta["kind"],
                 "name": meta["name"],
                 "note": meta.get("note", ""),
+                "device": meta.get("device", ""),
                 "dir": os.path.dirname(entries[0]["key"]),
                 "size": _size_label(total),
                 "bytes": total,
+                # 权重格式按文件后缀取（现在全是 .gguf，将来丢 .onnx 进来也不会说错）
+                "format": os.path.splitext(entries[0]["key"])[1].lstrip(".").upper(),
+                # 单文件模型（音乐的两份量化包）用它跟「当前在用的是哪份」对号
+                "file": os.path.basename(entries[0]["key"]),
                 "exists": exists,
                 "state": state,
                 "source": source,
@@ -541,3 +640,58 @@ def start(model: str) -> dict:
         "state": "started",
         "missing": [e["key"] for e in missing],
     }
+
+
+def remove(model: str) -> dict:
+    """删掉这个模型已下载的权重（连同空出来的目录），返回删了几份、腾了多少字节。
+
+    两条保护：正在下载/探测的不让删（线程还在写文件），当前识别或翻译选中的
+    不让删（删了下次转录直接报「缺少文件」，用户会以为程序坏了）。
+    没有「回收站」：权重都能重新下，删了就是删了。
+    """
+    meta = MODELS.get(model)
+    if meta is None:
+        raise ValueError(f"模型库里没有这个模型：{model}")
+    entries = _files_of(model)
+    if not entries:
+        raise ValueError(f"这个模型没有登记权重文件：{model}")
+    for e in entries:
+        job = _job(e["key"]) or {}
+        if job.get("state") in ("probing", "downloading"):
+            raise RuntimeError("这个模型正在下载，等它下完或失败后再删")
+
+    from . import models as _models
+
+    here = {os.path.abspath(abs_path(e["key"])) for e in entries}
+    in_use = {
+        os.path.abspath(p)
+        for p in (*_models.asr_paths(), _models.mt_path())
+        if p
+    }
+    if here & in_use:
+        raise RuntimeError(
+            "这个模型正在使用（当前识别或翻译选的就是它）：先把那一栏换成别的模型再删"
+        )
+
+    removed = 0
+    freed = 0
+    for e in entries:
+        path = abs_path(e["key"])
+        if not os.path.isfile(path):
+            continue
+        size = os.path.getsize(path)
+        try:
+            os.remove(path)
+        except OSError as err:
+            raise RuntimeError(f"删除 {os.path.basename(path)} 失败：{err}") from err
+        removed += 1
+        freed += size
+        with _LOCK:
+            _JOBS.pop(e["key"], None)
+    # 目录空了顺手收掉，models/ 下不留空壳文件夹（非空会抛，忽略即可）
+    for folder in {os.path.dirname(abs_path(e["key"])) for e in entries}:
+        try:
+            os.rmdir(folder)
+        except OSError:
+            pass
+    return {"model": model, "removed": removed, "freed": freed}

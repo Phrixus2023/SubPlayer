@@ -56,21 +56,25 @@ const MA_ACTIVATE: LRESULT = 1;
 const LRESULT_0: LRESULT = 0;
 
 // ---- 尺寸 ----
-const W: i32 = 352;
-const H: i32 = 270;
-const PAD: i32 = 18;
-const TITLE_Y: i32 = 14;
-const AUTO_Y: i32 = 48;
-const ROW_H: i32 = 30;
-const FMT_LABEL_Y: i32 = 88;
-const FMT_Y: i32 = 104;
-const CHIP_H: i32 = 28;
-const DIR_LABEL_Y: i32 = 142;
-const DIR_Y: i32 = 158;
-const DIR_H: i32 = 28;
-const NOTE_Y: i32 = 198;
-const BTN_Y: i32 = 222;
-const BTN_H: i32 = 30;
+// 纵向按「标题 / 分隔线 / 一行开关 / 两组（标签 + 控件） / 说明 / 按钮」排，
+// 每组之间留 14 px、标签和控件之间留 7 px：以前标签贴着控件只差 1 px，
+// 一行行挤在一起，看着很闷。
+const W: i32 = 380;
+const H: i32 = 318;
+const PAD: i32 = 20;
+const TITLE_Y: i32 = 18;
+const HEAD_LINE_Y: i32 = 52;
+const AUTO_Y: i32 = 66;
+const ROW_H: i32 = 34;
+const FMT_LABEL_Y: i32 = 114;
+const FMT_Y: i32 = 136;
+const CHIP_H: i32 = 30;
+const DIR_LABEL_Y: i32 = 180;
+const DIR_Y: i32 = 202;
+const DIR_H: i32 = 30;
+const NOTE_Y: i32 = 244;
+const BTN_Y: i32 = 268;
+const BTN_H: i32 = 32;
 
 // ---- 配色（与 theme.rs / 其它浮窗一致）----
 const C_PANEL: (u8, u8, u8) = (23, 26, 31);
@@ -117,7 +121,7 @@ pub struct View {
     pub busy: bool,
     /// 0 flv / 1 mp4 / 2 mkv / 3 ts
     pub fmt: u8,
-    /// 空 = 默认 work/recordings
+    /// 空 = 默认录制目录（面板显示成绝对路径）
     pub dir: String,
 }
 
@@ -244,7 +248,7 @@ fn auto_rect() -> (i32, i32, i32, i32) {
 }
 
 fn chip_rect(i: usize) -> (i32, i32, i32, i32) {
-    let gap = 6;
+    let gap = 8;
     let usable = W - PAD * 2 - gap * 3;
     let cw = usable / 4;
     let l = PAD + i as i32 * (cw + gap);
@@ -252,21 +256,21 @@ fn chip_rect(i: usize) -> (i32, i32, i32, i32) {
 }
 
 fn dir_rect() -> (i32, i32, i32, i32) {
-    let pick_w = 64;
-    (PAD, DIR_Y, W - PAD - pick_w - 6, DIR_Y + DIR_H)
+    let pick_w = 66;
+    (PAD, DIR_Y, W - PAD - pick_w - 8, DIR_Y + DIR_H)
 }
 
 fn pick_rect() -> (i32, i32, i32, i32) {
-    let pick_w = 64;
+    let pick_w = 66;
     (W - PAD - pick_w, DIR_Y, W - PAD, DIR_Y + DIR_H)
 }
 
 fn primary_rect() -> (i32, i32, i32, i32) {
-    (W - PAD - 108, BTN_Y, W - PAD, BTN_Y + BTN_H)
+    (W - PAD - 112, BTN_Y, W - PAD, BTN_Y + BTN_H)
 }
 
 fn close_rect() -> (i32, i32, i32, i32) {
-    (W - PAD - 108 - 8 - 64, BTN_Y, W - PAD - 108 - 8, BTN_Y + BTN_H)
+    (W - PAD - 112 - 10 - 66, BTN_Y, W - PAD - 112 - 10, BTN_Y + BTN_H)
 }
 
 fn hit(x: i32, y: i32) -> Option<u8> {
@@ -301,6 +305,8 @@ struct Inner {
     title_font: HFONT,
     main_font: HFONT,
     small_font: HFONT,
+    /// 区块小标题（「录制格式」「录制路径」）：比正文小一号，才看得出是标签
+    label_font: HFONT,
 }
 
 thread_local! {
@@ -385,6 +391,58 @@ unsafe fn text(hdc: HDC, font: HFONT, s: &str, x: i32, y: i32, c: (u8, u8, u8)) 
     sz.cx
 }
 
+/// 一行文本的像素宽（居中、截断都要先量）
+unsafe fn measure(hdc: HDC, font: HFONT, s: &str) -> i32 {
+    SelectObject(hdc, font);
+    let t = wide(s);
+    let mut sz = SIZE::default();
+    GetTextExtentPoint32W(hdc, t.as_ptr(), t.len() as i32 - 1, &mut sz);
+    sz.cx
+}
+
+/// 在矩形里横竖都居中写字（按钮、格式片都用它，别各算各的）
+unsafe fn text_center(
+    hdc: HDC,
+    font: HFONT,
+    s: &str,
+    r: (i32, i32, i32, i32),
+    c: (u8, u8, u8),
+) -> i32 {
+    SelectObject(hdc, font);
+    let t = wide(s);
+    let mut sz = SIZE::default();
+    GetTextExtentPoint32W(hdc, t.as_ptr(), t.len() as i32 - 1, &mut sz);
+    let x = r.0 + ((r.2 - r.0) - sz.cx) / 2;
+    // cy 含字体内部行距，按它居中比按字号估更准
+    let y = r.1 + ((r.3 - r.1) - sz.cy) / 2;
+    text(hdc, font, s, x, y, c)
+}
+
+/// 装不下就截尾加「…」，按像素宽而不是字数（中英文混排宽度差一倍）
+unsafe fn fit_text(hdc: HDC, font: HFONT, s: &str, max_w: i32) -> String {
+    if measure(hdc, font, s) <= max_w {
+        return s.to_string();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    for keep in (1..chars.len()).rev() {
+        let head: String = chars[..keep].iter().collect();
+        let cand = format!("{head}…");
+        if measure(hdc, font, &cand) <= max_w {
+            return cand;
+        }
+    }
+    "…".to_string()
+}
+
+/// 路径留空时显示**后端真正会写入的目录**（绝对路径）。
+///
+/// 以前这里写的是「默认（work/recordings）」这种相对文案：开发版和安装版
+/// 同时开着、端口撞在一起时，录像会落到另一个安装目录里，用户看着面板
+/// 完全发现不了。绝对路径是第一眼就能核对的东西。
+fn default_dir_text() -> String {
+    path_text(&crate::appenv::default_record_dir().display().to_string())
+}
+
 /// 路径太长只留尾巴
 fn path_text(s: &str) -> String {
     const MAX: usize = 36;
@@ -412,95 +470,95 @@ unsafe fn paint(hwnd: HWND, hdc: HDC) {
     round_fill(mem, 0, 0, w, h, C_PANEL, ROUND);
     round_frame(mem, 1, 1, w - 1, h - 1, C_PANEL, C_BORDER, ROUND);
 
-    let (view, hover, pressed, title_font, main_font, small_font) = match with_state(|i| {
-        (
-            i.view.clone(),
-            i.hover,
-            i.pressed,
-            i.title_font,
-            i.main_font,
-            i.small_font,
-        )
-    }) {
-        Some(v) => v,
-        None => {
-            DeleteObject(bmp);
-            DeleteDC(mem);
-            return;
-        }
-    };
+    let (view, hover, pressed, title_font, main_font, small_font, label_font) =
+        match with_state(|i| {
+            (
+                i.view.clone(),
+                i.hover,
+                i.pressed,
+                i.title_font,
+                i.main_font,
+                i.small_font,
+                i.label_font,
+            )
+        }) {
+            Some(v) => v,
+            None => {
+                DeleteObject(bmp);
+                DeleteDC(mem);
+                return;
+            }
+        };
 
     SetBkMode(mem, TRANSPARENT);
 
-    // 标题 + 这一场的名字（右边，太长就截）
-    text(mem, title_font, "录制", PAD, TITLE_Y, C_TEXT);
-    if view.recording {
-        circle(mem, PAD + 46, TITLE_Y + 10, 4, C_DANGER);
-    }
-    let name = if view.name.is_empty() {
-        "这场直播".to_string()
-    } else {
-        let n: String = view.name.chars().take(14).collect();
-        if view.name.chars().count() > 14 {
-            format!("{n}…")
+    // 标题行：左边「录制」，右边这一场的名字（占不下就按像素截）
+    let title_w = text(mem, title_font, "录制", PAD, TITLE_Y, C_TEXT);
+    {
+        let full = if view.name.is_empty() {
+            "这场直播".to_string()
         } else {
-            n
+            view.name.clone()
+        };
+        let left_limit = PAD + title_w + 24;
+        let right = W - PAD;
+        let avail = (right - left_limit).max(0);
+        let dot_w = if view.recording { 14 } else { 0 };
+        let shown = fit_text(mem, small_font, &full, (avail - dot_w).max(0));
+        let nw = measure(mem, small_font, &shown);
+        let nx = right - nw;
+        if view.recording {
+            circle(mem, nx - 12, TITLE_Y + 11, 4, C_DANGER);
         }
-    };
-    let name_x = PAD + if view.recording { 60 } else { 44 };
-    text(mem, small_font, &name, name_x, TITLE_Y + 2, C_FAINT);
+        text(mem, small_font, &shown, nx, TITLE_Y + 3, C_FAINT);
+    }
 
-    // 开播时自动录制：开关
+    // 标题下面一条细线：把「这是哪个窗口」和下面的设置分开
+    round_fill(mem, PAD, HEAD_LINE_Y, W - PAD, HEAD_LINE_Y + 1, C_BORDER, 1);
+
+    // 开播时自动录制：整行当按钮，右边是开关
     let row = auto_rect();
     if hover == Some(HIT_AUTO) {
-        round_fill(mem, row.0 + 2, row.1, row.2 - 2, row.3, C_SURFACE, ROUND);
+        round_fill(mem, row.0, row.1, row.2, row.3, C_SURFACE, ROUND);
     }
     text(
         mem,
         main_font,
         "开播时自动录制",
-        row.0 + 6,
-        row.1 + 7,
+        row.0 + 10,
+        row.1 + (ROW_H - 20) / 2 + 1,
         C_TEXT,
     );
     {
         let on = view.auto;
-        let track_l = row.2 - 8 - 40;
-        let track_t = row.1 + 5;
+        let track_l = row.2 - 10 - 40;
+        let track_t = row.1 + (ROW_H - 20) / 2;
         round_fill(mem, track_l, track_t, track_l + 40, track_t + 20, if on { C_ACCENT } else { C_RAIL }, ROUND);
         let knob = if on { track_l + 30 } else { track_l + 10 };
         circle(mem, knob, track_t + 10, 7, if on { C_WHITE } else { C_FAINT });
     }
 
-    // 录制格式
-    text(mem, small_font, "录制格式", PAD, FMT_LABEL_Y, C_FAINT);
+    // 录制格式：小标签 + 四个等宽片
+    text(mem, label_font, "录制格式", PAD, FMT_LABEL_Y, C_FAINT);
     for (i, label) in FORMATS.iter().enumerate() {
         let r = chip_rect(i);
         let on = view.fmt == i as u8;
         if on {
-            round_fill(mem, r.0, r.1, r.2, r.3, C_ACCENT_DEEP, ROUND);
+            round_frame(mem, r.0, r.1, r.2, r.3, C_ACCENT_DEEP, C_ACCENT, ROUND);
         } else if hover == Some(HIT_FMT_BASE + i as u8) {
             round_fill(mem, r.0, r.1, r.2, r.3, C_SURFACE, ROUND);
         }
-        let tw = {
-            let t = wide(label);
-            let mut sz = SIZE::default();
-            SelectObject(mem, small_font);
-            GetTextExtentPoint32W(mem, t.as_ptr(), t.len() as i32 - 1, &mut sz);
-            sz.cx
-        };
-        text(
+        text_center(
             mem,
             small_font,
             label,
-            (r.0 + r.2 - tw) / 2,
-            r.1 + 7,
+            (r.0, r.1, r.2, r.3),
             if on { C_WHITE } else { C_FAINT },
         );
     }
 
-    // 录制路径
-    text(mem, small_font, "录制路径", PAD, DIR_LABEL_Y, C_FAINT);
+    // 录制路径：一个只读框 + 选择按钮
+    text(mem, label_font, "录制路径", PAD, DIR_LABEL_Y, C_FAINT);
     let d = dir_rect();
     let hot_dir = hover == Some(HIT_DIR);
     round_fill(
@@ -509,18 +567,21 @@ unsafe fn paint(hwnd: HWND, hdc: HDC) {
         d.1,
         d.2,
         d.3,
-        if hot_dir { C_SURFACE } else { C_RAIL }, ROUND);
-    let shown = if view.dir.trim().is_empty() {
-        "默认（work/recordings）".to_string()
+        if hot_dir { C_SURFACE } else { C_RAIL },
+        ROUND);
+    let raw = if view.dir.trim().is_empty() {
+        default_dir_text()
     } else {
-        path_text(view.dir.trim())
+        view.dir.trim().to_string()
     };
+    // 按框宽截，不再按 36 个字硬切
+    let shown = fit_text(mem, small_font, &raw, d.2 - d.0 - 16);
     let ink = if view.dir.trim().is_empty() { C_FAINT } else { C_TEXT };
-    text(mem, small_font, &shown, d.0 + 8, d.1 + 6, ink);
+    text_center(mem, small_font, &shown, (d.0 + 8, d.1, d.2 - 8, d.3), ink);
 
     let p = pick_rect();
     round_fill(mem, p.0, p.1, p.2, p.3, if hot_dir { C_SURFACE } else { C_RAIL }, ROUND);
-    text(mem, small_font, "选择…", p.0 + 10, p.1 + 6, C_TEXT);
+    text_center(mem, small_font, "选择…", p, C_TEXT);
 
     // 格式说明跟着选中的格式走：FLV 不用转，其它都是收工后转封装
     let note = if view.fmt == 0 {
@@ -530,7 +591,7 @@ unsafe fn paint(hwnd: HWND, hdc: HDC) {
     };
     text(mem, small_font, &note, PAD, NOTE_Y, C_FAINT);
 
-    // 底部按钮：关闭 + 开始/停止录制
+    // 底部按钮：左边关闭、右边开始/停止录制
     let c = close_rect();
     round_fill(
         mem,
@@ -539,14 +600,7 @@ unsafe fn paint(hwnd: HWND, hdc: HDC) {
         c.2,
         c.3,
         if hover == Some(HIT_CLOSE) { C_SURFACE } else { C_RAIL }, ROUND);
-    let cw = {
-        let t = wide("关闭");
-        let mut sz = SIZE::default();
-        SelectObject(mem, main_font);
-        GetTextExtentPoint32W(mem, t.as_ptr(), t.len() as i32 - 1, &mut sz);
-        sz.cx
-    };
-    text(mem, main_font, "关闭", (c.0 + c.2 - cw) / 2, c.1 + 7, C_TEXT);
+    text_center(mem, main_font, "关闭", c, C_TEXT);
 
     let b = primary_rect();
     let (bg, fg) = if view.busy {
@@ -566,14 +620,7 @@ unsafe fn paint(hwnd: HWND, hdc: HDC) {
     } else {
         "开始录制"
     };
-    let lw = {
-        let t = wide(label);
-        let mut sz = SIZE::default();
-        SelectObject(mem, main_font);
-        GetTextExtentPoint32W(mem, t.as_ptr(), t.len() as i32 - 1, &mut sz);
-        sz.cx
-    };
-    text(mem, main_font, label, (b.0 + b.2 - lw) / 2, b.1 + 7, fg);
+    text_center(mem, main_font, label, b, fg);
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
     SelectObject(mem, old);
@@ -717,6 +764,7 @@ impl LiveRecWin {
             let title_font = mk(-17, FONT_BOLD);
             let main_font = mk(-14, FONT_REGULAR);
             let small_font = mk(-13, FONT_REGULAR);
+            let label_font = mk(-12, FONT_REGULAR);
             STATE.with(|s| {
                 *s.borrow_mut() = Some(Inner {
                     view: View::default(),
@@ -728,6 +776,7 @@ impl LiveRecWin {
                     title_font,
                     main_font,
                     small_font,
+                    label_font,
                 });
             });
             Some(Self { hwnd })

@@ -58,8 +58,14 @@ pub struct RecJob {
     pub url: String,
     /// 落盘位置（后端的绝对路径）
     pub path: String,
+    /// 主播名（后端从直播标题拿的）
+    pub title: String,
     pub recording: bool,
+    /// 停止后正在转封装（还没真正收尾）
+    pub finalizing: bool,
     pub bytes: u64,
+    /// 开始录的时间（Unix 秒；0 = 不知道）
+    pub started: f64,
     pub error: String,
 }
 
@@ -68,8 +74,11 @@ impl RecJob {
         RecJob {
             url: text(v, "url"),
             path: text(v, "path"),
+            title: text(v, "title"),
             recording: v.get("recording").and_then(Value::as_bool).unwrap_or(false),
+            finalizing: v.get("finalizing").and_then(Value::as_bool).unwrap_or(false),
             bytes: v.get("bytes").and_then(Value::as_f64).unwrap_or(0.0) as u64,
+            started: v.get("started").and_then(Value::as_f64).unwrap_or(0.0),
             error: text(v, "error"),
         }
     }

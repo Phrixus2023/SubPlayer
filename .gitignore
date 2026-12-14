@@ -34,6 +34,17 @@ logs/
 # 和后端 app/jobs.py 里的 vendor 优先查找配套，出包时由打包脚本另行带上
 vendor/ffmpeg/
 
+# ---- audio.cpp 音乐引擎（上游源码 + 自编服务端）----
+# tools/audiocpp/dist/audiocpp_server.exe 单文件 100.7 MB，正好过 GitHub 100MB 上限；
+# tools/audiocpp-src* 是上游源码与构建产物（3.8 GB）。出包前按 README 自行放置
+tools/
+
+# ---- FunASR 侧车（12 MB 预编译 exe）----
+vendor/funasr/
+
+# ---- 本机试验脚本 / 抓包留下的草稿 ----
+scripts/lab/
+
 # ---- 用不上的二进制 ----
 # libmpv 走 libloading 运行时动态加载，Cargo.toml 里没有任何 link 配置，
 # 这个 MinGW 导入库永远不会被用到

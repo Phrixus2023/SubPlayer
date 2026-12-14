@@ -42,7 +42,7 @@ Everything runs on your machine — nothing is uploaded.</p>
 <ul>
   <li>Drop a file into the window to play it. Several files go into the playlist.</li>
   <li>Two vertical handles sit on the <b>right</b> edge: the <b>upper</b> one opens the playlist
-      (Video / Live / Audio), the <b>lower</b> one opens the subtitle table. Only one column fits on that
+      (Play / Live / Music), the <b>lower</b> one opens the subtitle table. Only one column fits on that
       side — opening one folds the other away.</li>
   <li>Each playlist entry can carry its own subtitle file; playback position is restored on start.</li>
 </ul>
@@ -190,11 +190,11 @@ records that have a translation; position-less formats such as SRT state outrigh
 Exporting over the current subtitle file itself warns that the track was not merged (it would show twice).</p>
 
 <h2>5. Playlist and live list</h2>
-<p>The upper handle on the right opens the list with three tabs: Video / Live / Audio. Click a title to play;
-right-click for the menu.</p>
+<p>The upper handle on the right opens the list with three tabs: Play / Live / Music. Click a title to play;
+right-click for the menu. Audio files live in the Play tab alongside videos and carry a ♪ prefix.</p>
 <ul>
-  <li>Reordering: <b>drag a card onto another card</b> and the list swaps immediately. Ordering stays inside one tab
-      (videos among videos, audio among audio).</li>
+  <li>Reordering: <b>drag a card onto another card</b> and the list swaps immediately. Audio and video share
+      one page, so they can be mixed in any order.</li>
   <li>Right-click menu: transcribe, open task, cancel / resume, remove from list, close current task.
       “Remove from list” also clears that file's transcription task record, but never touches the video
       or the saved subtitle on disk.</li>
@@ -213,10 +213,34 @@ shows the anchor name or room title and only falls back to the URL when nothing 
 <ul>
   <li>Each row carries “recording” or “auto” on the right; the stream you are watching is highlighted, using the
       same visual language as the playlist.</li>
-  <li>Right-click for auto-record and delete.</li>
+  <li>Right-click a row for five things: <b>Open recording folder</b> (jumps straight to the files),
+      <b>Recording settings</b> (auto-record on live, format, save location, start / stop),
+      <b>Recording info</b> (whether it is recording, the file, its size, how long it has been running),
+      <b>Copy stream URL</b> (paste it elsewhere or send it on), and <b>Delete this stream</b>.</li>
 </ul>
 
-<h2>6. Transcription</h2>
+<h2>6. Music generation</h2>
+<p>The Music tab is more than a list: switching to it turns the centre into the generation view — caption,
+lyrics, duration, BPM, key and time signature on the left; status and the song list on the right.
+Finished tracks are local mp3s under <code>work/music/songs</code>; double-click one in the list to play it.</p>
+<ul>
+  <li>First run: Settings → Models → Music generation, download <b>Q8_0</b> (6.3 GB, most accurate lyrics)
+      or <b>Q4_0</b> (4.6 GB, for tight VRAM). Both are GGUF and run on the GPU. Click Download, then click the
+      row of a downloaded weight to switch to it (takes effect on the next service start).</li>
+  <li>“audiocpp engine” next to the title is the bundled local engine; the dot and text after it are the
+      service state. Click “Service not started” to load it — on an 8 GB card this is staged and takes a
+      minute or two.</li>
+  <li>Fill in a caption and generate; lyrics are optional. Tick “score first” to have the model write ABC
+      notation first, which you can then view and export as <code>.abc</code>. Default length is 3 minutes.</li>
+  <li>While generating you see seconds produced and the stage (writing score / generating music / rendering);
+      the finished track is converted to mp3 automatically, so it plays straight from the list.</li>
+  <li>Right-click a song: rename, export wav / flac, export score, open folder, delete. The bottom control bar
+      is shared with video and plays whichever song is selected in the Music tab.</li>
+  <li>About 30 s after a generation finishes the engine stops itself to hand VRAM back to the player; click
+      the service button again when you want to generate another.</li>
+</ul>
+
+<h2>7. Transcription</h2>
 <ol>
   <li>Drag the audio/video into the player first, so it becomes the current file.</li>
   <li>Open the playlist and <b>right-click that card → “Transcribe”</b> — this is the only entry point.</li>
@@ -229,15 +253,15 @@ shows the anchor name or room title and only falls back to the URL when nothing 
 <div class="tip">The card's right-click menu also cancels, resumes after failure, and deletes tasks.
 The list does not grow forever.</div>
 
-<h2>7. Interface language</h2>
+<h2>8. Interface language</h2>
 <p>Settings → Language: 简体中文 / English / 日本語 / 한국어 / Русский / Français / Deutsch / Español /
 Português / Italiano / فارسی, “Follow system” by default. Switching applies immediately and is remembered.</p>
 
-<h2>8. Help and About</h2>
+<h2>9. Help and About</h2>
 <p>Settings → “Help” opens this document. Settings → “About” shows the version, core, UI libraries,
 transcription and translation models, and backend. Model files are managed under Settings → “Models”.</p>
 
-<h2>9. Command line</h2>
+<h2>10. Command line</h2>
 <p>The same exe takes command-line options for batch work and scripting — no window, no video output:</p>
 <pre><code>subplayer.exe --transcribe clip.mkv [--lang ja] [--engine qwen3|whisper]
               [--save-kind bilingual|source|target]
@@ -252,7 +276,7 @@ transcription and translation models, and backend. Model files are managed under
   <li>Options are validated locally — a wrong engine, format or save kind fails before anything is submitted.</li>
 </ul>
 
-<h2>10. FAQ</h2>
+<h2>11. FAQ</h2>
 <h3>Imported subtitles look garbled</h3>
 <p>Check the encoding (UTF-8 is safest). Re-import with “Load subtitles”, or save the old file as UTF-8
 in a text editor first.</p>
@@ -274,6 +298,15 @@ are in <code>logs/player-backend.log</code> (in the install directory, or the so
 <p>No. OCR results only go into the Screen text track; the dialogue table keeps its text and translation
 untouched. If the dialogue table does contain a line it should not, an older build put it there: the
 <code>.ass.bak</code> next to the subtitle is the copy from before the first save.</p>
+<h3>Nothing happens when I generate music / it says there is no weight</h3>
+<p>Settings → Models → Music generation: download Q8_0 or Q4_0. A downloaded row reads “ready”; the one
+the engine uses reads “in use”. If the weight is there but the service is not running, click
+“Service not started” next to the title. On an 8 GB card the first load is staged and takes a minute or two,
+showing “starting”.</p>
+<h3>The music engine stopped by itself after a song</h3>
+<p>That is deliberate: the engine holds 5–6 GB of VRAM, so it is stopped after about 30 s idle to give VRAM
+back to the player and to ASR/MT. The song library and the mp3s are untouched; click the service button
+again to generate another.</p>
 <h3>Why can the playlist and the subtitle table not be open at once?</h3>
 <p>Only one column fits on the right; two side by side squeeze the picture too far. Opening one folds the other
 away — that is deliberate, not a bug.</p>

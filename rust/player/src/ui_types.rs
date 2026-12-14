@@ -107,6 +107,12 @@ pub struct UiState {
     pub live_entries: Vec<crate::live_list::LiveEntry>,
     /// 正在看的那场直播在列表里的地址（直播列表高亮那一行用）；没在看直播是 None
     pub live_current: Option<String>,
+    /// 直播 / 电视 / 广播页签停在哪一个：0 直播 / 1 电视 / 2 广播
+    pub live_tab: u8,
+    /// 正在看的直播这一路上的拉流速度（字节/秒）；不在直播时是 0
+    pub live_bps: f64,
+    /// 当前页签的频道表：(分组, 名称, 地址)；「直播」页签时为空
+    pub live_presets: Vec<(String, String, String)>,
     /// 播放列表：文件名 + 是否当前
     pub playlist: Vec<(String, bool)>,
     /// 播放列表每一项的字幕文件名
@@ -173,6 +179,12 @@ pub struct UiState {
     /// 直播没有时长、没法拖、也没字幕，进度条和倍速都要跟着换样子，
     /// 所以这个字段不是「顺带显示个标题」，而是切换整个播放态。
     pub live_title: Option<String>,
+    /// 现在听的是广播（纯音频频道）：画面区画频谱/调频盘，而不是「纯音频」空提示
+    pub live_radio: bool,
+    /// 广播的实时响度（0~1）：频谱条的幅度按它走，0 = 没在播/还没量到
+    pub live_level: f32,
+    /// 最新一段真实波形（64 列包络，来自后端解码的 PCM），空 = 还没量到
+    pub live_wave: Vec<f32>,
     /// 画面识图正在跑（按钮显示「识别中…」，防止连点）
     pub ocr_busy: bool,
     /// 全片识图进度：(已扫格数, 总格数)。None 就是没在扫
@@ -185,6 +197,54 @@ pub struct UiState {
     pub ocr_notes: Vec<(f64, f64, String, String)>,
     /// 字幕表抽屉当前看的是「画面文字」轨（true）还是对白表（false）
     pub notes_tab: bool,
+    // ---- ACE Music：音乐生成 ----
+    /// 主画面现在是音乐生成视图（视频区让位给它）
+    pub music_view: bool,
+    pub music_installed: bool,
+    pub music_running: bool,
+    pub music_weights: bool,
+    /// 引擎状态一句话（未安装 / 服务未启动 / 加载中 / 就绪）
+    pub music_line: String,
+    /// 本地曲库（按时间倒序）
+    pub music_songs: Vec<crate::music::Song>,
+    /// 生成视图里当前看的是哪一首（下标进 `music_songs`）
+    pub music_sel: Option<usize>,
+    /// 生成中的阶段文案，如「生成音乐 · 0:32」
+    pub music_stage: String,
+    /// 当前这首的生成进度 0~1（不知道总长时为空，只画已生成秒数）
+    pub music_progress: Option<f32>,
+    /// 当前这首已生成 / 成品秒数
+    pub music_secs: f64,
+    /// 提交后正在等第一帧 / 取音频中（按钮先灰掉）
+    pub music_busy: bool,
+    /// 没装引擎时的安装提示
+    pub music_hint: String,
+    /// 正在改某一首的名字（改名输入框在选中那首的卡片里）
+    pub music_rename_on: bool,
+    /// 选中那首的封面（服务端画的渐变图），拿不到就不画
+    pub music_cover: Option<egui::TextureHandle>,
+    /// 选中那首的 ABC 谱（歌 id, 文本）；`None` = 没打开或没谱
+    pub music_score: Option<(String, String)>,
+    /// 乐谱视图看的是 ABC 源码（true）还是画好的五线谱（false）
+    pub music_score_tab: bool,
+    /// 谱面用白纸（true）还是跟深色主题（false）
+    pub music_score_paper: bool,
+    /// 播放器当前加载的媒体就是选中那首歌（音乐栏据此决定时间码和按钮状态）
+    pub music_playing: bool,
+    /// 一首放完怎么接（音乐栏右侧那个小按钮）
+    pub music_repeat: MusicRepeat,
+}
+
+/// 音乐播完一首之后的接法
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum MusicRepeat {
+    /// 顺序：接下一首，到最后一首就停
+    #[default]
+    Off,
+    /// 单曲循环
+    One,
+    /// 列表循环：接下一首，最后一首接回第一首
+    All,
 }
 
 /// UI 上要响应的事件
@@ -227,6 +287,10 @@ pub enum UiAction {
     SetPlaylistTab(usize),
     /// 播放历史里的某个直播地址
     PlayLive(String),
+    /// 电视 / 广播页签里点了某个频道：直接打开看，名字带过去当标题（不进直播列表）
+    PlayLiveNamed(String, String),
+    /// 直播页里换页签：0 直播 / 1 电视 / 2 广播
+    LiveTab(u8),
     /// 直播列表条目被右键：请求弹「录制 / 删除」小菜单
     LiveMenu { index: usize, at: egui::Pos2 },
     /// 打开第 i 条的录制面板（直播列表右键「录制…」）
@@ -358,4 +422,41 @@ pub enum UiAction {
     ToggleNotesTab,
     /// 停止直播，回到「没有媒体」的状态
     LiveStop,
+    // ---- ACE Music ----
+    /// 播放列表「音乐」页点了第 i 首：主画面切到音乐生成视图
+    OpenMusic(usize),
+    /// 点「音乐」页签本身：直接进生成视图，不改变已选的歌和表单
+    OpenMusicView,
+    /// 打开空白的生成视图（新写一首）
+    NewMusic,
+    /// 按当前表单提交生成
+    MusicGenerate,
+    /// 起 / 停 ACE Music 旁挂服务（true = 启动）
+    MusicService(bool),
+    /// 用播放器本体播第 i 首（mp3 走音频舞台）
+    MusicPlay(usize),
+    /// 切换循环方式：顺序 → 单曲 → 列表
+    MusicRepeatCycle,
+    /// 从本地曲库删第 i 首
+    MusicDelete(usize),
+    /// 用 ffmpeg 把第 i 首转成指定格式（"wav" / "flac"）
+    MusicExport(usize, String),
+    /// 在资源管理器里选中第 i 首
+    MusicReveal(usize),
+    /// 开始改第 i 首的名字
+    MusicRenameStart(usize),
+    /// 改名存下来
+    MusicRenameCommit,
+    /// 改名放弃
+    MusicRenameCancel,
+    /// 打开第 i 首的乐谱（向后端取 ABC 文本）
+    MusicScoreOpen(usize),
+    /// 关掉乐谱视图，回到生成表单
+    MusicScoreClose,
+    /// 把谱另存成 .abc
+    MusicScoreSave(usize),
+    /// 乐谱视图切「画好的谱面 / ABC 源码」（true = 源码）
+    MusicScoreTab(bool),
+    /// 谱面换纸（true = 白底黑字，false = 深色）
+    MusicScorePaper(bool),
 }

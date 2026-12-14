@@ -91,10 +91,10 @@ pub fn validate(t: &Transcribe) -> Result<()> {
 
 pub fn run(t: &Transcribe) -> Result<()> {
     validate(t)?;
-    let ep = http::Endpoint::parse(&t.backend_url)
+    let mut ep = http::Endpoint::parse(&t.backend_url)
         .map_err(|e| anyhow!("后端地址不对：{e}"))?;
     // 自己拉起的后端要活到任务结束：OwnedBackend 一 drop 就会 kill 整棵树
-    let _owned = backend::ensure(&ep).map_err(|e| anyhow!("本机后端起不来：{e}"))?;
+    let _owned = backend::ensure(&mut ep).map_err(|e| anyhow!("本机后端起不来：{e}"))?;
 
     let resp = http::post_json(&ep, "/api/local", &body(t), Duration::from_secs(60))
         .map_err(|e| anyhow!("连不上后端：{e}"))?;

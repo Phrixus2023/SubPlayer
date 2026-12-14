@@ -264,6 +264,21 @@ def _pid_listening_on(port: int) -> int | None:
     return None
 
 
+def _serving_model(port: int, timeout: float = 2.0) -> str:
+    """侧车 /props 报的权重文件名；读不到返回空串。
+
+    只看 /health 会把「端口上有台服务」当成「选中的模型已经加载」——那台可能是
+    上一个后端进程或旧测试留下的，切了模型它照样按旧权重翻译。
+    """
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/props",
+                                    timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001
+        return ""
+    return os.path.basename(str(data.get("model_path") or ""))
+
+
 class LlamaServer:
     def __init__(self):
         self._proc: subprocess.Popen | None = None
@@ -436,11 +451,18 @@ class LlamaServer:
     def start(self, wait_seconds: int = 180) -> bool:
         with self._lock:
             self._neg_until = 0.0   # 同上：起服务是生命周期决策，弃用缓存
+            path = model_path()
             if self.healthy():
-                return True
+                served = _serving_model(PORT)
+                want = os.path.basename(path or "")
+                if not served or not want or served == want:
+                    return True
+                # 端口上跑的是别的权重（切过模型 / 旧进程残留）：停掉再起，
+                # 否则界面上选的是 1.8B，实际出字的还是 7B
+                log.info("翻译侧车在跑 %s，选中的是 %s，重启侧车", served, want)
+                self.stop(wait=True)
             if not os.path.exists(LLAMA_BIN):
                 raise RuntimeError(f"找不到推理引擎: {LLAMA_BIN}")
-            path = model_path()
             if not path or not os.path.exists(path):
                 raise RuntimeError(f"找不到翻译模型: {path or '（未设置）'}")
             from . import hardware
@@ -583,16 +605,21 @@ def _parse_numbered(text: str, n: int) -> list[str]:
 def _translate_once(lines: list[str], tgt: str, timeout: int = 180,
                     context: list[tuple[str, str]] | None = None,
                     on_line=None,
-                    glossary: list[tuple[str, str]] | None = None) -> str:
-    """发一次翻译请求（SSE 流式），返回完整输出文本。
+                    glossary: list[tuple[str, str]] | None = None,
+                    strict: bool = False) -> list[str]:
+    """发一次翻译请求（SSE 流式），返回逐条译文。
 
     on_line(idx0based, text)：生成过程中每当一条编号译文完整出现就回调，
     供流式上屏；只是展示层的尽力而为，最终以 _parse_numbered 的结果为准。
     glossary：术语表（原词, 译词），只传本批命中的那几条。
+    strict：重试时用，明确禁止把原文原样抄回来（短句、残句很容易被抄）。
     """
     # 单轮格式：无 system，固定指令在前，编号条目随后。
     # 实测（scripts/_mt_probe.py）：编号批量 1:1 保留，带上文前缀也不破坏对齐。
     user = PROMPT_TMPL.format(target=TARGET_NAMES.get(tgt, "Simplified Chinese"))
+    if strict:
+        user += (f"\n注意：每一条都必须译成{TARGET_NAMES.get(tgt, '简体中文')}，"
+                 "不允许原样复制原文；人名、专有名词也保留原文读音并给出译名。")
     # 术语表紧跟指令：它比「上一批结尾」更硬，模型对靠前的要求遵守得更好
     gloss = glossary_block(glossary or [])
     if gloss:
@@ -655,6 +682,60 @@ def _translate_once(lines: list[str], tgt: str, timeout: int = 180,
     return _parse_numbered(text, len(lines))
 
 
+_PUNCT_STRIP = re.compile(r"[\s，。、；：！？!?,.;:'\"“”（）()「」『』【】…~～·—\-]")
+_KANA = re.compile(r"[\u3040-\u30ff]")
+
+
+def _same_text(a: str, b: str) -> bool:
+    """去掉标点空白后是否同一句：用来识别「模型把原文抄回来了」。"""
+    na = _PUNCT_STRIP.sub("", a or "")
+    nb = _PUNCT_STRIP.sub("", b or "")
+    return bool(na) and na == nb
+
+
+def _needs_retry(src: str, dst: str, tgt: str) -> bool:
+    """这条算不算没翻：空、照抄，或译成中文却还带着日文假名。
+
+    模型对残句（「疑心性のズ」「ール」）经常只把汉字换成简体，片假名原样留着，
+    看着就是「这句没翻」。中译目标下只要还见假名就再要一次。
+    """
+    if not (dst or "").strip():
+        return True
+    if _same_text(src, dst):
+        return True
+    if (tgt or "zh").lower().startswith("zh") and _KANA.search(dst or ""):
+        return True
+    return False
+
+
+def _strip_kana(text: str) -> str:
+    """最后兜底：把还残留的假名剪掉，至少不留日文在中文行里。"""
+    return _KANA.sub("", text or "").strip(" ，,、；;：:")
+
+
+def _translate_line(line: str, tgt: str,
+                    glossary: list[tuple[str, str]] | None = None) -> str | None:
+    """单条补翻：两次机会，接受不了（空/照抄）就返回 None。
+
+    批量里模型偶尔整批回显原文（解析照过但等于没翻），单条再要一次通常能出译文；
+    人名这类本就该保持原样的，两次都「照抄」也认了，交给上层用原文兜底。
+    """
+    from .textclean import strip_sentence_periods
+
+    for attempt in range(2):
+        try:
+            out = _translate_once([line], tgt, glossary=glossary, strict=True)
+            text = strip_sentence_periods(out[0] if out else "")
+            if not _needs_retry(line, text, tgt):
+                return text
+        except JobCancelled:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.warning("单条补翻失败（第 %d 次）：%s", attempt + 1, e)
+        time.sleep(0.3)
+    return None
+
+
 def translate_lines(lines: list[str], tgt: str = "zh", progress=None,
                     glossary: list[tuple[str, str]] | None = None) -> list[str]:
     """按上下文预算自动拆批翻译，失败自动重试并退化为逐条翻译。
@@ -706,6 +787,15 @@ def translate_lines(lines: list[str], tgt: str = "zh", progress=None,
                                       glossary=batch_gloss)
                 # 非流式路径同样清一遍句号，和 _on_line 的结果保持一致
                 out = [strip_sentence_periods(x) for x in out]
+                # 逐条验收：空译文、照抄原文、中文里还带假名，都算没翻
+                for i, (src, dst) in enumerate(zip(batch, out)):
+                    if _needs_retry(src, dst, tgt):
+                        fixed = _translate_line(src, tgt, batch_gloss)
+                        if fixed:
+                            out[i] = fixed
+                        else:
+                            # 两次都不行：至少别把假名留在中文行里
+                            out[i] = _strip_kana(dst) or strip_sentence_periods(src)
                 result[start: start + len(batch)] = out
                 ok = True
                 break
@@ -719,12 +809,8 @@ def translate_lines(lines: list[str], tgt: str = "zh", progress=None,
         if not ok:
             for i, line in enumerate(batch):
                 try:
-                    one = _translate_once([line], tgt, glossary=batch_gloss)[0]
-                    result[start + i] = strip_sentence_periods(one)
+                    one = _translate_line(line, tgt, batch_gloss)
+                    result[start + i] = one if one else strip_sentence_periods(line)
                 except JobCancelled:
-                    raise
-                except Exception as e:
-                    log.warning("single line %d failed: %s", start + i, e)
-                    result[start + i] = line
-        _filled_progress()
+                    raise        _filled_progress()
     return result
