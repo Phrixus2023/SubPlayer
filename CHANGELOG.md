@@ -4,6 +4,45 @@ All notable changes to SubPlayer are recorded here. Dates use the local build da
 
 **English** · [中文](CHANGELOG.zh-CN.md)
 
+## 0.9.5 — 2026-12-15
+
+Everything since 0.8.0. 0.9.0 – 0.9.4 were intermediate builds of the same stretch of work, so their changes are folded in here.
+
+### Added
+
+- **Local music generation.** The Music tab turns the centre of the window into a generation view: caption, lyrics, duration, BPM, key and time signature. It runs on a bundled `audiocpp_server` (audio.cpp, GGUF weights over Vulkan — no PyTorch), with **ACE Music v1 Flash** downloaded in settings as **Q8_0 (6.3 GB)** or **Q4_0 (4.6 GB)**. Default length is 3 minutes, generation starts from the caption alone (lyrics optional), and the finished track lands in the same list as mp3 under `work/music/songs`.
+- **Score view.** Ticking "score first" makes it write ABC notation before rendering the audio; the score can be displayed on a stave with a playback line that follows the audio, auto-scroll, and a white-background theme, and exported as `.abc`.
+- **Loop modes for the music player**: single track, list loop and shuffle, with the shared bottom control bar.
+- **Live TV and radio.** The Live list now has three sub-tabs that never mix: **Live** (only the short-video rooms you add yourself), **TV** (preset CCTV channels) and **Radio** (preset CNR FM stations). One click starts watching or listening — no URLs to find.
+- **A live stage that looks like live.** Live rooms show the LIVE waiting state, TV opens the channel straight away, and radio gets a receiver panel: spectrum bars driven by the real audio level, an FM tuning dial, and the live bitrate in the bottom-left corner.
+- **Cohere Transcribe 2** joins the ASR models (2.2 GB GGUF, GPU). Together with Hy-MT3-1.8B it is the default pairing for machines that are short on VRAM.
+- **Model settings say what each weight needs.** Every row now carries its size, its **GGUF format**, a **GPU / CPU** badge, and a **Delete** button for weights you no longer want; downloaded and ready states use one consistent wording, and the music group shows only the two ACE Music quants.
+- **The music engine's service switch lives on the music page** as a two-state button (not started / started) instead of inside the model settings.
+- **Per-room live recording menu**: open the recording folder, recording settings, recording info, copy the stream address.
+- **`scripts/release.ps1`** builds and verifies a release in one command: bump versions, compile, lay out `dist`, build the Inno package, then install it silently into `.tmp` with a blank `APPDATA` / `LOCALAPPDATA` / `USERPROFILE`, check the backend and the model catalogue, **upgrade over the running copy**, and confirm the installed copy on this machine is byte-identical afterwards. Windows Sandbox scripts for a real clean-machine pass sit next to it in `scripts/sandbox`.
+- **Port autonomy.** The backend no longer assumes 8765: the player injects the real port, and self-calls (waveforms, recording read-back, handed to mpv) go through `SUBTRANS_LOCAL_BASE`, so a second install that gets pushed to 8766/8767 cannot read the first one's data.
+
+### Changed
+
+- **One control bar for all three kinds of playback.** Video, live and music share a single bottom bar of the same height, so switching tabs no longer makes the player jump. The music card no longer draws its own player inside the generation page: pick a track and it plays in that bar.
+- **The music page got flattened out.** Duration, BPM, key and time signature sit in one row, extra parameters hide behind a disclosure that is also laid out in a row, and the generate button is pulled in from the right so it no longer collides with the sliders.
+- **Input fields have no focus outline.** The white halo on focus is gone everywhere; the border turns the same blue it uses on hover.
+- **Radio spectrum is driven by sound only.** The bars have no animation of their own — pause the stream and they fall still.
+- **The right-click menu on a music row** holds score, rename, wav / flac export, folder and delete; the six buttons that used to sit in the card are gone.
+- **The music engine is audio.cpp only.** Our own converted weights and the code that loaded them were removed; only the upstream GGUF builds are offered, because only those can be fetched from the network.
+
+### Fixed
+
+- **The speed button did nothing.**
+- **The subtitle table jumped every line after line 29** — the list scrolled itself back on each tick.
+- **Two players on the same LAN could not see each other.**
+- **An installed build wrote recordings into the development directory.**
+- **Some Douyin rooms would not play** (room `3666666vivi` among them).
+- **Clicking anywhere in the music generation view paused the music**, the play button was missing on first load and sat too close to the bottom edge, and the progress bar could not be dragged.
+- **The score's playback line faded out and came back** while moving.
+- **Upgrades failed when `vendor\python` stayed locked.** The backend and the yaoapp host are now attached to a kill-on-close job object, the backend also watches `SUBT_PARENT_PID`, and the installer stops stale processes under the install directory before copying — this was the root cause of in-place upgrades breaking.
+- **A stale model stayed in use after switching.** Picking another weight now actually swaps it, and Fun-ASR-Nano (CPU-only) no longer tries the GPU first.
+
 ## 0.8.0 — 2026-12-11
 
 ### Added
