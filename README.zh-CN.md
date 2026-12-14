@@ -121,6 +121,8 @@ python -m venv .venv
 | `libmpv-2.dll` | `vendor/mpv/` | 按普通二进制入库（98.3MB），`git clone` 直接就有，不需要 Git LFS |
 | 推理引擎 | `vendor/llama/` | 下 [llama.cpp Releases](https://github.com/ggml-org/llama.cpp/releases) 的 `bin-win-vulkan-x64`（约 107MB，安装包用的就是这个）或 `bin-win-cuda-*`（更快，但 CUDA 运行库 800MB+）；整个 build 目录解压进 `vendor/llama/`，确认 `llama-server.exe` 在 |
 | 模型权重 | `models/` | **推荐**：启动后设置菜单 →「模型」，缺的直接点「下载」；也可用 `scripts\dl_gguf.py <直链> <保存路径>` 手动下 |
+| 音乐引擎 | `tools/audiocpp/dist/` | audio.cpp 的构建产物：`audiocpp_server.exe`（Vulkan 后端）+ 写有 `vulkan` 的 `backend.txt` + 同目录的 MSVC/Vulkan DLL。单文件 100 MB，不入库 |
+| FunASR 侧车 | `vendor/funasr/` | `llama-funasr-cli.exe`（CPU）及其同目录文件，只有 Fun-ASR-Nano 引擎会用到 |
 
 模型清单：
 

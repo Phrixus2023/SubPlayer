@@ -122,6 +122,8 @@ python -m venv .venv
 | `libmpv-2.dll` | `vendor/mpv/` | Already tracked as a plain 98.3 MB blob — a normal `git clone` gets it, no Git LFS needed |
 | Inference engine | `vendor/llama/` | Grab a llama.cpp release from [Releases](https://github.com/ggml-org/llama.cpp/releases): `bin-win-vulkan-x64` (~107 MB, what the installer uses) or `bin-win-cuda-*` (faster, but ~800 MB of CUDA runtimes). Unpack the whole build directory into `vendor/llama/` and make sure `llama-server.exe` is there |
 | Model weights | `models/` | **Recommended**: after launch, Settings → **Models**, click Download on the missing ones. Or `scripts\dl_gguf.py <direct-url> <dest>` by hand |
+| Music engine | `tools/audiocpp/dist/` | audio.cpp build: `audiocpp_server.exe` (Vulkan backend) plus `backend.txt` containing `vulkan` and the MSVC/Vulkan DLLs that sit beside it. Too large for the repo (100 MB single file) |
+| FunASR sidecar | `vendor/funasr/` | `llama-funasr-cli.exe` (CPU) and its siblings — only needed for the Fun-ASR-Nano engine |
 
 Model list:
 
