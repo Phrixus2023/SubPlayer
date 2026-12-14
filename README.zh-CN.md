@@ -12,7 +12,7 @@ Windows 10/11 · Rust + egui + libmpv 做界面 · Python 后端只监听 `127.0
 
 **中文** · [English](README.md)
 
-![工作台：左边播放，右边字幕表](docs/images/main-workbench-0.8.0.png)
+![工作台：左边播放，右边字幕表](docs/images/main-workbench-0.9.5.png)
 
 界面支持 11 种语言，在设置里随时切换。同一个工作台切到 English 后：
 
@@ -88,6 +88,8 @@ Windows 10/11 · Rust + egui + libmpv 做界面 · Python 后端只监听 `127.0
 - **生成**：填好描述就能出歌（歌词可选），默认 3 分钟；勾「先写谱再出音乐」会先写 ABC 记谱，可看谱、导出 `.abc`
 - **成品**：自动转 mp3 落在 `work/music/songs`，在列表里双击直接播；右键可改名、导出 wav / flac、导出乐谱、打开目录、删除
 - **显存纪律**：引擎常驻占 5–6GB，生成完闲置约 30 秒自动停掉，把显存还给播放器和识别/翻译
+
+![音乐生成：左边描述与歌词，右边服务开关和曲库](docs/images/music-generate-0.9.5.png)
 
 ## 快速开始
 

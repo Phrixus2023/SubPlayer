@@ -12,7 +12,7 @@ Windows 10/11 · Rust + egui + libmpv for the UI · Python backend bound to `127
 
 **English** · [中文](README.zh-CN.md)
 
-![Workbench: player on the left, subtitle table on the right](docs/images/main-workbench-0.8.0.png)
+![Workbench: player on the left, subtitle table on the right](docs/images/main-workbench-0.9.5.png)
 
 The UI ships in 11 languages and you can switch at any time in Settings. The same workbench, in English:
 
@@ -89,6 +89,8 @@ The **Music** tab is not only a list — switching to it swaps the centre for th
 - **Generation:** fill in a caption (lyrics optional), default 3 minutes; tick “score first” to have ABC notation written before rendering, viewable and exportable as `.abc`
 - **Results:** converted to mp3 under `work/music/songs`, played from the shared bottom control bar; right-click for rename, wav / flac export, score export, folder, delete
 - **VRAM discipline:** the engine holds 5–6 GB, so it stops itself after about 30 s idle and hands VRAM back to the player and to ASR/MT; click the service button again when you want more
+
+![Music generation: caption and lyrics on the left, the service switch and the song list on the right](docs/images/music-generate-0.9.5.png)
 
 ## Quick start
 
