@@ -16,7 +16,7 @@ Windows 10/11 · Rust + egui + libmpv for the UI · Python backend bound to `127
 
 The UI ships in 11 languages and you can switch at any time in Settings. The same workbench, in English:
 
-![English UI: Subtitle list · 40 lines, Time / Original / Translation in the table](docs/images/main-workbench-en-0.8.0.png)
+![English UI: Subtitle list · 52 lines, Time / Original / Translation in the table](docs/images/main-workbench-en-0.9.5.png)
 
 ## What makes it different
 
@@ -32,11 +32,11 @@ The UI ships in 11 languages and you can switch at any time in Settings. The sam
 
 The settings card pulled out by the top-bar button (native GDI popup, outside egui's paint budget):
 
-![Settings menu](docs/images/settings-menu-0.8.0.png)
+![Settings menu](docs/images/settings-menu-0.9.5.png)
 
 The model page lists every weight it *should* have; missing ones download with a single click (ModelScope → HF mirror → HuggingFace, three-source probing with resumed shards). The rows above it are this machine's runtime environment and VRAM budget:
 
-![Model settings](docs/images/model-settings-0.8.0.png)
+![Model settings: recognition / translation / music groups, each row showing size, GGUF format, GPU or CPU, and a delete button](docs/images/model-settings-0.9.5.png)
 
 ## Three ways to edit subtitles
 
@@ -59,7 +59,7 @@ Subtitles aren't something you "tweak before exporting" — they are the working
 - Right-click empty space to **add a subtitle block**, right-click a block to **split this line** — that's where you patch missed lines and cut long ones
 - Best for fixing ±0.3 s ASR drift, handling overlaps, and re-timing to the cut
 
-![Timeline editing: ruler strip + block track, the highlighted block is the current line](docs/images/timeline-edit-0.8.0.png)
+![Timeline editing: ruler strip + block track, the highlighted block is the current line](docs/images/timeline-edit-0.9.5.png)
 
 You can also edit in place over the picture: click a displayed subtitle, type, press Enter — with a **Split** button next to it to turn one line into two.
 
@@ -72,13 +72,22 @@ You can also edit in place over the picture: click a displayed subtitle, type, p
 
 ## Playlist and live list
 
-The handle on the left opens three tabs: **Play / Live / Music**. Audio files sit in the Play tab next
+The handle on the right opens three tabs: **Play / Live / Music**. Audio files sit in the Play tab next
 to videos and are marked with a ♪ prefix:
 
 - **Drag to reorder**: hold a card, drop it on another card, the list swaps immediately; audio and video share one page, so they mix freely
 - Click a title to play; the right-click menu offers transcribe, open task, cancel / resume, remove from list, close current task
 - "Remove from list" also clears that file's transcription task record; the video and saved subtitle on disk are left alone
 - Each live row is one stream address, with a status dot for on air / off air / unreachable; right-click for auto-record and delete
+- Under the Live tab there are three sub-tabs — **Live / TV / Radio** — each with its own list and never mixed: **Live** holds only the short-video rooms you add yourself, **TV** is the presets of the CCTV channels, **Radio** is the CNR FM stations. One click starts playback; TV and Radio need no URLs of your own
+
+Each of the three has its own stage: Live shows the LIVE waiting state, TV opens the channel straight away, Radio is a receiver panel (spectrum bars driven by the actual audio, an FM tuning dial, and the live bitrate in the bottom-left corner):
+
+![Live: only the short-video rooms you added yourself](docs/images/live-shortvideo-0.9.5.png)
+
+![TV: preset CCTV channels, click one to start watching](docs/images/live-tv-0.9.5.png)
+
+![Radio: spectrum bars plus an FM tuning dial, live bitrate bottom-left](docs/images/live-radio-0.9.5.png)
 
 ## Music generation
 
@@ -90,7 +99,7 @@ The **Music** tab is not only a list — switching to it swaps the centre for th
 - **Results:** converted to mp3 under `work/music/songs`, played from the shared bottom control bar; right-click for rename, wav / flac export, score export, folder, delete
 - **VRAM discipline:** the engine holds 5–6 GB, so it stops itself after about 30 s idle and hands VRAM back to the player and to ASR/MT; click the service button again when you want more
 
-![Music generation: caption and lyrics on the left, the service switch and the song list on the right](docs/images/music-generate-0.9.5.png)
+![Music generation: caption and lyrics on the left, the service switch and the song list on the right](docs/images/music-page-0.9.5.png)
 
 ## Quick start
 
