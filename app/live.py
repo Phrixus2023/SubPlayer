@@ -106,8 +106,11 @@ _DIRECT_SUFFIX = (".m3u8", ".flv", ".mp3", ".aac", ".m4a", ".mp4")
 
 
 def is_direct_stream(url: str) -> bool:
-    path = urllib.parse.urlparse((url or "").strip()).path.lower()
-    return path.endswith(_DIRECT_SUFFIX) or ".m3u8" in (url or "").lower()
+    parsed = urllib.parse.urlparse((url or "").strip())
+    # 直链只放行 http/https：避免 file:// 之类的地址被当成播放源交给 urllib
+    if parsed.scheme not in ("http", "https"):
+        return False
+    return parsed.path.lower().endswith(_DIRECT_SUFFIX) or ".m3u8" in (url or "").lower()
 
 # enter 接口的固定参数（抄的是网页版的请求）
 BASE_QUERY = {
@@ -373,9 +376,12 @@ def resolve(text: str, title: str = "") -> dict:
     hit = _cache.get(cache_key)
     if hit and time.time() - hit[0] < CACHE_TTL:
         cached = hit[1]
+        # 每次解析都会生成新会话 token；直接改缓存里的字典会让并发的另一次
+        # 解析拿到被覆盖的 room_id，所以返回副本。
+        out = dict(cached)
         if token:
-            cached["room_id"] = token
-        return cached
+            out["room_id"] = token
+        return out
 
     # StreamGet 认「URL」：裸房间号只能按抖音拼（其他平台的裸 ID 无法判断平台）
     target = f"https://live.douyin.com/{value}" if kind == "rid" else value
@@ -410,7 +416,12 @@ def resolve(text: str, title: str = "") -> dict:
     out.setdefault("platform", spec["key"])
     out.setdefault("platform_name", spec["name"])
     out["room_id"] = token or _new_session(spec, source, out)
-    _cache[cache_key] = (time.time(), out)
+    now = time.time()
+    _cache[cache_key] = (now, out)
+    # 过期项不会自己消失；房间看多了会一直累积，顺手清一次
+    if len(_cache) > 32:
+        for k in [k for k, (ts, _) in _cache.items() if now - ts >= CACHE_TTL]:
+            _cache.pop(k, None)
     return out
 
 
@@ -944,8 +955,13 @@ def open_hls_room(room: str):
 
     last: Exception | None = None
     headers = _headers_for(_spec_for_key(str(resolved.get("platform") or "douyin")))[0]
+    seen: set[str] = set()
     for original in candidates:
-        for url in (original, secure(original)):
+        # 已是 https 时 secure() 返回同一个地址，不去重就会把同一 URL 白试两遍
+        for url in (original, alternate_protocol(original)):
+            if url in seen:
+                continue
+            seen.add(url)
             try:
                 req = urllib.request.Request(url, headers=headers)
                 resp = urllib.request.urlopen(req, timeout=STREAM_TIMEOUT)

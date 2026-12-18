@@ -76,23 +76,12 @@ mod imp {
     /// 「录制信息」这类只读内容不适合再开一个浮窗：模态对话框最省事，也不会
     /// 和录制面板、菜单抢焦点。
     pub fn message(owner: isize, title: &str, body: &str) {
-        #[link(name = "user32")]
-        extern "system" {
-            // 和 main.rs 里启动失败那个声明保持同一套类型，否则链接器没问题、
-            // 编译器会给一条 clashing_extern_declarations 警告。
-            fn MessageBoxW(
-                hwnd: *mut std::ffi::c_void,
-                text: *const u16,
-                caption: *const u16,
-                ty: u32,
-            ) -> i32;
-        }
         const MB_OK: u32 = 0x0000_0000;
         const MB_ICONINFORMATION: u32 = 0x0000_0040;
         let body_w = wide(body);
         let title_w = wide(title);
         unsafe {
-            MessageBoxW(
+            crate::win32::MessageBoxW(
                 owner as *mut std::ffi::c_void,
                 body_w.as_ptr(),
                 title_w.as_ptr(),

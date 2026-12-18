@@ -1,4 +1,4 @@
-# SubPlayer
+﻿# SubPlayer
 
 **Local, fully offline speech transcription · subtitle translation · playback workbench**
 
@@ -8,7 +8,7 @@ Your media never leaves its original path — nothing is copied, nothing is uplo
 
 Windows 10/11 · Rust + egui + libmpv for the UI · Python backend bound to `127.0.0.1` only · llama.cpp for local inference
 
-**Download:** [latest SubPlayer installer](https://github.com/Phrixus2023/SubPlayer/releases/latest) (Windows, 270 MB; Python runtime, ffmpeg, OCR weights and the music engine included; model weights download in-app).
+**Download:** [latest SubPlayer installer](https://github.com/Phrixus2023/SubPlayer/releases/latest) (Windows, about 295 MB; Python runtime, ffmpeg, OCR weights and the music engine included; model weights download in-app).
 
 **English** · [中文](README.zh-CN.md)
 
@@ -236,10 +236,10 @@ Limits (all real, stated up front so you don't trip over them):
 ## Release
 
 ```
-pwsh -File scripts\release.ps1 -Version 0.9.5
+powershell -File scripts\release.ps1 -Version 0.9.8
 ```
 
-One command does the whole chain: bump the version in `Cargo.toml` and `installer/subplayer.iss`, rebuild the player, stage `dist/SubPlayer`, compile the Inno Setup installer, then verify it. Verification installs silently into `.tmp\relcheck-<ver>` (never your real install directory), launches it with a blank `APPDATA` / `LOCALAPPDATA` / `USERPROFILE` so it behaves like a fresh machine, checks the backend endpoints (model list still empty, music engine present but weights missing, TV/radio presets, port autonomy), then reinstalls **while the player is still running** — the upgrade path that used to fail because the leftover `pythonw`/`yaoapp` locked `vendor\python` — confirms the interpreter survived, uninstalls, restores your existing uninstall record and Start-menu shortcut, and confirms the copy you already have is byte-identical. Flags: `-NoVerify` (package only), `-OnlyVerify` (re-verify an existing installer).
+One command does the whole chain: bump the version in `Cargo.toml` and `installer/subplayer.iss`, rebuild the player, stage `dist/SubPlayer`, run the `scripts/check_dist.py` release self-check (manifest, forbidden files, PE import dependencies, isolated bundled-Python imports, sidecar launches, libmpv load, Cohere entry), compile the Inno Setup installer, then verify it. Verification installs silently into `.tmp\relcheck-<ver>` (never your real install directory), launches it with a blank `APPDATA` / `LOCALAPPDATA` / `USERPROFILE` so it behaves like a fresh machine, checks the backend endpoints (model list still empty, music engine present but weights missing, TV/radio presets, port autonomy), then reinstalls **while the player is still running** — the upgrade path that used to fail because the leftover `pythonw`/`yaoapp` locked `vendor\python` — confirms the interpreter survived, uninstalls, restores your existing uninstall record and Start-menu shortcut, and confirms the copy you already have is byte-identical. Flags: `-NoVerify` (package only), `-OnlyVerify` (re-verify an existing installer).
 
 ## Tests
 

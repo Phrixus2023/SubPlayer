@@ -320,6 +320,9 @@ pub struct SegTable {
     pub current: Option<usize>,
     /// 手动选中的行（点了时间或输入框）：Alt+←/→ 微调的就是它
     pub sel: Option<usize>,
+    /// 多选出来的全部行号（已排序去重）；单行选择时也同步成只含这一行。
+    /// 右键批量删除、批量重译、批量平移时间都看它。
+    pub sel_rows: Vec<usize>,
     /// 翻译目标语言
     pub target_lang: String,
     /// 存到视频同目录时用哪种格式（ASS/SRT/VTT/…，见 `SAVE_FMTS`）
@@ -367,7 +370,7 @@ pub fn load_detail(ep: &Endpoint, job_id: &str) -> Result<SegTable, String> {
         local_source_lines: Vec::new(),
         new_rows: Vec::new(),
         local_original: String::new(),
-        width: 480.0,
+        width: 500.0,
         rows: Vec::new(),
         total: 0,
         translated: 0,
@@ -390,6 +393,7 @@ pub fn load_detail(ep: &Endpoint, job_id: &str) -> Result<SegTable, String> {
         editing_row: None,
         focus_row: None,
         sel: None,
+        sel_rows: Vec::new(),
         io: TableIo::default(),
         undo: Vec::new(),
         baseline: Snap::default(),
@@ -1161,6 +1165,51 @@ impl SegTable {
         Some(start)
     }
 
+    /// 把多选出来的句子整体平移 delta 秒（同一段偏移）。
+    ///
+    /// 要么全部动、要么一句都不动：任何一句会跑到 0 秒以前或撞到未选中的
+    /// 邻居，就返回 false，避免批量编辑只挪了一半。
+    pub fn nudge_many(&mut self, rows: &[usize], delta: f64) -> bool {
+        if !self.editable() || rows.is_empty() {
+            return false;
+        }
+        let len = self.rows.len();
+        let mut idx: Vec<usize> = rows.iter().copied().filter(|&i| i < len).collect();
+        idx.sort_unstable();
+        idx.dedup();
+        if idx.is_empty() {
+            return false;
+        }
+        let mut shifts = vec![0.0f64; len];
+        for &i in &idx {
+            shifts[i] = delta;
+        }
+        for &i in &idx {
+            let new_start = self.rows[i].start + delta;
+            if new_start < -1e-9 {
+                return false;
+            }
+            if i > 0 {
+                let prev_start = self.rows[i - 1].start + shifts[i - 1];
+                if new_start < prev_start - 1e-9 {
+                    return false;
+                }
+            }
+            if i + 1 < len {
+                let next_start = self.rows[i + 1].start + shifts[i + 1];
+                if new_start > next_start + 1e-9 {
+                    return false;
+                }
+            }
+        }
+        for &i in &idx {
+            self.rows[i].start = (self.rows[i].start + delta).max(0.0);
+            self.rows[i].end = (self.rows[i].end + delta).max(self.rows[i].start + MIN_DUR);
+        }
+        self.note_edit();
+        true
+    }
+
     /// 记一笔「只动了时间」的编辑。
     ///
     /// 和 `note_edit` 的区别是**不重扫查找**：拖时间不改文本，命中位置不会变，
@@ -1384,6 +1433,37 @@ impl SegTable {
         true
     }
 
+    /// 一次删掉多选出来的若干句（Ctrl / Shift 多选后右键或 Delete）。
+    /// 至少留一句；按行号从大到小删，前面的行号不会因为后面的删除而偏掉。
+    pub fn delete_rows(&mut self, rows: &[usize]) -> bool {
+        if !self.can_edit_structure() {
+            return false;
+        }
+        let mut idx: Vec<usize> = rows
+            .iter()
+            .copied()
+            .filter(|&i| i < self.rows.len())
+            .collect();
+        idx.sort_unstable();
+        idx.dedup();
+        if idx.is_empty() || idx.len() >= self.rows.len() {
+            return false;
+        }
+        for &i in idx.iter().rev() {
+            self.rows.remove(i);
+            if !self.local_source_lines.is_empty() {
+                self.local_source_lines.remove(i);
+            }
+            if !self.new_rows.is_empty() {
+                self.new_rows.remove(i);
+            }
+        }
+        self.sel = None;
+        self.sel_rows.clear();
+        self.note_edit();
+        true
+    }
+
     /// 时间轴上拖块：直接给新的起止（绝对秒，字幕时间）。
     ///
     /// 底线和 `drag_edge` 一样：起点不越过上一句、不越过自己的终点；
@@ -1485,7 +1565,7 @@ impl SegTable {
             new_rows,
             local_source_lines: source_lines.clone(),
             local_original: original,
-            width: 480.0,
+            width: 500.0,
             total: rows.len(),
             translated,
             status: "local".to_string(),
@@ -1499,6 +1579,7 @@ impl SegTable {
             scroll_to: None,
             current: None,
             sel: None,
+            sel_rows: Vec::new(),
             target_lang: "zh".to_string(),
             save_fmt: save_fmt.to_string(),
             save_kind: save_kind.to_string(),
@@ -2162,7 +2243,7 @@ mod tests {
             local_modified: None,
             local_source_lines: Vec::new(),
             local_original: String::new(),
-            width: 480.0,
+            width: 500.0,
             total: rows.len(),
             translated: rows.iter().filter(|r| !r.translation.trim().is_empty()).count(),
             baseline: Snap {
@@ -2190,6 +2271,7 @@ mod tests {
         editing_row: None,
             focus_row: None,
             sel: None,
+            sel_rows: Vec::new(),
             io: TableIo::default(),
             undo: Vec::new(),
             undo_gate: None,
@@ -2364,6 +2446,48 @@ Dialogue: 0,0:00:05.00,0:00:06.00,Main,,0,0,0,,第三句
         t.apply(&Value::parse(json2).unwrap());
         assert_eq!(t.rows.len(), 2);
         assert_eq!(t.total, 2);
+    }
+
+    #[test]
+    fn nudge_many_moves_selected_rows_together_or_not_at_all() {
+        let mut t = table(vec![
+            row(0.0, 1.0, "a"),
+            row(2.0, 3.0, "b"),
+            row(4.0, 5.0, "c"),
+        ]);
+        assert!(t.nudge_many(&[0, 2], 0.5));
+        assert!((t.rows[0].start - 0.5).abs() < 1e-9);
+        assert!((t.rows[0].end - 1.5).abs() < 1e-9);
+        assert!((t.rows[1].start - 2.0).abs() < 1e-9);
+        assert!((t.rows[2].start - 4.5).abs() < 1e-9);
+
+        // 有一句会跑到 0 秒前：整批拒绝，不能只挪一半
+        assert!(!t.nudge_many(&[0, 1], -1.0));
+        assert!((t.rows[0].start - 0.5).abs() < 1e-9);
+        assert!((t.rows[1].start - 2.0).abs() < 1e-9);
+
+        // 选中的第 0 句会撞到未选中的第 1 句：同样整批拒绝
+        assert!(!t.nudge_many(&[0, 2], 2.0));
+        assert!((t.rows[0].start - 0.5).abs() < 1e-9);
+        assert!((t.rows[2].start - 4.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn delete_rows_removes_selected_and_refuses_to_empty_table() {
+        let mut t = table(vec![
+            row(0.0, 1.0, "a"),
+            row(1.0, 2.0, "b"),
+            row(2.0, 3.0, "c"),
+            row(3.0, 4.0, "d"),
+        ]);
+        assert!(t.delete_rows(&[3, 1]));
+        assert_eq!(t.rows.len(), 2);
+        assert_eq!(t.rows[0].text, "a");
+        assert_eq!(t.rows[1].text, "c");
+        // 全选删除会得到空表：拒绝，原表不动
+        assert!(!t.delete_rows(&[0, 1]));
+        assert_eq!(t.rows.len(), 2);
+        assert_eq!(t.rows[0].text, "a");
     }
 
     #[test]

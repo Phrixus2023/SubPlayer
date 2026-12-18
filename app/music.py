@@ -33,7 +33,12 @@ OUT = os.path.join(BASE, "out")
 COVERS = os.path.join(BASE, "covers")
 # 模型写出来的 ABC 谱：生成时勾了「先写谱」才有，按歌 id 存，服务重启后还能看
 SCORES = os.path.join(BASE, "scores")
+# 分轨：生成完后用 BS-RoFormer-SW 拆出来的人声 / 鼓 / 贝斯 / 吉他 / 钢琴 / 其他，
+# 按歌 id 放一个目录（vocals.mp3 等）
+STEMS = os.path.join(BASE, "stems")
 WEIGHTS = os.path.join(ROOT, "models", "ace-music-v1-flash")
+# 界面上的展示顺序
+STEM_ORDER = ("vocals", "drums", "bass", "guitar", "piano", "other")
 
 NAME = "ACE Music v1 Flash"
 
@@ -46,6 +51,8 @@ _JOB: dict = {"state": "idle", "error": ""}
 _IDLE_RELEASE = float(os.environ.get("ACEMUSIC_IDLE_RELEASE") or 30)
 _LAST_DONE = 0.0
 _WATCH: threading.Thread | None = None
+# 分轨分离进度：{歌 id: {"status": "running"/"complete"/"failed", "error": str}}
+_STEM: dict[str, dict] = {}
 
 
 # ---------- 引擎 ----------
@@ -68,7 +75,9 @@ def _cpp_precision(name: str) -> str:
 
 def _cpp_state() -> dict:
     ready, size = _cpp.weights()
-    busy = any(v.get("status") == "running" for v in _PROG.values())
+    busy = any(v.get("status") == "running" for v in _PROG.values()) or any(
+        v.get("status") == "running" for v in _STEM.values()
+    )
     return {
         "name": NAME,
         "installed": bool(_cpp.exe()),
@@ -138,9 +147,8 @@ def _cpp_create(caption: str, lyrics: str, duration: float, seed: int,
 
     def work() -> None:
         try:
-            if not _cpp.running():
-                prog.update(stage="加载引擎")
-                _cpp.start()
+            prog.update(stage="加载引擎")
+            _cpp.start(require_id=_cpp.MODEL_ID)
             prog.update(stage="生成中")
             _cpp.run_job(song_id, caption, lyrics, duration, seed, abc, opts, prog, done)
         except Exception as exc:  # noqa: BLE001
@@ -264,7 +272,7 @@ def start() -> dict:
 
     def boot() -> None:
         try:
-            _cpp.start()
+            _cpp.start(require_id=_cpp.MODEL_ID)
             _JOB.update(state="started", error="")
         except Exception as exc:  # noqa: BLE001
             _JOB.update(state="failed", error=str(exc))
@@ -296,6 +304,8 @@ def _arm_idle_release() -> None:
             if time.time() - _LAST_DONE < _IDLE_RELEASE:
                 continue
             if any(v.get("status") == "running" for v in _PROG.values()):
+                continue
+            if any(v.get("status") == "running" for v in _STEM.values()):
                 continue
             try:
                 _cpp.stop()
@@ -420,6 +430,167 @@ def save(song_id: str) -> dict:
     raise RuntimeError("这首歌还没有成品（生成失败或还在跑）")
 
 
+def _stems_dir(song_id: str) -> str:
+    return os.path.join(STEMS, _safe(song_id))
+
+
+def _run_ffmpeg(tool: str, args: list[str]) -> None:
+    proc = subprocess.run(
+        [tool, *args],
+        capture_output=True, text=True, timeout=600,
+        creationflags=0x08000000 if os.name == "nt" else 0,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or "ffmpeg 转码失败").strip()[-200:])
+
+
+def separate(song_id: str) -> dict:
+    """把生成好的歌拆成 6 条分轨（BS-RoFormer-SW 六轨 GGUF，audio.cpp Vulkan），后台跑，立刻返回。
+
+    成品是 mp3，BS-RoFormer 只吃 44.1 kHz 立体声 WAV：这里用 ffmpeg 解成临时 WAV，
+    再通过 audiocpp_server 的 /v1/tasks/run 跑 sep 任务。拆出来的六条也转成 mp3，
+    放在 `work/music/stems/<歌 id>/`，路径记进曲库。
+    """
+    if not _cpp.sep_weight():
+        raise RuntimeError("分轨权重还没下载：到「模型设置 · 分轨分离」里下载 BS-RoFormer-SW（约 180 MB）")
+    entry = _entry(song_id)
+    if entry is None:
+        raise ValueError("曲库里没有这首歌")
+    cur = _STEM.get(song_id)
+    if cur and cur.get("status") == "running":
+        raise RuntimeError("这首歌正在分离分轨，等它完成")
+    if any(v.get("status") == "running" for v in _PROG.values()):
+        raise RuntimeError("正在生成音乐，等生成完成后再分离分轨")
+    if any(k != song_id and v.get("status") == "running" for k, v in _STEM.items()):
+        raise RuntimeError("另一首歌正在分离分轨，等它完成")
+    if entry.get("status") not in ("complete", "stopped", "paused"):
+        raise RuntimeError("这首歌还没生成完，完成后才能分离分轨")
+    if not entry.get("file") or not os.path.isfile(entry["file"]):
+        save(song_id)
+        entry = _entry(song_id) or entry
+    if not entry.get("file"):
+        raise RuntimeError("这首歌还没有成品（生成失败或还在跑）")
+
+    prog = {"status": "running", "error": ""}
+    _STEM[song_id] = prog
+    _touch(song_id, stem_status="running", stem_error="")
+    global _LAST_DONE
+    _LAST_DONE = 0.0
+
+    def work() -> None:
+        global _LAST_DONE
+        tool = ffmpeg()
+        tmp_wav = os.path.join(OUT, f"{song_id}.sep.wav")
+        tmp_dir = _stems_dir(song_id) + ".tmp"
+        try:
+            if not tool:
+                raise RuntimeError("没找到 ffmpeg：vendor/ffmpeg/bin 下缺 ffmpeg.exe")
+            os.makedirs(OUT, exist_ok=True)
+            # 生成时留下的无损 WAV 还在就用它，省掉 mp3 解码损耗；不在就从 mp3 解
+            src = os.path.join(OUT, f"{song_id}.wav")
+            if not os.path.isfile(src):
+                src = entry["file"]
+            _run_ffmpeg(
+                tool,
+                ["-y", "-i", src, "-vn", "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", tmp_wav],
+            )
+            # 和音乐生成共用一个 audio.cpp 服务；max_loaded_models=1 会在切到
+            # BS-RoFormer 时自动卸载 ACE Music，不用额外手动停服务。
+            _cpp.start(require_id=_cpp.SEP_MODEL_ID)
+            parts = _cpp.separate_wav(tmp_wav)
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            os.makedirs(tmp_dir, exist_ok=True)
+            stems: list[dict] = []
+            ordered = [k for k in STEM_ORDER if k in parts] + [k for k in parts if k not in STEM_ORDER]
+            for sid in ordered:
+                wav_path = os.path.join(tmp_dir, f"{sid}.wav")
+                with open(wav_path, "wb") as fh:
+                    fh.write(parts[sid])
+                _run_ffmpeg(
+                    tool,
+                    ["-y", "-i", wav_path, "-vn", "-c:a", "libmp3lame", "-q:a", "2",
+                     os.path.join(tmp_dir, f"{sid}.mp3")],
+                )
+                try:
+                    os.remove(wav_path)
+                except OSError:
+                    pass
+                stems.append({"id": sid, "file": os.path.join(_stems_dir(song_id), f"{sid}.mp3")})
+            final = _stems_dir(song_id)
+            shutil.rmtree(final, ignore_errors=True)
+            shutil.move(tmp_dir, final)
+            _touch(song_id, stems=stems, stem_status="complete", stem_error="")
+            prog.update(status="complete", error="")
+        except Exception as exc:  # noqa: BLE001
+            prog.update(status="failed", error=str(exc))
+            _touch(song_id, stem_status="failed", stem_error=str(exc)[:300])
+        finally:
+            try:
+                if os.path.isfile(tmp_wav):
+                    os.remove(tmp_wav)
+            except OSError:
+                pass
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            _LAST_DONE = time.time()
+            _arm_idle_release()
+
+    threading.Thread(target=work, daemon=True, name=f"music-sep-{song_id[:6]}").start()
+    return {"id": song_id, "status": "running"}
+
+
+def mix(song_id: str, stems: list[str]) -> dict:
+    """把选中的几条分轨叠成一条混音（多选独奏时播放用）。
+
+    只选一条时直接用那条分轨的文件，不另外生成；两条以上用 ffmpeg amix
+    按原音量相加（normalize=0，否则会被平均成越来越小声），结果缓存在分轨目录，
+    同名组合下次直接复用；删歌/重新分离时跟着分轨目录一起清掉。
+    """
+    entry = _entry(song_id)
+    if entry is None:
+        raise ValueError("曲库里没有这首歌")
+    by_id = {
+        s.get("id"): s.get("file")
+        for s in (entry.get("stems") or [])
+        if s.get("file") and os.path.isfile(s["file"])
+    }
+    if not by_id:
+        raise RuntimeError("这首歌还没有分轨")
+    ordered = [k for k in STEM_ORDER if k in by_id] + [k for k in by_id if k not in STEM_ORDER]
+    want = [sid for sid in ordered if sid in set(stems)]
+    if not want:
+        raise ValueError("没有选中有效的分轨")
+    if len(want) == 1:
+        return {"id": song_id, "file": by_id[want[0]], "stems": want}
+    tool = ffmpeg()
+    if not tool:
+        raise RuntimeError("没找到 ffmpeg：vendor/ffmpeg/bin 下缺 ffmpeg.exe")
+    folder = _stems_dir(song_id)
+    os.makedirs(folder, exist_ok=True)
+    cache = os.path.join(folder, "mix-" + "-".join(want) + ".mp3")
+    if os.path.isfile(cache) and os.path.getsize(cache) > 0:
+        return {"id": song_id, "file": cache, "stems": want}
+    tmp = cache + ".tmp.mp3"
+    inputs: list[str] = []
+    for sid in want:
+        inputs += ["-i", by_id[sid]]
+    labels = "".join(f"[{i}:a]" for i in range(len(want)))
+    fc = f"{labels}amix=inputs={len(want)}:normalize=0:dropout_transition=0:duration=longest[out]"
+    try:
+        _run_ffmpeg(
+            tool,
+            ["-y", "-loglevel", "error", *inputs, "-filter_complex", fc,
+             "-map", "[out]", "-c:a", "libmp3lame", "-q:a", "2", tmp],
+        )
+        os.replace(tmp, cache)
+    finally:
+        try:
+            if os.path.isfile(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+    return {"id": song_id, "file": cache, "stems": want}
+
+
 def remove(song_id: str) -> dict:
     """从本地曲库删一首：连带删掉我们落盘的 mp3（服务端那份不动）。"""
     items = _ledger()
@@ -451,6 +622,8 @@ def remove(song_id: str) -> dict:
             os.remove(cached_score)
         except OSError:
             pass
+    shutil.rmtree(_stems_dir(song_id), ignore_errors=True)
+    _STEM.pop(song_id, None)
     return {"removed": 1}
 
 

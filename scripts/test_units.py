@@ -19,7 +19,7 @@ from app.subtitles import (  # noqa: E402
 # 本机存过自定义样式时，测试要的是默认值那套断言：先复位（只改进程内存，不落盘）
 reset_style()
 from app.translator import _parse_numbered, _single_line  # noqa: E402
-from app.asr_ext import distribute_on_speech, split_text  # noqa: E402
+from app.asr_ext import CohereAsr, distribute_on_speech, split_text  # noqa: E402
 from app.textclean import (  # noqa: E402
     SUBTITLE_MAX_LINE,
     collapse_repeats,
@@ -413,6 +413,20 @@ finally:
     _live._cache.clear()
 _live._sessions.clear()
 
+# 缓存命中返回副本：调用方改返回值不能改坏下一次解析
+_live._cache.clear()
+_live._via_streamget = _fake_twitch
+try:
+    _r1 = _live.resolve("https://www.twitch.tv/abc")
+    _cached = _live._cache["https://www.twitch.tv/abc"][1]
+    _r2 = _live.resolve("https://www.twitch.tv/abc")
+    _r2["room_id"] = "changed-by-caller"
+    ok("缓存命中返回副本，不污染缓存", _cached["room_id"] == _r1["room_id"])
+finally:
+    _live._via_streamget = _saved_sg
+    _live._cache.clear()
+_live._sessions.clear()
+
 _STREAM = {
     "flv_pull_url": {"SD1": "http://cdn/sd.flv", "HD1": "http://cdn/hd.flv",
                      "FULL_HD1": "http://cdn/full.flv"},
@@ -727,6 +741,67 @@ ok("真实应答保留", not is_filler_noise("嗯，好吧。"))
 ok("短应答保留", not is_filler_noise("嗯。"))
 ok("正常台词保留", not is_filler_noise("ちょっと待ってよ。"))
 ok("汉字台词保留", not is_filler_noise("大丈夫。"))
+
+# ---- Cohere 词级时间戳缺失/重叠时的兜底 ----
+_co = CohereAsr()
+
+
+def _cohere_json(entries: list[dict], offset: float = 0.0) -> list[dict]:
+    fd, path = tempfile.mkstemp(suffix=".json")
+    os.close(fd)
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            _json.dump({"transcription": entries}, fh, ensure_ascii=False)
+        return _co._from_json(path, offset)
+    finally:
+        os.remove(path)
+
+
+_c1 = _cohere_json([
+    {"text": "こんにちは、元気ですか", "offsets": {"from": 120000, "to": 132000},
+     "words": None},
+], offset=100.0)
+ok("缺词时间戳时按 entry offsets 分配",
+   bool(_c1) and _c1[0]["start"] >= 220.0 and _c1[-1]["end"] <= 232.01,
+   str(_c1))
+_c2 = _cohere_json([
+    {"text": "Ahello world", "offsets": {"from": 0, "to": 5000},
+     "words": [{"text": "hello world", "offsets": {"from": 1000, "to": 4000}}]},
+], offset=500.0)
+ok("开头漏词不从 0 秒起算", bool(_c2) and _c2[0]["start"] >= 500.0, str(_c2))
+_c3 = _cohere_json([
+    {"text": "hello world!!!", "offsets": {"from": 0, "to": 8000},
+     "words": [{"text": "hello world", "offsets": {"from": 1000, "to": 3000}}]},
+], offset=100.0)
+ok("结尾漏词不超过 entry offsets",
+   bool(_c3) and max(s["end"] for s in _c3) <= 108.01, str(_c3))
+_c4 = _cohere_json([{"text": "うん" * 253, "offsets": {"from": 0, "to": 120000}}],
+                   offset=12100.0)
+ok("CTC 失败的长串拟声不生成霸屏字幕", _c4 == [], str(_c4[:2]))
+_c5 = _cohere_json([
+    {"text": "你好。再见", "offsets": {"from": 0, "to": 12000},
+     "words": [{"text": "你好", "offsets": {"from": 0, "to": 1000}},
+               {"text": "再见", "offsets": {"from": 10000, "to": 12000}}]},
+], offset=50.0)
+ok("词间长停顿不算进标点时长",
+   len(_c5) == 2 and _c5[0]["end"] <= 51.2 and _c5[1]["start"] == 60.0, str(_c5))
+_many = [{"start": 12150 + i * 0.16, "end": 12150 + i * 0.16 + 0.4,
+          "text": "うん"} for i in range(40)]
+_norm = CohereAsr._normalize_segments(_many)
+ok("连续重叠短碎段不残留", _norm == [], str(_norm[:3]))
+_ov = CohereAsr._normalize_segments([
+    {"start": 1.0, "end": 2.0, "text": "你好"},
+    {"start": 1.5, "end": 2.5, "text": "世界"},
+])
+ok("相邻重叠合并", len(_ov) == 1 and _ov[0]["text"] == "你好世界"
+   and _ov[0]["end"] == 2.5, str(_ov))
+_long_a = CohereAsr._normalize_segments([
+    {"start": 1.0, "end": 3.0, "text": "甲" * 25},
+    {"start": 2.0, "end": 4.0, "text": "乙" * 25},
+])
+ok("无法合并的重叠裁剪前一条结尾",
+   len(_long_a) == 2 and _long_a[0]["end"] <= _long_a[1]["start"] + 1e-6,
+   str([(s["start"], s["end"], len(s["text"])) for s in _long_a]))
 
 # ---- 排版：播放器叠加层与导出共用同一份断句 ----
 from app.subtitles import layout_segments  # noqa: E402
@@ -1564,6 +1639,34 @@ try:
 finally:
     _translator_mod._translate_once = _saved_once
 
+# 取消落在「逐条补翻」那一步（整批解析过了，但某条照抄原文要单条重翻）时
+# 同样要原样穿透：这里以前误写成 `raise _filled_progress()`，会变成 TypeError
+# 把取消吞掉；而且批末那次进度快照也没人发了。
+_saved_once2 = _translator_mod._translate_once
+_cancel_calls2 = {"n": 0}
+
+
+def _cancel_in_fallback(lines, tgt, **kwargs):
+    _cancel_calls2["n"] += 1
+    if _cancel_calls2["n"] == 1:
+        return list(lines)  # 批量照抄原文 → 触发逐条补翻
+    raise jobs_mod.JobCancelled()
+
+
+_translator_mod._translate_once = _cancel_in_fallback
+try:
+    try:
+        _translator_mod.translate_lines(["hello"], tgt="zh")
+        _fallback_result = "no-exception"
+    except jobs_mod.JobCancelled:
+        _fallback_result = "cancelled"
+    except Exception as e:  # noqa: BLE001 —— 旧 bug 在这里变成 TypeError
+        _fallback_result = type(e).__name__
+finally:
+    _translator_mod._translate_once = _saved_once2
+ok("逐条补翻中的取消原样穿透（不会变成 TypeError）",
+   _fallback_result == "cancelled" and _cancel_calls2["n"] == 2, _fallback_result)
+
 # ---- 直播录制：同 URL 并发启动只建一个 job；停止超时不能谎报成功 ----
 from app import live_rec as _lr  # noqa: E402
 
@@ -1814,5 +1917,66 @@ finally:
         else:
             _os.environ[_k] = _v
     sys.argv = _old_argv
+
+ok("直链校验只放行 http/https",
+   _live.is_direct_stream("https://cdn/a.m3u8")
+   and not _live.is_direct_stream("file:///C:/x/a.mp4"))
+
+# ---- query 参数按注解转换（?force=0 不能当 True） ----
+from app.httpapi import _coerce_query  # noqa: E402
+
+_qerr: list = []
+ok("query bool：1/true 为真，0/false 为假",
+   _coerce_query(bool, "1", _qerr, ["force"]) is True
+   and _coerce_query(bool, "true", _qerr, ["force"]) is True
+   and _coerce_query(bool, "0", _qerr, ["force"]) is False
+   and _coerce_query(bool, "FALSE", _qerr, ["force"]) is False
+   and _coerce_query(bool, "off", _qerr, ["force"]) is False)
+ok("query int 从字符串解析", _coerce_query(int, "12", _qerr, ["n"]) == 12)
+_qerr.clear()
+_coerce_query(bool, "maybe", _qerr, ["force"])
+ok("query bool 非法值报错", len(_qerr) == 1 and _qerr[0]["loc"] == ["force"])
+
+# ---- 模型清单带官方 sha256，下载后校验不对就删坏文件 ----
+import hashlib as _hl  # noqa: E402
+import shutil as _shutil  # noqa: E402
+import tempfile as _tempfile  # noqa: E402
+
+from app import model_lib as _mlib  # noqa: E402
+
+ok("模型清单每份都有 64 位 sha256",
+   all(len(e.get("sha256") or "") == 64 and
+       all(c in "0123456789abcdef" for c in e["sha256"]) for e in _mlib.LIB))
+
+_mroot = _tempfile.mkdtemp(prefix="subtrans-modelsha-")
+_saved = (_mlib.ROOT, _mlib.CHUNK, _mlib._fetch_range)
+try:
+    _mlib.ROOT = _mroot
+    _mlib.CHUNK = 4
+    _payload = b"abcdefgh"
+    _mlib._fetch_range = lambda url, s, e, dst, retries=4: open(dst, "wb").write(
+        _payload[s:e + 1])
+    _ok_entry = {"key": "models/t/a.bin", "size": len(_payload),
+                 "sha256": _hl.sha256(_payload).hexdigest()}
+    _mlib._download(_ok_entry, "http://x/a.bin", len(_payload), "t-good")
+    _good = os.path.join(_mroot, "models", "t", "a.bin")
+    ok("sha256 匹配时正常落盘", open(_good, "rb").read() == _payload)
+
+    _bad_entry = {"key": "models/t/b.bin", "size": len(_payload),
+                  "sha256": "0" * 64}
+    _failed = False
+    try:
+        _mlib._download(_bad_entry, "http://x/b.bin", len(_payload), "t-bad")
+    except IOError as _e:
+        _failed = "SHA-256" in str(_e)
+    _bad_path = os.path.join(_mroot, "models", "t", "b.bin")
+    ok("sha256 不符时报错且不留下正式文件",
+       _failed and not os.path.exists(_bad_path)
+       and not os.path.exists(_bad_path + ".parts"))
+finally:
+    _mlib.ROOT, _mlib.CHUNK, _mlib._fetch_range = _saved
+    _mlib._JOBS.pop("t-good", None)
+    _mlib._JOBS.pop("t-bad", None)
+    _shutil.rmtree(_mroot, ignore_errors=True)
 
 print(f"\n{PASS} 项全部通过")

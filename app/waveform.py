@@ -78,6 +78,7 @@ def _decode_peaks(source_path: str) -> tuple[list[int], list[int]] | None:
         [FFMPEG, "-v", "error", "-i", source_path, "-vn", "-ac", "1",
          "-ar", str(SAMPLE_RATE), "-f", "s16le", "-"],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        creationflags=0x08000000 if os.name == "nt" else 0,  # CREATE_NO_WINDOW
     )
     mins: list[int] = []
     maxs: list[int] = []

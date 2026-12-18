@@ -1,8 +1,11 @@
-# SubPlayer 一键出包 + 干净机验证
+﻿# SubPlayer 一键出包 + 干净机验证
 #
-#   pwsh -File scripts\release.ps1 -Version 0.9.6
-#   pwsh -File scripts\release.ps1 -Version 0.9.6 -NoVerify      # 只出包
-#   pwsh -File scripts\release.ps1 -Version 0.9.6 -OnlyVerify    # 只验证已有安装包
+#   powershell -File scripts\release.ps1 -Version 0.9.8
+#   powershell -File scripts\release.ps1 -Version 0.9.8 -NoVerify      # 只出包
+#   powershell -File scripts\release.ps1 -Version 0.9.8 -OnlyVerify    # 只验证已有安装包
+#
+# 系统自带的 Windows PowerShell 5.1 和 PowerShell 7 都能跑（见 Start-Isolated）。
+# 脚本里带中文，文件须保持 UTF-8 with BOM，否则 5.1 会按 GBK 读错中文比较串。
 #
 # 验证不会碰本机已装的 SubPlayer：
 #   1. 备份卸载记录与开始菜单快捷方式；
@@ -19,6 +22,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
@@ -32,26 +36,91 @@ $startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\SubPl
 $forbidden = @('.gguf', '.mkv', '.mp4', '.mp3', '.wav', '.flac', '.tsv', '.srt', '.ass')
 $mustHave = @(
     'subplayer.exe', 'yaoapp.exe', 'app\main.py', 'vendor\python\pythonw.exe',
-    'vendor\llama\llama-server.exe', 'vendor\ffmpeg\bin\ffmpeg.exe', 'vendor\mpv\libmpv-2.dll',
+    'vendor\python\python313.dll', 'vcruntime140.dll', 'vcruntime140_1.dll',
+    'vendor\llama\llama-server.exe', 'vendor\llama\vulkan-1.dll',
+    'vendor\funasr\llama-funasr-cli.exe', 'vendor\funasr\vcruntime140.dll',
+    'vendor\ffmpeg\bin\ffmpeg.exe', 'vendor\ffmpeg\bin\ffprobe.exe',
+    'vendor\mpv\libmpv-2.dll', 'vendor\mpv\vulkan-1.dll',
     'models\ocr\det.onnx', 'models\ocr\rec.onnx',
     'tools\audiocpp\dist\audiocpp_server.exe', 'tools\audiocpp\dist\backend.txt',
+    'tools\audiocpp\dist\vulkan-1.dll', 'tools\audiocpp\dist\ggml-vulkan.dll',
+    'tools\audiocpp\dist\ggml.dll', 'tools\audiocpp\dist\model_specs\ace_music.json',
+    'tools\audiocpp\dist\model_specs\htdemucs_6stems.json',
+    'tools\audiocpp\dist\model_specs\bs_roformer.json',
+    'tools\crispasr\vulkan\crispasr-windows-x86_64-vulkan\crispasr.exe',
+    'tools\crispasr\vulkan\crispasr-windows-x86_64-vulkan\crispasr.dll',
+    'tools\crispasr\vulkan\crispasr-windows-x86_64-vulkan\ggml-vulkan.dll',
+    'tools\crispasr\vulkan\crispasr-windows-x86_64-vulkan\vulkan-1.dll',
+    'tools\crispasr\vulkan\crispasr-windows-x86_64-vulkan\vcruntime140.dll',
     'docs\help-zh.html', 'docs\help-en.html'
 )
 
 function Say([string]$msg) { Write-Host $msg }
 
+# 卸载记录的备份 / 回填。不走 reg.exe：有的机器上它被策略拦掉，
+# 这里直接用 .NET 注册表 API，值名、类型、数据原样存取。
+function Backup-RegKey([string]$subKey, [string]$path) {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($subKey)
+    if (-not $key) { return $false }
+    $vals = @()
+    foreach ($n in $key.GetValueNames()) {
+        $kind = $key.GetValueKind($n).ToString()
+        $val = $key.GetValue($n, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $vals += [pscustomobject]@{ Name = $n; Kind = $kind; Value = $val }
+    }
+    $key.Close()
+    [pscustomobject]@{ Key = $subKey; Values = $vals } | Export-Clixml -LiteralPath $path -Depth 4
+    return $true
+}
+
+function Restore-RegKey([string]$subKey, [string]$path) {
+    $bk = Import-Clixml -LiteralPath $path
+    [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($subKey, $false)
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($subKey)
+    foreach ($v in $bk.Values) {
+        $kind = [Microsoft.Win32.RegistryValueKind]$v.Kind
+        $val = $v.Value
+        if ($kind -eq [Microsoft.Win32.RegistryValueKind]::Binary) { $val = [byte[]]$val }
+        $key.SetValue($v.Name, $val, $kind)
+    }
+    $key.Close()
+}
+
+# 带一组隔离环境变量起进程。
+# PowerShell 7 有 Start-Process -Environment；系统自带的 5.1 没有，
+# 退回到「临时改当前进程的环境变量 → 启动 → 立刻还原」：子进程继承的是
+# 创建那一刻的环境，启动完就还原不影响父进程后面的事。
+function Start-Isolated([string]$exe, [string]$workdir, [hashtable]$envMap) {
+    if ($PSVersionTable.PSVersion.Major -ge 7) {
+        return Start-Process $exe -WorkingDirectory $workdir -PassThru -Environment $envMap
+    }
+    $saved = @{}
+    foreach ($k in $envMap.Keys) {
+        $saved[$k] = [Environment]::GetEnvironmentVariable($k, 'Process')
+        [Environment]::SetEnvironmentVariable($k, [string]$envMap[$k], 'Process')
+    }
+    try {
+        return Start-Process $exe -WorkingDirectory $workdir -PassThru
+    } finally {
+        foreach ($k in $envMap.Keys) {
+            [Environment]::SetEnvironmentVariable($k, $saved[$k], 'Process')
+        }
+    }
+}
+
 # ------------------------------------------------------------------ 出包三段
 
 function Set-Version([string]$v) {
     $text = Get-Content -LiteralPath $cargoToml -Raw -Encoding UTF8
+    if ($text -notmatch '(?m)^version = "[^"]+"') { throw 'Cargo.toml 里没找到 version 行' }
     $new = [regex]::Replace($text, '(?m)^version = "[^"]+"', "version = `"$v`"", 1)
-    if ($new -eq $text) { throw 'Cargo.toml 里没找到 version 行' }
-    Set-Content -LiteralPath $cargoToml -Value $new -Encoding UTF8 -NoNewline
+    # 已经是目标版本就别重写（Set-Content 会动 BOM / 换行，也没必要）
+    if ($new -ne $text) { Set-Content -LiteralPath $cargoToml -Value $new -Encoding UTF8 -NoNewline }
 
     $text = Get-Content -LiteralPath $iss -Raw -Encoding UTF8
+    if ($text -notmatch '(?m)^#define AppVer "[^"]+"') { throw 'subplayer.iss 里没找到 AppVer 行' }
     $new = [regex]::Replace($text, '(?m)^#define AppVer "[^"]+"', "#define AppVer `"$v`"", 1)
-    if ($new -eq $text) { throw 'subplayer.iss 里没找到 AppVer 行' }
-    Set-Content -LiteralPath $iss -Value $new -Encoding UTF8 -NoNewline
+    if ($new -ne $text) { Set-Content -LiteralPath $iss -Value $new -Encoding UTF8 -NoNewline }
     Say "[1/4] 版本号 → $v"
 }
 
@@ -65,7 +134,7 @@ function Invoke-Build {
     Say '      编译完成'
 }
 
-function Invoke-Pack {
+function Invoke-Pack([string]$v) {
     Say '[3/4] 铺 dist …'
     & (Join-Path $root '.venv\Scripts\python.exe') 'scripts\pack.py' '--mirror'
     if ($LASTEXITCODE -ne 0) { throw 'pack.py 失败' }
@@ -74,6 +143,11 @@ function Invoke-Pack {
     if ($bad) { throw ('dist 里混进了不该发行的文件：' + (($bad | Select-Object -First 10).FullName -join '; ')) }
     $missing = $mustHave | Where-Object { -not (Test-Path (Join-Path $dist $_)) }
     if ($missing) { throw ('dist 缺件：' + ($missing -join '; ')) }
+
+    Say '      → 发布目录自检（清单 / 版本 / PE 依赖 / 自带 Python / 侧车启动 / libmpv）…'
+    & (Join-Path $root '.venv\Scripts\python.exe') 'scripts\check_dist.py' '--dir' $dist '--version' $v '--fresh' | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'check_dist 自检失败（看上方 FAIL 项）' }
+
     $files = Get-ChildItem $dist -Recurse -File
     Say ("      dist {0} 个文件 / {1:N0} MB" -f $files.Count, (($files | Measure-Object Length -Sum).Sum / 1MB))
 }
@@ -119,11 +193,10 @@ function Test-Release([string]$v) {
         (Get-ChildItem $oldDir -Recurse -File -ErrorAction SilentlyContinue).Count
     } else { 0 }
 
-    $backupReg = Join-Path $work 'uninstall-backup.reg'
+    $backupReg = Join-Path $work 'uninstall-backup.xml'
     $backupLnk = Join-Path $work 'startmenu.lnk'
-    $hadReg = $true
-    & reg export $uninstKey.Replace('HKCU:\', 'HKCU\') $backupReg /y *> $null
-    if ($LASTEXITCODE -ne 0) { $hadReg = $false }
+    $uninstSub = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{EDFC88F5-732B-4D24-B95F-DD43366F6ECB}_is1'
+    $hadReg = Backup-RegKey $uninstSub $backupReg
     if (Test-Path $startMenu) { Copy-Item $startMenu $backupLnk -Force }
 
     $env1 = @{
@@ -149,7 +222,11 @@ function Test-Release([string]$v) {
         $missing = $mustHave | Where-Object { -not (Test-Path (Join-Path $app $_)) }
         Check '关键件齐全' (-not $missing) ($missing -join ',')
 
-        $player = Start-Process (Join-Path $app 'subplayer.exe') -WorkingDirectory $app -PassThru -Environment $env1
+        Say '      → 安装目录自检（清单 / PE 依赖 / 自带 Python / 侧车 / libmpv）…'
+        & (Join-Path $root '.venv\Scripts\python.exe') 'scripts\check_dist.py' '--dir' $app '--version' $v '--installed' | Out-Host
+        Check '安装目录自检全通过' ($LASTEXITCODE -eq 0)
+
+        $player = Start-Isolated (Join-Path $app 'subplayer.exe') $app $env1
         $port = 0
         for ($i = 0; $i -lt 40 -and -not $port; $i++) {
             Start-Sleep -Milliseconds 1500
@@ -169,7 +246,16 @@ function Test-Release([string]$v) {
         Check '状态接口指向本安装' ([bool]$st -and $st.root.TrimEnd('\').ToLower() -eq $app.ToLower()) $(if ($st) { $st.root } else { '' })
 
         $lib = (Invoke-RestMethod "$base/api/models/library").models
+        $cohere = @($lib | Where-Object { $_.model -eq 'cohere-transcribe-2' })
+        Check 'Cohere 模型在库且带大小' ($cohere.Count -eq 1 -and $cohere[0].bytes -gt 2000000000) `
+            $(if ($cohere.Count -eq 1) { "$($cohere[0].bytes) B" } else { "条目 $($cohere.Count)" })
+        $bs = @($lib | Where-Object { $_.model -eq 'bs-roformer' })
+        Check 'BS-RoFormer-SW 分轨模型在库且为 GGUF' ($bs.Count -eq 1 -and $bs[0].bytes -eq 188281088 -and $bs[0].format -eq 'GGUF') `
+            $(if ($bs.Count -eq 1) { "$($bs[0].bytes) B / $($bs[0].format) / $($bs[0].device)" } else { "条目 $($bs.Count)" })
+        Check 'SCNet 旧入口已移除' (@($lib | Where-Object { $_.model -eq 'scnet-xl' }).Count -eq 0)
         Check '模型清单一条没下（新机状态）' ($lib.Count -ge 7 -and @($lib | Where-Object { $_.exists }).Count -eq 0) "$($lib.Count) 条"
+        $leftScnet = @(Get-ChildItem $app -Recurse -Filter '*scnet*' -ErrorAction SilentlyContinue)
+        Check '安装目录无 SCNet 旧文件残留' ($leftScnet.Count -eq 0) (($leftScnet | Select-Object -First 3).Name -join ',')
 
         $music = Invoke-RestMethod "$base/api/music/state"
         Check '音乐引擎在、权重缺' ($music.installed -and -not $music.weights -and $music.variants.Count -eq 0) "installed=$($music.installed) weights=$($music.weights)"
@@ -177,8 +263,9 @@ function Test-Release([string]$v) {
         try { Invoke-RestMethod "$base/api/music/service" -Method Post -Body '{"action":"start"}' -ContentType 'application/json' | Out-Null } catch { $hint = $_.ErrorDetails.Message }
         Check '缺权重给中文提示' ($hint -like '*权重*') $hint.Substring(0, [Math]::Min(40, $hint.Length))
 
-        $tv = ((Invoke-WebRequest "$base/api/live/presets?kind=tv").Content -split '#EXTINF').Count - 1
-        $radio = ((Invoke-WebRequest "$base/api/live/presets?kind=radio").Content -split '#EXTINF').Count - 1
+        # -UseBasicParsing 不能省：5.1 默认走 IE 引擎解析，无交互会话里会一直卡住
+        $tv = ((Invoke-WebRequest "$base/api/live/presets?kind=tv" -UseBasicParsing).Content -split '#EXTINF').Count - 1
+        $radio = ((Invoke-WebRequest "$base/api/live/presets?kind=radio" -UseBasicParsing).Content -split '#EXTINF').Count - 1
         Check '电视/广播预置在' ($tv -gt 0 -and $radio -gt 0) "tv=$tv radio=$radio"
 
         $leaked = @(Get-ChildItem $appdata -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
@@ -195,7 +282,11 @@ function Test-Release([string]$v) {
         Check '覆盖时旧播放器被收掉' (-not (Get-CimInstance Win32_Process -Filter "Name='subplayer.exe'" | Where-Object { $_.CommandLine -like "*$app*" }))
         Check '覆盖时旧后端被收掉' (-not (Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" | Where-Object { $_.CommandLine -like "*$app*" }))
 
-        $player = Start-Process (Join-Path $app 'subplayer.exe') -WorkingDirectory $app -PassThru -Environment $env1
+        Say '      → 覆盖安装后目录自检 …'
+        & (Join-Path $root '.venv\Scripts\python.exe') 'scripts\check_dist.py' '--dir' $app '--version' $v '--installed' | Out-Host
+        Check '覆盖后目录自检全通过' ($LASTEXITCODE -eq 0)
+
+        $player = Start-Isolated (Join-Path $app 'subplayer.exe') $app $env1
         $port2 = 0
         for ($i = 0; $i -lt 40 -and -not $port2; $i++) {
             Start-Sleep -Milliseconds 1500
@@ -219,16 +310,34 @@ function Test-Release([string]$v) {
             ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
         Start-Sleep -Seconds 2
         $unins = Join-Path $app 'unins000.exe'
-        if (Test-Path $unins) { Start-Process $unins -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait }
+        if (Test-Path $unins) {
+            try {
+                Start-Process $unins -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait
+                # Inno 卸载器会把自身复制到 %TEMP% 再干活，原进程先退出；
+                # 不等临时进程收尾就回填记录，它随后删键会把本机卸载记录一起带走
+                $deadline = (Get-Date).AddSeconds(90)
+                while ((Get-Date) -lt $deadline) {
+                    $busy = Get-CimInstance Win32_Process -Filter "Name='unins000.exe' OR Name LIKE '_iu%.tmp'" -ErrorAction SilentlyContinue |
+                        Where-Object { ($_.ExecutablePath -and $_.ExecutablePath -like "$env:TEMP\*") -or ($_.CommandLine -like "*$work*") }
+                    if (-not $busy -and -not (Test-Path $unins)) { break }
+                    Start-Sleep -Milliseconds 500
+                }
+            } catch { Say "      ! 卸载测试副本失败（$($_.Exception.Message)）" }
+        }
         if ($hadReg) {
-            & reg import $backupReg *> $null
-            if ($LASTEXITCODE -ne 0) { Say "      ! 回填卸载记录失败，备份在 $backupReg" }
+            try { Restore-RegKey $uninstSub $backupReg } catch { Say "      ! 回填卸载记录失败，备份在 $backupReg（$($_.Exception.Message)）" }
         } else {
-            & reg delete $uninstKey.Replace('HKCU:\', 'HKCU\') /f *> $null
+            [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($uninstSub, $false)
         }
         if (Test-Path $backupLnk) {
-            New-Item -ItemType Directory -Force (Split-Path $startMenu) | Out-Null
-            Copy-Item $backupLnk $startMenu -Force
+            try {
+                $same = (Test-Path $startMenu) -and
+                    ((Get-FileHash -LiteralPath $backupLnk -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $startMenu -Algorithm SHA256).Hash)
+                if (-not $same) {
+                    New-Item -ItemType Directory -Force (Split-Path $startMenu) | Out-Null
+                    Copy-Item -LiteralPath $backupLnk -Destination $startMenu -Force -ErrorAction Stop
+                }
+            } catch { Say "      ! 回填开始菜单快捷方式失败（$($_.Exception.Message)）" }
         }
     }
 
@@ -255,7 +364,7 @@ function Test-Release([string]$v) {
 if (-not $OnlyVerify) {
     Set-Version $Version
     Invoke-Build
-    Invoke-Pack
+    Invoke-Pack $Version
     $setup = Invoke-Installer $Version
 }
 if (-not (Test-Path $setup)) { throw "没有安装包：$setup" }

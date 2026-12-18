@@ -248,8 +248,10 @@ def _pid_listening_on(port: int) -> int | None:
         # 中文 Windows 的 netstat 输出是 GBK 编码；text=True 按 UTF-8 解码会在
         # 读取线程里抛 UnicodeDecodeError，stdout 直接变 None（还不报错），
         # 所以这里必须拿字节流自己解码
+        flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
         out = subprocess.run(["netstat", "-ano", "-p", "tcp"],
-                             capture_output=True, timeout=10).stdout or b""
+                             capture_output=True, timeout=10,
+                             creationflags=flags).stdout or b""
     except Exception:  # noqa: BLE001
         return None
     for line in out.decode("gbk", "ignore").splitlines():
@@ -812,5 +814,8 @@ def translate_lines(lines: list[str], tgt: str = "zh", progress=None,
                     one = _translate_line(line, tgt, batch_gloss)
                     result[start + i] = one if one else strip_sentence_periods(line)
                 except JobCancelled:
-                    raise        _filled_progress()
+                    raise
+        # 每批收尾再报一次快照：批内没触发逐条回调的行（空行、被兜底直贴原
+        # 文的行）也在这里一起上屏，否则界面会一直等到整批结束才更新。
+        _filled_progress()
     return result

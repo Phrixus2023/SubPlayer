@@ -1,6 +1,6 @@
 [package]
 name = "subplayer"
-version = "0.9.5"
+version = "0.9.11"
 edition = "2021"
 description = "SubPlayer 播放器：libmpv 内核 + 自建界面"
 

@@ -698,8 +698,9 @@ def _probe_duration(path: str) -> float:
 
     def ask(args: list[str]) -> float:
         try:
+            cflags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
             out = subprocess.run([FFPROBE, *args], capture_output=True, text=True,
-                                 timeout=60).stdout.strip().splitlines()
+                                 timeout=60, creationflags=cflags).stdout.strip().splitlines()
             v = out[0].strip() if out else ""
             return float(v) if v and v != "N/A" else 0.0
         except Exception:

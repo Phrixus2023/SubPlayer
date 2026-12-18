@@ -7,7 +7,8 @@ param([Parameter(Mandatory = $true)][string]$Root)
 $prefix = $Root.TrimEnd('\') + '\'
 $names = @(
     'subplayer.exe', 'pythonw.exe', 'python.exe', 'yaoapp.exe',
-    'audiocpp_server.exe', 'llama-server.exe', 'llama-funasr-cli.exe', 'ffmpeg.exe', 'ffprobe.exe'
+    'audiocpp_server.exe', 'crispasr.exe', 'crispasr-quantize.exe',
+    'llama-server.exe', 'llama-funasr-cli.exe', 'ffmpeg.exe', 'ffprobe.exe'
 )
 
 for ($i = 0; $i -lt 20; $i++) {

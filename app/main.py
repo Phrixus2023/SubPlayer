@@ -693,6 +693,13 @@ class MusicSongReq(Schema):
     id: str
 
 
+class MusicMixReq(Schema):
+    extra = "forbid"
+
+    id: str
+    stems: list[str] = []
+
+
 class MusicActionReq(Schema):
     extra = "forbid"
 
@@ -799,6 +806,32 @@ def music_export(req: MusicExportReq):
 
     try:
         return music.export(req.id, req.format)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    except RuntimeError as e:
+        raise HTTPException(409, str(e)) from e
+
+
+@app.post("/api/music/separate")
+def music_separate(req: MusicSongReq):
+    """把生成好的歌拆成 6 条分轨（BS-RoFormer-SW 六轨 GGUF）。后台跑，立刻返回，进度看曲库里的 stem_status。"""
+    from . import music
+
+    try:
+        return music.separate(req.id)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    except RuntimeError as e:
+        raise HTTPException(409, str(e)) from e
+
+
+@app.post("/api/music/mix")
+def music_mix(req: MusicMixReq):
+    """把选中的几条分轨叠成一条混音（多选独奏时播放用），返回本地文件路径。"""
+    from . import music
+
+    try:
+        return music.mix(req.id, req.stems)
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     except RuntimeError as e:
@@ -936,11 +969,12 @@ def hardware_info(force: bool = False):
 
 @app.post("/api/live/resolve")
 def live_resolve(req: LiveReq, request: Request):
-    """把抖音直播间地址换成 mpv 能直接放的直链。
+    """把直播间地址换成播放器能打开的地址（本机中转）。
 
-    这是整个后端唯一会访问公网的地方：只连 live.douyin.com 和它的 CDN，
-    不录制、不转存。直链带签名和有效期，所以不缓存到磁盘（只在内存里
-    留 20 秒，防用户连点两次）。
+    这是后端会访问公网的入口：解析走多平台（StreamGet + 抖音自研兜底），
+    覆盖抖音、快手、虎牙、斗鱼、B 站、YY、TikTok、Twitch、YouTube，
+    以及电视/广播直链（直连，不经过平台解析）。不录制、不转存；直链带
+    签名和有效期，所以只在内存里留 20 秒防连点，不落盘。
 
     失败一律 400 + 中文原因，播放器直接显示在地址条下面。
     """
@@ -985,7 +1019,10 @@ def live_stream(room: str, request: Request):
     from . import live
 
     resolved = live.resolve(room)
-    if ".m3u8" in str(resolved.get("url") or "") or resolved.get("hls"):
+    # 只按「直链本身是不是 m3u8」分流。抖音解析结果必然同时带 flv 和 hls，
+    # 之前写成 `or resolved.get("hls")` 会把所有抖音房间都推给 HLS 改写，
+    # 下面「FLV 连不上再兜底 HLS」也就永远不会执行。
+    if ".m3u8" in str(resolved.get("url") or "").lower():
         return _live_hls_room(room, request)
 
     # 先连上 CDN 再回响应头：连不上时能给个 502 + 中文原因，

@@ -10,8 +10,10 @@
 //! 代价是得子类化它，只为了接住回车（=直接播）和 Esc（=取消）。
 //!
 //! 交互：回车把地址交给主线程去解析（弹窗**不关**，标题右边显示「正在解析…」
-//! 或失败原因，成功后由主线程关掉）；「加入列表」只登记、立刻关；「取消」和
-//! 点弹窗外面（用 `GetAsyncKeyState` 边沿判，和倍速卡片同一招）都算放弃。
+//! 或失败原因，成功后由主线程关掉）；「加入列表」只登记、立刻关；「取消」、
+//! 右上角 × 和点弹窗外面（用 `GetAsyncKeyState` 边沿判，和倍速卡片同一招）
+//! 都算放弃。地址没填完整（只剩前缀）时校验提示画在输入区下面那行（琥珀色），
+//! 不再挤到标题右边去。
 
 #![allow(non_snake_case)]
 
@@ -20,19 +22,10 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 
+use crate::win32::*;
 /// 内部圆角取主框架那一档的一半：Win11 给窗口的半径 8、内部一律 4。GDI 的 `RoundRect` /
 /// `CreateRoundRectRgn` 收的是椭圆宽高，所以这里是 4 * 2。
 const ROUND: i32 = 8;
-
-type HWND = *mut c_void;
-type HINSTANCE = *mut c_void;
-type HBRUSH = *mut c_void;
-type HFONT = *mut c_void;
-type HDC = *mut c_void;
-type WPARAM = usize;
-type LPARAM = isize;
-type LRESULT = isize;
-type COLORREF = u32;
 
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_CHILD: u32 = 0x4000_0000;
@@ -48,7 +41,9 @@ const WM_GETTEXTLENGTH: u32 = 0x000E;
 const WM_PAINT: u32 = 0x000F;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_MOUSEACTIVATE: u32 = 0x0021;
+const WM_SETCURSOR: u32 = 0x0020;
 const WM_KEYDOWN: u32 = 0x0100;
+const WM_CHAR: u32 = 0x0102;
 const WM_SETFOCUS: u32 = 0x0007;
 const WM_KILLFOCUS: u32 = 0x0008;
 const WM_CTLCOLOREDIT: u32 = 0x0133;
@@ -56,6 +51,9 @@ const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_CLOSE: u32 = 0x0010;
+const WM_PASTE: u32 = 0x0302;
+const WM_CUT: u32 = 0x0300;
+const WM_CLEAR: u32 = 0x0303;
 const VK_RETURN: usize = 0x0D;
 const VK_ESCAPE: usize = 0x1B;
 const VK_LBUTTON: i32 = 0x01;
@@ -71,6 +69,8 @@ const SRCCOPY: u32 = 0x00CC_0020;
 const TRANSPARENT: i32 = 1;
 const DEFAULT_CHARSET: u32 = 1;
 const IDC_ARROW: usize = 32512;
+const IDC_HAND: usize = 32649;
+const HTCLIENT: isize = 1;
 const FONT_REGULAR: i32 = 400;
 const FONT_BOLD: i32 = 700;
 const MA_ACTIVATE: LRESULT = 1;
@@ -80,45 +80,55 @@ const LRESULT_0: LRESULT = 0;
 
 // ---- 尺寸（客户区坐标，窗口无边框所以客户区 == 整窗）----
 //
-// 排版按 8 的倍数收：标题 12、输入区 40、提示 80、按钮 100，整窗 146 高。
+// 纵向节奏：标题 14（18px 粗体，底 38）→ 输入区 46（高 34，底 80）→
+// 提示行 88（底 104）→ 按钮 112（高 28，底 140）→ 底部留白 16，整窗 156 高。
 // 输入区和平台选择器**共用一块圆角容器**（中间一条竖分隔线），不再是两个
 // 各自带边框的小方块——那会把一行字拆成两块，看着就散。
 const W: i32 = 460;
-const H: i32 = 146;
+const H: i32 = 156;
 const PAD: i32 = 16;
-const TITLE_Y: i32 = 12;
-const FIELD_Y: i32 = 40;
+const TITLE_Y: i32 = 14;
+const FIELD_Y: i32 = 46;
 const FIELD_H: i32 = 34;
-/// 输入框下面那行模版示例（EM_SETCUEBANNER 在深色 EDIT 上不显，只能自己画）
-const HINT_Y: i32 = 80;
-const ROW_Y: i32 = 100;
+/// 输入框下面那行提示（左边是平台说明/校验提示，右边是「回车直接播放」）
+const HINT_Y: i32 = 88;
+const ROW_Y: i32 = 112;
 const BTN_H: i32 = 28;
+/// 标题行右上角的关闭按钮边长（热区 24×24，贴着右边距）
+const CLOSE_SZ: i32 = 24;
 /// 输入区左边平台名的宽度（从容器左沿算到竖分隔线）
 const SEL_W: i32 = 84;
 /// 分隔线到 EDIT 之间的留白，同时用作输入框右侧内边距
 const SEL_GAP: i32 = 12;
 /// 平台选择面板：9 个平台排成 3×3，直接在卡片里展开，比一条 9 行的长列表紧凑
 const PICK_GAP: i32 = 8;
+/// 面板底边到按钮行的间距，比面板顶部的 8 略松一点，免得按钮贴住面板
+const PICK_BTN_GAP: i32 = 12;
 const PICK_COLS: i32 = 3;
-const PICK_CELL_W: i32 = 138;
 const PICK_ROW_H: i32 = 30;
 const PICK_PAD: i32 = 6;
 const PICK_W: i32 = W - PAD * 2;
-/// 面板整体高度（3 行 + 上下留白）
-const PICK_H: i32 = PICK_PAD * 2 + PICK_ROW_H * 3;
 /// 卡片底部留白（收起 / 展开两种高度共用）
-const BOTTOM: i32 = 18;
+const BOTTOM: i32 = 16;
 
-// ---- 配色（与 theme.rs 一致）----
+// ---- 配色（与 theme.rs / model_win.rs 同一套）----
 const C_PANEL: (u8, u8, u8) = (23, 26, 31);
 const C_SURFACE: (u8, u8, u8) = (33, 38, 48);
 const C_SURFACE_HI: (u8, u8, u8) = (46, 53, 66);
-const C_BORDER: (u8, u8, u8) = (42, 48, 58);
+const C_BORDER: (u8, u8, u8) = (46, 53, 66);
+const C_RAIL: (u8, u8, u8) = (42, 48, 58);
 const C_TEXT: (u8, u8, u8) = (230, 233, 239);
 const C_TEXT_DIM: (u8, u8, u8) = (152, 160, 174);
-const C_TEXT_FAINT: (u8, u8, u8) = (110, 118, 130);
+const C_MUTED: (u8, u8, u8) = (116, 124, 138);
+const C_WHITE: (u8, u8, u8) = (255, 255, 255);
 const C_ACCENT: (u8, u8, u8) = (76, 154, 255);
-const C_ACCENT_HI: (u8, u8, u8) = (104, 174, 255);
+const C_ACCENT_DEEP: (u8, u8, u8) = (40, 92, 160);
+/// 聚焦描边比纯 ACCENT 收一档，避免整块容器亮得刺眼
+const C_FOCUS: (u8, u8, u8) = (62, 130, 218);
+const C_SEL_BORDER: (u8, u8, u8) = (47, 84, 132);
+const C_ROW_CUR: (u8, u8, u8) = (30, 42, 58);
+const C_ROW_CUR_HI: (u8, u8, u8) = (36, 50, 68);
+const C_WARN: (u8, u8, u8) = (224, 174, 96);
 const C_DANGER: (u8, u8, u8) = (228, 116, 112);
 const C_FIELD: (u8, u8, u8) = (26, 30, 37);
 
@@ -155,118 +165,54 @@ unsafe fn bar(hdc: HDC, x: i32, y: i32, w: i32, h: i32, c: (u8, u8, u8)) {
     DeleteObject(br);
 }
 
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct SIZE {
-    cx: i32,
-    cy: i32,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct PAINTSTRUCT {
+/// 圆角块：实底 + 1px 描边，和 `model_win::round_box` 同一套画法
+unsafe fn round_box(
     hdc: HDC,
-    erase: i32,
-    paint: RECT,
-    restore: i32,
-    inc_update: i32,
-    reserved: [u8; 32],
+    r: (i32, i32, i32, i32),
+    fill: (u8, u8, u8),
+    border: (u8, u8, u8),
+    radius: i32,
+) {
+    let br = CreateSolidBrush(rgb(fill));
+    let old_b = SelectObject(hdc, br);
+    let pn = CreatePen(0, 1, rgb(border));
+    let old_p = SelectObject(hdc, pn);
+    RoundRect(hdc, r.0, r.1, r.2, r.3, radius, radius);
+    SelectObject(hdc, old_p);
+    DeleteObject(pn);
+    SelectObject(hdc, old_b);
+    DeleteObject(br);
 }
 
-#[repr(C)]
-struct WNDCLASSEXW {
-    cbSize: u32,
-    style: u32,
-    lpfnWndProc: Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>,
-    cbClsExtra: i32,
-    cbWndExtra: i32,
-    hInstance: HINSTANCE,
-    hIcon: *mut c_void,
-    hCursor: *mut c_void,
-    hbrBackground: HBRUSH,
-    menu_name: *const u16,
-    class_name: *const u16,
-    hIconSm: *mut c_void,
+/// 在 (x, y) 画一行字并返回它的像素尺寸（调用前先选好字体）
+unsafe fn draw_text(hdc: HDC, s: &str, x: i32, y: i32, color: (u8, u8, u8)) -> SIZE {
+    let w = wide(s);
+    SetTextColor(hdc, rgb(color));
+    TextOutW(hdc, x, y, w.as_ptr(), w.len() as i32 - 1);
+    let mut sz = SIZE::default();
+    GetTextExtentPoint32W(hdc, w.as_ptr(), w.len() as i32 - 1, &mut sz);
+    sz
 }
 
-#[link(name = "user32")]
-extern "system" {
-    fn GetWindowLongPtrW(hwnd: HWND, index: i32) -> isize;
-    fn SetForegroundWindow(hwnd: HWND) -> bool;
-    fn RegisterClassExW(wc: *const WNDCLASSEXW) -> u16;
-    fn CreateWindowExW(
-        ex: u32,
-        class: *const u16,
-        name: *const u16,
-        style: u32,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        parent: HWND,
-        menu: *mut c_void,
-        instance: HINSTANCE,
-        param: *const c_void,
-    ) -> HWND;
-    fn DefWindowProcW(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT;
-    fn DestroyWindow(hwnd: HWND) -> bool;
-    fn BeginPaint(hwnd: HWND, ps: *mut PAINTSTRUCT) -> HDC;
-    fn EndPaint(hwnd: HWND, ps: *const PAINTSTRUCT) -> bool;
-    fn InvalidateRect(hwnd: HWND, rect: *const RECT, erase: bool) -> bool;
-    fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> bool;
-    fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> i32;
-    fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, w: i32, h: i32, flags: u32) -> bool;
-    fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
-    fn SetWindowRgn(hwnd: HWND, rgn: *mut c_void, redraw: bool) -> i32;
-    fn CreateRoundRectRgn(l: i32, t: i32, r: i32, b: i32, w: i32, h: i32) -> *mut c_void;
-    fn GetSystemMetrics(index: i32) -> i32;
-    fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
-    fn LoadCursorW(instance: HINSTANCE, name: *const u16) -> *mut c_void;
-    fn SetWindowLongPtrW(hwnd: HWND, index: i32, value: isize) -> isize;
-    fn CallWindowProcW(prev: *const c_void, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT;
-    fn SendMessageW(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT;
-    fn SetFocus(hwnd: HWND) -> HWND;
-    fn GetCapture() -> HWND;
-    fn SetCapture(hwnd: HWND) -> HWND;
-    fn ReleaseCapture() -> bool;
-    fn GetAsyncKeyState(key: i32) -> i16;
-    fn GetCursorPos(p: *mut POINT) -> i32;
-    fn GetWindowTextW(hwnd: HWND, buf: *mut u16, max: i32) -> i32;
-    fn GetFocus() -> HWND;
-}
-
-#[link(name = "gdi32")]
-extern "system" {
-    fn CreateSolidBrush(color: COLORREF) -> HBRUSH;
-    fn CreatePen(style: i32, width: i32, color: COLORREF) -> *mut c_void;
-    fn SelectObject(dc: HDC, obj: *mut c_void) -> *mut c_void;
-    fn DeleteObject(obj: *mut c_void) -> bool;
-    fn DeleteDC(dc: HDC) -> bool;
-    fn CreateCompatibleDC(dc: HDC) -> HDC;
-    fn CreateCompatibleBitmap(dc: HDC, w: i32, h: i32) -> *mut c_void;
-    fn BitBlt(dst: HDC, x: i32, y: i32, w: i32, h: i32, src: HDC, sx: i32, sy: i32, rop: u32) -> bool;
-    fn RoundRect(dc: HDC, l: i32, t: i32, r: i32, b: i32, w: i32, h: i32) -> bool;
-    fn TextOutW(dc: HDC, x: i32, y: i32, s: *const u16, len: i32) -> bool;
-    fn GetTextExtentPoint32W(dc: HDC, s: *const u16, len: i32, size: *mut SIZE) -> bool;
-    fn SetBkMode(dc: HDC, mode: i32) -> i32;
-    fn SetBkColor(dc: HDC, color: COLORREF) -> COLORREF;
-    fn SetTextColor(dc: HDC, color: COLORREF) -> COLORREF;
-    fn CreateFontW(
-        height: i32,
-        width: i32,
-        esc: i32,
-        orient: i32,
-        weight: i32,
-        italic: u32,
-        underline: u32,
-        strike: u32,
-        charset: u32,
-        out_precision: u32,
-        clip: u32,
-        quality: u32,
-        pitch: u32,
-        face: *const u16,
-    ) -> HFONT;
+/// 在矩形里居中画一行字（调用前先选好字体）
+unsafe fn draw_centered(
+    hdc: HDC,
+    s: &str,
+    r: (i32, i32, i32, i32),
+    color: (u8, u8, u8),
+) -> SIZE {
+    let w = wide(s);
+    let mut sz = SIZE::default();
+    GetTextExtentPoint32W(hdc, w.as_ptr(), w.len() as i32 - 1, &mut sz);
+    SetTextColor(hdc, rgb(color));
+    TextOutW(
+        hdc,
+        (r.0 + r.2 - sz.cx) / 2,
+        (r.1 + r.3 - sz.cy) / 2,
+        w.as_ptr(),
+        w.len() as i32 - 1,
+    );
+    sz
 }
 
 /// 两个按钮的矩形：(加入列表, 取消)，从右往左排。
@@ -276,8 +222,13 @@ extern "system" {
 /// 加入列表——同一行摆两枚按钮反而让人在两件事之间做选择。
 fn btn_rects(ry: i32) -> [(i32, i32, i32, i32); 2] {
     let add = (W - PAD - 88, ry, W - PAD, ry + BTN_H);
-    let cancel = (add.0 - 12 - 48, ry, add.0 - 12, ry + BTN_H);
+    let cancel = (add.0 - 10 - 52, ry, add.0 - 10, ry + BTN_H);
     [add, cancel]
+}
+
+/// 标题行右上角的关闭按钮（热区 24×24）
+fn close_rect() -> (i32, i32, i32, i32) {
+    (W - PAD - CLOSE_SZ, TITLE_Y - 2, W - PAD, TITLE_Y - 2 + CLOSE_SZ)
 }
 
 /// 输入区整块容器的矩形（平台名 + 竖分隔线 + 输入框都在里面）
@@ -390,14 +341,18 @@ fn build_platform_url(i: usize, raw: &str) -> String {
     format!("{}{}", p.prefix, id)
 }
 
-/// 命中测试。返回：0 加入列表 / 1 取消 / 3 平台选择器 /
-/// 4+idx 面板里的第 idx 个平台（2 空着，为了和面板格子分开号段）。
+/// 命中测试。返回：0 加入列表 / 1 取消 / 2 关闭 × / 3 平台选择器 /
+/// 4+idx 面板里的第 idx 个平台。
 fn hit(x: i32, y: i32) -> Option<u8> {
     let pick_open = with_state(|i| i.pick_open).unwrap_or(false);
     for (i, (l, t, r, b)) in btn_rects(row_y(pick_open)).iter().enumerate() {
         if x >= *l && x < *r && y >= *t && y < *b {
             return Some(i as u8);
         }
+    }
+    let (xl, xt, xr, xb) = close_rect();
+    if x >= xl && x < xr && y >= xt && y < xb {
+        return Some(2);
     }
     let (l, t, r, b) = selector_rect();
     if x >= l && x < r && y >= t && y < b {
@@ -426,6 +381,8 @@ struct Inner {
     pressed: Option<u8>,
     picking: Option<Cmd>,
     msg: String,
+    /// 本地校验提示（「请补上抖音号」）：画在输入区下面那行，用户一改输入就清掉
+    local_msg: String,
     busy: bool,
     /// 上一次左键状态（判「点外面」的边沿）
     l_down: bool,
@@ -472,6 +429,20 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     if msg == WM_SETFOCUS || msg == WM_KILLFOCUS {
         if let Some(i) = STATE.with(|s| s.borrow().as_ref().map(|x| x.hwnd)) {
             let _ = InvalidateRect(i, null(), false);
+        }
+    }
+    // 用户一改输入就把校验提示清掉（打字、退格、粘贴、剪切都会走这些消息）
+    if msg == WM_CHAR || msg == WM_PASTE || msg == WM_CUT || msg == WM_CLEAR {
+        let had = with_state(|i| {
+            let had = !i.local_msg.is_empty();
+            i.local_msg.clear();
+            had
+        })
+        .unwrap_or(false);
+        if had {
+            if let Some(i) = STATE.with(|s| s.borrow().as_ref().map(|x| x.hwnd)) {
+                let _ = InvalidateRect(i, null(), false);
+            }
         }
     }
     let prev = PREV.with(|p| p.get());
@@ -523,6 +494,7 @@ unsafe fn apply_platform(idx: usize) {
     };
     with_state(|i| {
         i.platform = idx;
+        i.local_msg.clear();
         SendMessageW(i.field, WM_SETTEXT, 0, wide("").as_ptr() as LPARAM);
     });
     set_field_text(field, &text);
@@ -546,7 +518,8 @@ unsafe fn submit_from_field(play: bool) {
     let text = build_platform_url(platform, &raw);
     if text == prefix_for(platform) {
         with_state(|i| {
-            i.msg = format!("请补上{}", platform_at(platform).id_label);
+            i.msg.clear();
+            i.local_msg = format!("请补上{}", platform_at(platform).id_label);
         });
         if let Some(d) = with_state(|i| i.hwnd) {
             let _ = InvalidateRect(d, null(), false);
@@ -555,6 +528,7 @@ unsafe fn submit_from_field(play: bool) {
         return;
     }
     with_state(|i| {
+        i.local_msg.clear();
         i.picking = Some(if play {
             Cmd::Play(text)
         } else {
@@ -595,14 +569,20 @@ fn pick_rect() -> (i32, i32, i32, i32) {
     (l, t, l + PICK_W, t + h)
 }
 
-/// 第 idx 个平台格子的矩形
+/// 第 idx 个平台格子的矩形。
+///
+/// 三列按可用宽度整数均分（边界取整，余数摊到后两列），这样最右一列正好
+/// 贴住面板右侧内边距，不会出现左边 6px、右边 8px 的错位。
 fn pick_cell(idx: usize) -> (i32, i32, i32, i32) {
-    let (pl, pt, _, _) = pick_rect();
+    let (pl, pt, pr, _) = pick_rect();
+    let inner_l = pl + PICK_PAD;
+    let inner_w = (pr - pl) - PICK_PAD * 2;
     let c = idx as i32 % PICK_COLS;
     let r = idx as i32 / PICK_COLS;
-    let l = pl + PICK_PAD + c * PICK_CELL_W;
+    let l = inner_l + inner_w * c / PICK_COLS;
+    let rgt = inner_l + inner_w * (c + 1) / PICK_COLS;
     let t = pt + PICK_PAD + r * PICK_ROW_H;
-    (l, t, l + PICK_CELL_W, t + PICK_ROW_H)
+    (l, t, rgt, t + PICK_ROW_H)
 }
 
 /// 卡片坐标 → 平台下标（不在面板里返回 None）
@@ -611,7 +591,13 @@ fn pick_hit(x: i32, y: i32) -> Option<usize> {
     if x < pl || x >= pr || y < pt || y >= pb {
         return None;
     }
-    let c = (x - pl - PICK_PAD) / PICK_CELL_W;
+    let inner_l = pl + PICK_PAD;
+    let inner_r = pr - PICK_PAD;
+    if x < inner_l || x >= inner_r {
+        return None;
+    }
+    let inner_w = inner_r - inner_l;
+    let c = ((x - inner_l) * PICK_COLS) / inner_w;
     let r = (y - pt - PICK_PAD) / PICK_ROW_H;
     if c < 0 || c >= PICK_COLS || r < 0 {
         return None;
@@ -624,10 +610,11 @@ fn pick_hit(x: i32, y: i32) -> Option<usize> {
     }
 }
 
-/// 按钮行的 y：面板展开时整体下移，始终排在面板下面
+/// 按钮行的 y：面板展开时整体下移，始终排在面板下面（间距比面板顶部的
+/// `PICK_GAP` 略松一点）
 fn row_y(pick_open: bool) -> i32 {
     if pick_open {
-        pick_rect().3 + PICK_GAP
+        pick_rect().3 + PICK_BTN_GAP
     } else {
         ROW_Y
     }
@@ -740,31 +727,37 @@ unsafe fn paint(hwnd: HWND, hdc: HDC) {
     let old = SelectObject(mem, bmp);
 
     // 背景 + 1px 描边
-    let br = CreateSolidBrush(rgb(C_PANEL));
-    let old_b = SelectObject(mem, br);
-    let pen = CreatePen(0, 1, rgb(C_BORDER));
-    let old_p = SelectObject(mem, pen);
-    RoundRect(mem, 0, 0, w, h, ROUND, ROUND);
-    SelectObject(mem, old_p);
-    DeleteObject(pen);
-    SelectObject(mem, old_b);
-    DeleteObject(br);
+    round_box(mem, (0, 0, w, h), C_PANEL, C_BORDER, ROUND);
 
-    let (title_font, small_font, btn_font, field_font, msg, busy, hover, pressed, pick_open, pick_hover) =
-        match with_state(|i| {
-            (
-                i.title_font,
-                i.small_font,
-                i.btn_font,
-                i.field_font,
-                i.msg.clone(),
-                i.busy,
-                i.hover,
-                i.pressed,
-                i.pick_open,
-                i.pick_hover,
-            )
-        }) {
+    let (
+        title_font,
+        small_font,
+        btn_font,
+        field_font,
+        msg,
+        local_msg,
+        busy,
+        hover,
+        pressed,
+        pick_open,
+        pick_hover,
+        platform,
+    ) = match with_state(|i| {
+        (
+            i.title_font,
+            i.small_font,
+            i.btn_font,
+            i.field_font,
+            i.msg.clone(),
+            i.local_msg.clone(),
+            i.busy,
+            i.hover,
+            i.pressed,
+            i.pick_open,
+            i.pick_hover,
+            i.platform,
+        )
+    }) {
         Some(v) => v,
         None => {
             DeleteObject(bmp);
@@ -774,34 +767,45 @@ unsafe fn paint(hwnd: HWND, hdc: HDC) {
     };
 
     // 标题
-    let old_f = SelectObject(mem, title_font);
     SetBkMode(mem, TRANSPARENT);
-    SetTextColor(mem, rgb(C_TEXT));
-    let title = wide("添加直播");
-    TextOutW(mem, PAD, TITLE_Y, title.as_ptr(), title.len() as i32 - 1);
-    let mut tsize = SIZE::default();
-    GetTextExtentPoint32W(mem, title.as_ptr(), title.len() as i32 - 1, &mut tsize);
+    SelectObject(mem, title_font);
+    let tsize = draw_text(mem, "添加直播", PAD, TITLE_Y, C_TEXT);
 
-    // 标题右边：解析状态 / 失败原因。右对齐贴着右边距，字太多就截断加省略号，
-    // 免得半句话糊在标题后面。
+    // 右上角关闭 ×：平时只有灰色符号，悬停/按下给一块圆角底
+    let (xl, xt, xr, xb) = close_rect();
+    let xhot = hover == Some(2) || pressed == Some(2);
+    if xhot {
+        round_box(mem, (xl, xt, xr, xb), C_SURFACE_HI, C_SURFACE_HI, ROUND);
+    }
+    SelectObject(mem, field_font);
+    draw_centered(
+        mem,
+        "×",
+        (xl, xt - 1, xr, xb - 1),
+        if xhot { C_TEXT } else { C_MUTED },
+    );
+
+    // 标题右边：解析状态 / 失败原因（校验提示不放这里，见下面提示行）。
+    // 右对齐让到 × 左边，字太多就截断加省略号。
     let note = if busy {
         "正在解析…".to_string()
     } else {
         msg
     };
     if !note.is_empty() {
+        SelectObject(mem, small_font);
         let color = if busy { C_TEXT_DIM } else { C_DANGER };
-        SetTextColor(mem, rgb(color));
         let left = PAD + tsize.cx + 14;
-        let room = (W - PAD) - left;
+        let room = (xl - 8) - left;
         let text = fit_width(mem, small_font, &note, room);
         if !text.is_empty() {
             let n = wide(&text);
             let mut nsize = SIZE::default();
             GetTextExtentPoint32W(mem, n.as_ptr(), n.len() as i32 - 1, &mut nsize);
+            SetTextColor(mem, rgb(color));
             TextOutW(
                 mem,
-                W - PAD - nsize.cx,
+                xl - 8 - nsize.cx,
                 TITLE_Y + (tsize.cy - nsize.cy) / 2,
                 n.as_ptr(),
                 n.len() as i32 - 1,
@@ -813,29 +817,36 @@ unsafe fn paint(hwnd: HWND, hdc: HDC) {
     // 画底色和文字，这里只铺底板和描边）。输入框有焦点时描边转强调色。
     let (cl, ct, cr, cb) = box_rect();
     let focused = GetFocus() == with_state(|i| i.field).unwrap_or(null_mut());
-    let edge = if focused { C_ACCENT } else { C_BORDER };
-    let fbg = CreateSolidBrush(rgb(C_FIELD));
-    let old_b2 = SelectObject(mem, fbg);
-    let p2 = CreatePen(0, 1, rgb(edge));
-    let old_p2 = SelectObject(mem, p2);
-    RoundRect(mem, cl, ct, cr, cb, ROUND, ROUND);
-    SelectObject(mem, old_p2);
-    DeleteObject(p2);
-    SelectObject(mem, old_b2);
-    DeleteObject(fbg);
+    let edge = if focused { C_FOCUS } else { C_BORDER };
+    round_box(mem, (cl, ct, cr, cb), C_FIELD, edge, ROUND);
 
     // 平台名和输入框之间的竖分隔线，两端各留 9px，不顶到圆角
-    bar(mem, PAD + SEL_W, ct + 9, 1, FIELD_H - 18, C_BORDER);
+    bar(mem, PAD + SEL_W, ct + 9, 1, FIELD_H - 18, C_RAIL);
 
-    // 左边平台选择器：只有文字 + 下拉箭头，不再单独包一层边框
+    // 左边平台选择器：悬停/按下/面板展开时给一块内缩的圆角底，提示这块可点；
+    // 面板展开时箭头翻成 ▲ 并染强调色，一眼能看出「现在是展开状态」。
     let (sl, st, sr, sb) = selector_rect();
     let sel_hot = hover == Some(3) || pressed == Some(3);
-    let platform = with_state(|i| i.platform).unwrap_or(0);
-    let name = wide(platform_at(platform).name);
+    if pick_open || sel_hot {
+        let fill = if pick_open || pressed == Some(3) {
+            C_SURFACE_HI
+        } else {
+            C_SURFACE
+        };
+        round_box(mem, (sl + 2, st + 2, sr - 2, sb - 2), fill, fill, ROUND);
+    }
     SelectObject(mem, field_font);
-    SetTextColor(mem, rgb(if sel_hot { C_TEXT } else { C_TEXT_DIM }));
+    let name = wide(platform_at(platform).name);
     let mut size = SIZE::default();
     GetTextExtentPoint32W(mem, name.as_ptr(), name.len() as i32 - 1, &mut size);
+    SetTextColor(
+        mem,
+        rgb(if pick_open || sel_hot {
+            C_TEXT
+        } else {
+            C_TEXT_DIM
+        }),
+    );
     TextOutW(
         mem,
         sl + 12,
@@ -844,125 +855,102 @@ unsafe fn paint(hwnd: HWND, hdc: HDC) {
         name.len() as i32 - 1,
     );
 
-    // 下拉箭头：两条斜线，纯 GDI 画，避免字体里没有 ▾ 时出豆腐块
-    let cx = sr - 14;
-    let cy = (st + sb) / 2;
-    let arrow = if sel_hot { C_TEXT } else { C_TEXT_DIM };
-    for k in 0..6 {
-        bar(mem, cx - 5 + k, cy - 2 + k / 2, 2, 2, arrow);
-        bar(mem, cx + 3 - k, cy - 2 + k / 2, 2, 2, arrow);
-    }
+    // 下拉箭头用字体里的 ▲ / ▼（雅黑自带，抗锯齿比 bar 拼的阶梯三角干净）
+    SelectObject(mem, small_font);
+    let arrow = if pick_open { "▲" } else { "▼" };
+    let arrow_c = if pick_open {
+        C_ACCENT
+    } else if sel_hot {
+        C_TEXT
+    } else {
+        C_TEXT_DIM
+    };
+    let aw = wide(arrow);
+    let mut asize = SIZE::default();
+    GetTextExtentPoint32W(mem, aw.as_ptr(), aw.len() as i32 - 1, &mut asize);
+    SetTextColor(mem, rgb(arrow_c));
+    TextOutW(
+        mem,
+        sr - 16 - asize.cx / 2,
+        (st + sb - asize.cy) / 2,
+        aw.as_ptr(),
+        aw.len() as i32 - 1,
+    );
 
-    // 提示按平台走：链接前缀已经预填，用户只补主播 ID。
-    // EM_SETCUEBANNER 在深色 EDIT 上不显字，索性画在输入区正下方一行
+    // 提示行（收起时）：左边是平台说明，有校验提示时顶替成琥珀色；
+    // 右边补一句「回车直接播放」——这个隐藏操作之前完全没地方写。
     if !pick_open {
         SelectObject(mem, small_font);
-        SetTextColor(mem, rgb(C_TEXT_FAINT));
-        let hint = wide(&hint_for(platform));
-        TextOutW(mem, PAD + 1, HINT_Y, hint.as_ptr(), hint.len() as i32 - 1);
+        if !local_msg.is_empty() {
+            draw_text(mem, &local_msg, PAD, HINT_Y, C_WARN);
+        } else {
+            draw_text(mem, &hint_for(platform), PAD, HINT_Y, C_TEXT_DIM);
+        }
+        let tip = "回车直接播放";
+        let tw = wide(tip);
+        let mut tsz = SIZE::default();
+        GetTextExtentPoint32W(mem, tw.as_ptr(), tw.len() as i32 - 1, &mut tsz);
+        SetTextColor(mem, rgb(C_MUTED));
+        TextOutW(
+            mem,
+            W - PAD - tsz.cx,
+            HINT_Y,
+            tw.as_ptr(),
+            tw.len() as i32 - 1,
+        );
     }
 
-    // 面板：3 列铺在输入区下面。底下一块浅色圆角板，格子里放平台名，
-    // 当前平台用强调色，鼠标停的那格用实底。
+    // 面板：3 列铺在输入区下面。底下一块浅色圆角板，格子里放平台名；
+    // 当前平台用强调色淡底 + 细边（和模型窗口选中行同一套语义），
+    // 鼠标停的那格用亮一档的实底。
     if pick_open {
         let (pl, pt, pr, pb) = pick_rect();
-        let pbg = CreateSolidBrush(rgb(C_SURFACE));
-        let old_pb = SelectObject(mem, pbg);
-        let ppn = CreatePen(0, 1, rgb(C_SURFACE_HI));
-        let old_pp = SelectObject(mem, ppn);
-        RoundRect(mem, pl, pt, pr, pb, ROUND, ROUND);
-        SelectObject(mem, old_pp);
-        DeleteObject(ppn);
-        SelectObject(mem, old_pb);
-        DeleteObject(pbg);
+        round_box(mem, (pl, pt, pr, pb), C_SURFACE, C_SURFACE_HI, ROUND);
 
         SelectObject(mem, field_font);
         for (k, p) in PLATFORMS.iter().enumerate() {
             let (l, t, r, b) = pick_cell(k);
             let hot = pick_hover == Some(k);
-            if hot || platform == k {
-                let fill = if hot { C_SURFACE_HI } else { C_FIELD };
-                let hb = CreateSolidBrush(rgb(fill));
-                let ob = SelectObject(mem, hb);
-                let hp = CreatePen(0, 1, rgb(fill));
-                let op = SelectObject(mem, hp);
-                RoundRect(mem, l + 2, t + 1, r - 2, b - 1, ROUND, ROUND);
-                SelectObject(mem, op);
-                DeleteObject(hp);
-                SelectObject(mem, ob);
-                DeleteObject(hb);
+            let selected = platform == k;
+            let cell = (l + 2, t + 2, r - 2, b - 2);
+            if selected {
+                let fill = if hot { C_ROW_CUR_HI } else { C_ROW_CUR };
+                let border = if hot { (64, 112, 176) } else { C_SEL_BORDER };
+                round_box(mem, cell, fill, border, ROUND);
+            } else if hot {
+                round_box(mem, cell, C_SURFACE_HI, C_SURFACE_HI, ROUND);
             }
-            SetTextColor(mem, rgb(if platform == k { C_ACCENT } else { C_TEXT }));
-            let s = wide(p.name);
-            let mut sz = SIZE::default();
-            GetTextExtentPoint32W(mem, s.as_ptr(), s.len() as i32 - 1, &mut sz);
-            TextOutW(
-                mem,
-                (l + r - sz.cx) / 2,
-                (t + b - sz.cy) / 2,
-                s.as_ptr(),
-                s.len() as i32 - 1,
-            );
+            let color = if selected { C_ACCENT } else { C_TEXT };
+            draw_centered(mem, p.name, (l, t, r, b), color);
         }
     }
 
-    // 按钮：主按钮（加入列表）实底 + 取消纯文字，两枚右对齐
+    // 按钮：主按钮（加入列表）实底，悬停/按下加深并亮一圈强调色描边；
+    // 次按钮（取消）描边幽灵按钮，悬停提亮一档。
     let rects = btn_rects(row_y(pick_open));
     for (i, (l, t, r, b)) in rects.iter().enumerate() {
         let idx = i as u8;
         let hot = hover == Some(idx) || pressed == Some(idx);
         let is_add = i == 0;
-        let bg = if is_add {
+        let (fill, border, fg) = if is_add {
             if busy {
-                C_SURFACE
+                (C_SURFACE, C_BORDER, C_MUTED)
             } else if hot {
-                C_ACCENT_HI
+                (C_ACCENT_DEEP, C_ACCENT, C_WHITE)
             } else {
-                C_ACCENT
-            }
-        } else {
-            C_PANEL
-        };
-        let fg = if is_add {
-            if busy {
-                C_TEXT_FAINT
-            } else {
-                C_TEXT
+                (C_ACCENT, C_ACCENT, C_WHITE)
             }
         } else if hot {
-            C_TEXT
+            (C_SURFACE_HI, C_BORDER, C_TEXT)
         } else {
-            C_TEXT_DIM
+            (C_SURFACE, C_BORDER, C_TEXT_DIM)
         };
-
-        if is_add {
-            let fill = CreateSolidBrush(rgb(bg));
-            let ob = SelectObject(mem, fill);
-            let pn = CreatePen(0, 1, rgb(bg));
-            let op = SelectObject(mem, pn);
-            RoundRect(mem, *l, *t, *r, *b, ROUND, ROUND);
-            SelectObject(mem, op);
-            DeleteObject(pn);
-            SelectObject(mem, ob);
-            DeleteObject(fill);
-        }
-
+        round_box(mem, (*l, *t, *r, *b), fill, border, ROUND);
         let label = if is_add { "加入列表" } else { "取消" };
-        let f = wide(label);
         SelectObject(mem, btn_font);
-        SetTextColor(mem, rgb(fg));
-        let mut size = SIZE::default();
-        GetTextExtentPoint32W(mem, f.as_ptr(), f.len() as i32 - 1, &mut size);
-        TextOutW(
-            mem,
-            (l + r - size.cx) / 2,
-            (t + b - size.cy) / 2,
-            f.as_ptr(),
-            f.len() as i32 - 1,
-        );
+        draw_centered(mem, label, (*l, *t, *r, *b), fg);
     }
 
-    SelectObject(mem, old_f);
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
     SelectObject(mem, old);
     DeleteObject(bmp);
@@ -980,6 +968,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_MOUSEACTIVATE => MA_ACTIVATE,
+        WM_SETCURSOR => {
+            // 悬停在按钮 / 关闭 / 选择器 / 面板格子上时换手型光标
+            if (lp & 0xffff) as isize == HTCLIENT {
+                let hand = with_state(|i| i.hover.is_some() || i.pick_hover.is_some())
+                    .unwrap_or(false);
+                let name = if hand { IDC_HAND } else { IDC_ARROW };
+                let cur = LoadCursorW(null_mut(), name as *const u16);
+                if !cur.is_null() {
+                    SetCursor(cur);
+                }
+                return 1;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_MOUSEMOVE => {
             let x = (lp & 0xffff) as i16 as i32;
             let y = ((lp >> 16) & 0xffff) as i16 as i32;
@@ -1109,17 +1111,19 @@ impl LiveAdd {
             let class_name = wide("subplayer_live_add");
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                // 试过 CS_DROPSHADOW：WS_POPUP + SetWindowRgn 的圆角窗口拿不到系统投影，
+                // 层次感改由提亮描边（C_BORDER 对齐 model_win 卡片）来撑
                 style: 0,
                 lpfnWndProc: Some(wndproc),
-                cbClsExtra: 0,
-                cbWndExtra: 0,
-                hInstance: instance,
-                hIcon: null_mut(),
-                hCursor: LoadCursorW(null_mut(), IDC_ARROW as *const u16),
-                hbrBackground: null_mut(),
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: instance,
+                h_icon: null_mut(),
+                h_cursor: LoadCursorW(null_mut(), IDC_ARROW as *const u16),
+                hbr_background: null_mut(),
                 menu_name: null(),
                 class_name: class_name.as_ptr(),
-                hIconSm: null_mut(),
+                h_icon_sm: null_mut(),
             };
             RegisterClassExW(&wc);
             let title = wide("");
@@ -1164,7 +1168,7 @@ impl LiveAdd {
             }
             let face = wide("Microsoft YaHei UI");
             let f_title = CreateFontW(
-                -16,
+                -18,
                 0,
                 0,
                 0,
@@ -1196,7 +1200,7 @@ impl LiveAdd {
                 face.as_ptr(),
             );
             let f_btn = CreateFontW(
-                -13,
+                -12,
                 0,
                 0,
                 0,
@@ -1212,7 +1216,7 @@ impl LiveAdd {
                 face.as_ptr(),
             );
             let f_field = CreateFontW(
-                -14,
+                -15,
                 0,
                 0,
                 0,
@@ -1250,6 +1254,7 @@ impl LiveAdd {
                     pressed: None,
                     picking: None,
                     msg: String::new(),
+                    local_msg: String::new(),
                     busy: false,
                     l_down: false,
                     brush,
@@ -1317,6 +1322,7 @@ impl LiveAdd {
                 i.picking = None;
                 i.pick_hover = None;
                 i.msg.clear();
+                i.local_msg.clear();
                 i.busy = false;
                 // 基线对齐「此刻鼠标按没按着」：弹窗多半是被这次点击打开的，
                 // 若不留基线，这一下会被 away_click 当成「点了外面」而立刻关掉。

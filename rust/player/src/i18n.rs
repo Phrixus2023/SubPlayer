@@ -88,11 +88,7 @@ fn system_code() -> &'static str {
     unsafe {
         // kernel32!GetUserDefaultUILanguage：比读环境变量靠得住，
         // 中文系统上 LANG/LC_ALL 往往是空的。
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GetUserDefaultUILanguage() -> u16;
-        }
-        let id = GetUserDefaultUILanguage();
+        let id = crate::win32::GetUserDefaultUILanguage();
         let primary = (id & 0x03FF) as u32;
         return match primary {
             0x04 => "zh", // 中文（简繁都归到这里：只有简体一套译文）
@@ -277,6 +273,13 @@ const TABLE: &[(&str, [&str; 10])] = &[
     ("代码库", ["Libraries", "ライブラリ", "라이브러리", "Библиотеки", "Bibliothèques", "Bibliotheken", "Bibliotecas", "Bibliotecas", "Librerie", "کتابخانه ها"]),
     ("在线播放器", ["Players online", "オンラインのプレイヤー", "온라인 플레이어", "Плееров онлайн", "Lecteurs en ligne", "Spieler online", "Reproductores en línea", "Players on-line", "Lettori online", "پخش کنندههای آنلاین"]),
     ("未接入网络", ["local only", "ローカルのみ", "로컬만", "только локально", "local seul", "nur lokal", "solo local", "só local", "solo locale", "فقط محلی"]),
+    ("应用", ["App", "アプリ", "앱", "Приложение", "Application", "App", "App", "App", "App", "برنامه"]),
+    ("技术栈", ["Tech stack", "技術スタック", "기술 스택", "Технологии", "Technologies", "Technologie", "Tecnologías", "Tecnologia", "Tecnologia", "پشته فناوری"]),
+    ("服务", ["Services", "サービス", "서비스", "Сервисы", "Services", "Dienste", "Servicios", "Serviços", "Servizi", "سرویس‌ها"]),
+    ("构建时间", ["Build time", "ビルド日時", "빌드 시간", "Время сборки", "Compilation", "Build-Zeit", "Compilación", "Compilação", "Compilazione", "زمان ساخت"]),
+    ("本地字幕播放器 · 转录 · 翻译", ["Local subtitle player · transcription · translation", "ローカル字幕プレーヤー・文字起こし・翻訳", "로컬 자막 플레이어 · 전사 · 번역", "Локальный плеер субтитров · расшифровка · перевод", "Lecteur de sous-titres local · transcription · traduction", "Lokaler Untertitelplayer · Transkription · Übersetzung", "Reproductor de subtítulos local · transcripción · traducción", "Player de legendas local · transcrição · tradução", "Lettore di sottotitoli locale · trascrizione · traduzione", "پخش‌کننده زیرنویس محلی · رونویسی · ترجمه"]),
+    ("打开帮助文档", ["Open help", "ヘルプを開く", "도움말 열기", "Открыть справку", "Ouvrir l'aide", "Hilfe öffnen", "Abrir ayuda", "Abrir ajuda", "Apri guida", "باز کردن راهنما"]),
+    ("已复制", ["Copied", "コピーしました", "복사됨", "Скопировано", "Copié", "Kopiert", "Copiado", "Copiado", "Copiato", "کپی شد"]),
     // ---- 顶栏与字幕表的动态串（这些以前是写死的，切英文会漏 ----
     ("句", ["lines", "文", "줄", "строк", "lignes", "Zeilen", "líneas", "linhas", "righe", "خط"]),
     ("时间", ["Time", "時間", "시간", "Время", "Temps", "Zeit", "Tiempo", "Tempo", "Tempo", "زمان"]),

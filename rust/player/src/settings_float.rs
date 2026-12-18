@@ -16,92 +16,10 @@ use std::ptr::null;
 use std::ptr::null_mut;
 use std::rc::Rc;
 use crate::win_util::{RECT, contains, rect, wide, wide_cstr};
-use crate::win_util::HWND;
-
+use crate::win32::*;
 /// 内部圆角取主框架那一档的一半：Win11 给窗口的半径 8、内部一律 4。GDI 的 `RoundRect` /
 /// `CreateRoundRectRgn` 收的是椭圆宽高，所以这里是 4 * 2。
 const ROUND: i32 = 8;
-type HINSTANCE = *mut c_void;
-type HDC = *mut c_void;
-type HBRUSH = *mut c_void;
-type HFONT = *mut c_void;
-type HRGN = *mut c_void;
-type WPARAM = usize;
-type LPARAM = isize;
-type LRESULT = isize;
-#[repr(C)]
-#[derive(Default)]
-struct SIZE {
-    cx: i32,    cy: i32,
-}
-#[repr(C)]
-#[allow(non_snake_case)]
-// 照抄 Win32 官方字段名，改名反而和文档对不上
-struct WNDCLASSEXW {
-    cbSize: u32,    style: u32,    lpfnWndProc: Option<
-    unsafe
-    extern "system"
-    fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>,    cb_cls_extra: i32,    cb_wnd_extra: i32,    h_instance: HINSTANCE,    h_icon: HINSTANCE,    h_cursor: *mut c_void,    hbr_background: HBRUSH,    menu_name: *const u16,    class_name: *const u16,    h_icon_sm: HINSTANCE,
-}
-#[repr(C)]
-#[derive(Default)]
-struct TRACKMOUSEEVENT {
-    cb_size: u32,    flags: u32,    hwnd: HWND,    hover_time: u32,
-}
-#[repr(C)]
-#[derive(Default)]
-struct PAINTSTRUCT {
-    hdc: HDC,    erase: i32,    paint: RECT,    restore: i32,    inc_update: i32,
-    /// Windows 的 PAINTSTRUCT 是 72 字节：指针 8 + 4 + RECT 16 + 4 + 4 + 32
-    reserved: [u8; 32],
-}
-#[link(name = "user32")]
-extern "system" {
-    fn DefWindowProcW(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
-    fn RegisterClassExW(wc: *const WNDCLASSEXW) -> u16;
-    fn CreateWindowExW(        ex: u32,        class: *const u16,        name: *const u16,        style: u32,        x: i32,        y: i32,        w: i32,        h: i32,        parent: HWND,        menu: *mut c_void,        instance: HINSTANCE,        param: *const c_void,    ) -> HWND;
-    fn DestroyWindow(hwnd: HWND) -> bool;
-    fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
-    fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, w: i32, h: i32, flags: u32) -> bool;
-    fn SetLayeredWindowAttributes(hwnd: HWND, key: u32, alpha: u8, flags: u32) -> bool;
-    fn SetWindowRgn(hwnd: HWND, rgn: HRGN, redraw: bool) -> i32;
-    fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> bool;
-    fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> i32;
-    fn GetDC(hwnd: HWND) -> HDC;
-    fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
-    fn BeginPaint(hwnd: HWND, ps: *mut PAINTSTRUCT) -> HDC;
-    fn EndPaint(hwnd: HWND, ps: *const PAINTSTRUCT) -> bool;
-    fn InvalidateRect(hwnd: HWND, rect: *const RECT, erase: bool) -> bool;
-    fn UpdateWindow(hwnd: HWND) -> bool;
-    fn SetCapture(hwnd: HWND) -> HWND;
-    fn ReleaseCapture() -> bool;
-    fn TrackMouseEvent(tme: *mut TRACKMOUSEEVENT) -> bool;
-    fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
-    fn LoadCursorW(instance: HINSTANCE, name: *const u16) -> *mut c_void;
-    fn SetTimer(hwnd: HWND, id: usize, elapse: u32, func: *const c_void) -> usize;
-    fn KillTimer(hwnd: HWND, id: usize) -> bool;
-}
-#[link(name = "gdi32")]
-extern "system" {
-    fn CreateCompatibleDC(hdc: HDC) -> HDC;
-    fn CreateCompatibleBitmap(hdc: HDC, w: i32, h: i32) -> *mut c_void;
-    fn DeleteDC(hdc: HDC) -> bool;
-    fn DeleteObject(obj: *mut c_void) -> bool;
-    fn SelectObject(hdc: HDC, obj: *mut c_void) -> *mut c_void;
-    fn CreateSolidBrush(color: u32) -> HBRUSH;
-    fn CreatePen(style: i32, width: i32, color: u32) -> *mut c_void;
-    fn CreateFontW(        height: i32,        width: i32,        esc: i32,        orient: i32,        weight: i32,        italic: u32,        underline: u32,        strike: u32,        charset: u32,        out_precision: u32,        clip_precision: u32,        quality: u32,        pitch: u32,        face: *const u16,    ) -> HFONT;
-    fn SetBkMode(hdc: HDC, mode: i32) -> i32;
-    fn SetTextColor(hdc: HDC, color: u32) -> u32;
-    fn TextOutW(hdc: HDC, x: i32, y: i32, s: *const u16, len: i32) -> bool;
-    fn GetTextExtentPoint32W(hdc: HDC, s: *const u16, len: i32, size: *mut SIZE) -> bool;
-    fn FillRect(hdc: HDC, rect: *const RECT, brush: HBRUSH) -> i32;
-    fn RoundRect(hdc: HDC, l: i32, t: i32, r: i32, b: i32, ew: i32, eh: i32) -> bool;
-    fn Ellipse(hdc: HDC, l: i32, t: i32, r: i32, b: i32) -> bool;
-    fn BitBlt(hdc: HDC, x: i32, y: i32, w: i32, h: i32, src: HDC, sx: i32, sy: i32, rop: u32) -> bool;
-    fn CreateRoundRectRgn(l: i32, t: i32, r: i32, b: i32, ew: i32, eh: i32) -> HRGN;
-    fn GetStockObject(kind: i32) -> *mut c_void;
-}
 /// GDI 的 NULL_BRUSH：`Ellipse` 用它就只描边不填
 const NULL_BRUSH: i32 = 5;
 // ---- 窗口消息 / 样式 ----
@@ -117,6 +35,8 @@ const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_TIMER: u32 = 0x0113;
+const WM_SETCURSOR: u32 = 0x0020;
+const HTCLIENT: i32 = 1;
 const MA_NOACTIVATE: LRESULT = 3;
 const TME_LEAVE: u32 = 0x0000_0002;
 const SW_SHOWNA: i32 = 8;
@@ -126,10 +46,12 @@ const SRCCOPY: u32 = 0x00CC_0020;
 const TRANSPARENT: i32 = 1;
 const DEFAULT_CHARSET: u32 = 1;
 const IDC_ARROW: usize = 32512;
+const IDC_HAND: usize = 32649;
 // ---- 配色（与 theme.rs 对齐）----
 const C_PANEL: (u8, u8, u8) = (23, 26, 31);
 const C_SURFACE: (u8, u8, u8) = (33, 38, 48);
 const C_TEXT: (u8, u8, u8) = (230, 233, 239);
+const C_TEXT_DIM: (u8, u8, u8) = (152, 160, 174);
 const C_FAINT: (u8, u8, u8) = (110, 118, 130);
 const C_ACCENT: (u8, u8, u8) = (76, 154, 255);
 const C_ACCENT_DEEP: (u8, u8, u8) = (40, 92, 160);
@@ -144,8 +66,8 @@ const W_MENU: i32 = 140;
 const W_SUB_MENU: i32 = 190;
 /// 字幕样式页：四个滑杆 + 数值框，宽度动不得
 const W_SUB: i32 = 430;
-/// 关于页：
-const W_ABOUT: i32 = 240;
+/// 关于页：品牌头 + 三个分组 + 页脚
+const W_ABOUT: i32 = 330;
 /// 展开二级菜单时两块面板之间的缝
 const GAP: i32 = 6;
 // 菜单宽度缓存：(语言 code, 主菜单宽, 二级面板宽)。切语言才重算。
@@ -248,6 +170,12 @@ const HIT_SUB_VISIBLE: i32 = 247;
 const HIT_LANG_BASE: i32 = 250;
 /// 关于页里的「网络中转」开关行（实验项）
 const HIT_RELAY: i32 = 260;
+/// 关于页头部版本号胶囊（点了复制版本号）
+const HIT_ABOUT_VERSION: i32 = 261;
+/// 关于页底部「打开帮助文档」
+const HIT_ABOUT_HELP: i32 = 262;
+/// 关于页可复制行（270..279，按绘制顺序编号）
+const HIT_ABOUT_COPY_BASE: i32 = 270;
 // 250..260 语言清单（0 = 跟随系统，1.. 各语言）
 /// 菜单页的行：文字 + 命令编号。
 //
@@ -278,6 +206,16 @@ pub enum Cmd {
     SetLang(String),
     /// 打开本地帮助文档（HTML，用系统浏览器）
     OpenHelp,
+    /// 复制一段文字到系统剪贴板（关于页的版本号 / 邮箱 / QQ 群）
+    Copy(String),
+}
+/// 关于页的一行：分组（0 应用 / 1 技术栈 / 2 服务）+ 标签 + 值 + 是否可点复制
+#[derive(Clone, PartialEq, Debug)]
+pub struct AboutRow {
+    pub group: u8,
+    pub label: String,
+    pub value: String,
+    pub copy: bool,
 }
 /// 主线程每帧推过来的「菜单该显示什么」。只比较数据，不在浮窗里碰业务状态。
 #[derive(Clone, PartialEq)]
@@ -309,19 +247,29 @@ pub struct View {
     pub relay_on: bool,
     /// 中转状态一句话：空 = 没开，否则「中转 · N」/「仅局域网」
     pub relay_status: String,
-    /// 关于页的信息行（标签, 值）
-    pub about: Vec<(String, String)>,
+    /// 关于页的信息行（分组 + 标签 + 值 + 是否可复制）
+    pub about: Vec<AboutRow>,
+    /// 版本号（`CARGO_PKG_VERSION`），关于页头部胶囊用
+    pub version: String,
 }
 impl Default
 for View {
     fn default() -> Self {
         Self {
-            open: false,            page: 0,            has_table: false,            edit_mode: 2,            sub_display: 0,            sub_visible: true,            style: [36.0, 30.0, 18.0, 30.0],            always_on_top: false,            ui_lang: "zh".into(),            lang_pref: "auto".into(),            sub_side: 1,            relay_on: false,            relay_status: String::new(),            about: Vec::new(),
+            open: false,            page: 0,            has_table: false,            edit_mode: 2,            sub_display: 0,            sub_visible: true,            style: [36.0, 30.0, 18.0, 30.0],            always_on_top: false,            ui_lang: "zh".into(),            lang_pref: "auto".into(),            sub_side: 1,            relay_on: false,            relay_status: String::new(),            about: Vec::new(),            version: String::new(),
         }
     }
 }
+/// 关于页头部的预乘好图标的位图（BGRA，已和面板底色合成）
+struct LogoBmp {
+    w: i32,
+    h: i32,
+    bgra: Vec<u8>,
+}
 struct Inner {
     view: View,    hover: Option<i32>,    pressed: Option<i32>,    dragging: Option<usize>,    hits: Vec<(i32, RECT)>,    tracks: [RECT; 4],    cmds: Vec<Cmd>,    origin: (i32, i32),
+    /// 本帧可点击复制的命中 id → 要复制的文字（draw 时重建）
+    copies: Vec<(i32, String)>,
     /// 鼠标停在「字幕 / 界面语言」上等着展开二级菜单：存的是目标页码
     /// （2 = 字幕，3 = 语言），None 表示没有挂定时器
     hover_arm: Option<u8>,
@@ -337,6 +285,10 @@ struct Inner {
     /// 至少画过一帧吗（hits 表要等第一次 WM_PAINT 才有内容，
     /// 在那之前点上来会「点了没反应」）
     drawn: bool,    f_main: HFONT,    f_small: HFONT,
+    /// 关于页的大标题（SubPlayer）与正文值
+    f_title: HFONT,    f_body: HFONT,
+    /// 关于页品牌图标（预解码缩放一次，绘制时直接贴）
+    logo: Option<LogoBmp>,
 }
 thread_local! {
     static STATE: RefCell<Option<Rc<RefCell<Inner>>>> = RefCell::new(None);
@@ -369,12 +321,26 @@ fn style_page_h(has_table: bool) -> i32 {
         PAD + 26 + 8 + 28 + 6 + 16 + PAD
     }
 }
+/// 关于页布局常量：行高 / 分组标题高 / 网络中转开关行高
+const ABOUT_ROW_H: i32 = 26;
+const ABOUT_HEAD_H: i32 = 16;
+const ABOUT_RELAY_H: i32 = 28;
+/// 关于页分组标题（下标 = AboutRow.group）
+const ABOUT_GROUPS: [&str; 3] = ["应用", "技术栈", "服务"];
+/// 各分组固定行数：应用 5 行（版本/构建时间/作者/电子邮件/QQ群），
+/// 技术栈 6 行，服务 1 行（在线播放器；网络中转开关行单独画）
+const ABOUT_ROWS_APP: i32 = 5;
+const ABOUT_ROWS_STACK: i32 = 6;
 fn about_page_h() -> i32 {
-    // 关于：标题 + 信息行（按上限预留，固定高度，窗口不随行数变）
-    PAD + 26 + 8 + ABOUT_ROWS_MAX * 24 + PAD
+    // 关于页：顶栏 + 品牌头 + 三个分组 + 页脚，高度按内容精确算，
+    // 不预留空行（窗口尺寸恒定，翻页不抖）
+    let mut h = PAD + (24 + 8) + (40 + 8);
+    h += ABOUT_HEAD_H + ABOUT_ROWS_APP * ABOUT_ROW_H;
+    h += 12 + ABOUT_HEAD_H + ABOUT_ROWS_STACK * ABOUT_ROW_H;
+    h += 12 + ABOUT_HEAD_H + ABOUT_ROW_H + ABOUT_RELAY_H;
+    h += 8 + 24 + 4 + 14 + PAD;
+    h
 }
-/// 关于页最多预留几行（窗口高度恒定，不跟着行数抖）
-const ABOUT_ROWS_MAX: i32 = 14;
 
 /// 浮窗的布局：窗口尺寸全程固定，页面的卡片只是窗口里的一块矩形。
 ///
@@ -613,6 +579,7 @@ fn draw(hwnd: HWND, screen: HDC, inner: &mut Inner) {
     }
     inner.drawn = true;
     inner.hits.clear();
+    inner.copies.clear();
     inner.tracks = [RECT::default(); 4];
     let lay = layout(&inner.view);
     let card = rect(lay.card.0, lay.card.1, lay.card.2, lay.card.3);
@@ -869,34 +836,278 @@ fn draw_language(hdc: HDC, inner: &mut Inner, card: RECT) {
 }
 fn draw_about(hdc: HDC, inner: &mut Inner, card: RECT) {
     let l = card.left + PAD;
+    let r = card.right - PAD;
     let mut y = card.top + PAD;
+
+    // 顶栏：返回 + 页标题
     back_button(hdc, inner, l, y);
-    text(hdc, inner.f_main, "SubPlayer", l + 34, y + 2, C_TEXT, None);
-    y += 26 + 8;
+    text(
+        hdc,
+        inner.f_main,
+        crate::i18n::tr("关于 SubPlayer"),
+        l + 34,
+        y + 2,
+        C_TEXT,
+        None,
+    );
+    y += 24 + 8;
+
+    // 品牌头：图标 + 名称 + 版本胶囊 + 定位语
+    let logo_size = 40;
+    draw_logo(hdc, inner, l, y, logo_size);
+    let bx = l + logo_size + 12;
+    let name_w = text(hdc, inner.f_title, "SubPlayer", bx, y + 1, C_TEXT, None);
+    let version = inner.view.version.clone();
+    if !version.is_empty() {
+        let vt = format!("v{version}");
+        let pill = rect(bx + name_w + 8, y + 3, text_w(hdc, inner.f_small, &vt) + 14, 18);
+        let hot = matches!(inner.hover, Some(h) if h == HIT_ABOUT_VERSION);
+        round_fill(hdc, pill, if hot { C_ACCENT } else { C_ACCENT_DEEP }, ROUND);
+        text(hdc, inner.f_small, &vt, pill.left + 7, pill.top + 3, C_WHITE, None);
+        inner.hits.push((HIT_ABOUT_VERSION, pill));
+        inner.copies.push((HIT_ABOUT_VERSION, version.clone()));
+    }
+    let tag = clip(
+        hdc,
+        inner.f_small,
+        crate::i18n::tr("本地字幕播放器 · 转录 · 翻译"),
+        (r - 8 - bx).max(0),
+    );
+    text(hdc, inner.f_small, &tag, bx, y + 26, C_FAINT, None);
+    y += logo_size + 8;
+
     let rows = inner.view.about.clone();
-    for (label, value) in rows {
-        text(hdc, inner.f_small, &label, l, y + 3, C_FAINT, None);
-        text(hdc, inner.f_small, &value, l + 58, y + 3, C_TEXT, None);
-        y += 24;
+    let inner_w = r - l;
+    // 标签列宽按当前语言最长的标签现量（封顶 42%，长译文别把值挤没）
+    let mut label_w = text_w(hdc, inner.f_small, crate::i18n::tr("网络中转"));
+    for row in &rows {
+        label_w = label_w.max(text_w(hdc, inner.f_small, &row.label));
     }
-    // 「网络中转」开关（实验项，2026-12-08 从主菜单挪进来）：
-    // 现在没有公网落点，只在本网段有实际作用，所以别占一级菜单的位置。
-    let r = rect(l, y, card.right - l - PAD, 22);
-    if matches!(inner.hover, Some(h) if h == HIT_RELAY) {
-        round_fill(hdc, r, C_SURFACE, ROUND);
+    let label_w = label_w.min(inner_w * 42 / 100);
+    let tx = l + 8;
+    let value_x = tx + label_w + 10;
+    let value_room = (r - 8 - value_x).max(0);
+
+    let mut copy_idx = 0i32;
+    for (g, title) in ABOUT_GROUPS.iter().enumerate() {
+        if g > 0 {
+            y += 4;
+            fill(hdc, rect(l, y, inner_w, 1), C_RAIL);
+            y += 1 + 7;
+        }
+        text(
+            hdc,
+            inner.f_small,
+            crate::i18n::tr(title),
+            tx,
+            y + 1,
+            C_TEXT_DIM,
+            None,
+        );
+        y += ABOUT_HEAD_H;
+        for row in rows.iter().filter(|r| r.group as usize == g) {
+            draw_about_row(hdc, inner, l, r, row, y, tx, value_x, value_room, &mut copy_idx);
+            y += ABOUT_ROW_H;
+        }
+        if g == 2 {
+            // 「网络中转」开关（实验项，2026-12-08 从主菜单挪进来）：
+            // 现在没有公网落点，只在本网段有实际作用，所以别占一级菜单的位置。
+            draw_relay_row(hdc, inner, l, r, y);
+            y += ABOUT_RELAY_H;
+        }
     }
+
+    // 页脚：帮助入口 + 版权小字
+    y += 8;
+    let help_label = crate::i18n::tr("打开帮助文档");
+    let help = rect(l, y, inner_w, 24);
+    let hot = matches!(inner.hover, Some(h) if h == HIT_ABOUT_HELP);
+    round_fill(hdc, help, if hot { C_SURFACE } else { C_RAIL }, ROUND);
+    text(
+        hdc,
+        inner.f_small,
+        help_label,
+        help.left + 10,
+        help.top + 6,
+        if hot { C_WHITE } else { C_TEXT },
+        None,
+    );
+    text(hdc, inner.f_small, "↗", 0, help.top + 5, C_FAINT, Some(help.right - 10));
+    inner.hits.push((HIT_ABOUT_HELP, help));
+    y += 24 + 4;
+    let copy = "© 2026 Phrixus · SubPlayer";
+    let cw = text_w(hdc, inner.f_small, copy);
+    text(hdc, inner.f_small, copy, l + ((inner_w - cw) / 2).max(0), y, C_FAINT, None);
+    let _ = y;
+}
+
+/// 关于页一行：标签（次要色）+ 值（正文色，超长省略）；可复制行整行 hover
+/// 高亮、值变强调色，点击由 `emit` 转成 `Cmd::Copy`。
+#[allow(clippy::too_many_arguments)]
+fn draw_about_row(
+    hdc: HDC,
+    inner: &mut Inner,
+    l: i32,
+    r: i32,
+    row: &AboutRow,
+    y: i32,
+    tx: i32,
+    value_x: i32,
+    value_room: i32,
+    copy_idx: &mut i32,
+) {
+    let row_rect = rect(l, y, r - l, ABOUT_ROW_H);
+    let id = HIT_ABOUT_COPY_BASE + *copy_idx;
+    let hot = row.copy && matches!(inner.hover, Some(h) if h == id);
+    if row.copy {
+        *copy_idx += 1;
+    }
+    if hot {
+        round_fill(hdc, row_rect, C_SURFACE, ROUND);
+    }
+    text(hdc, inner.f_small, &row.label, tx, y + 7, C_TEXT_DIM, None);
+    let shown = clip(hdc, inner.f_body, &row.value, value_room);
+    text(
+        hdc,
+        inner.f_body,
+        &shown,
+        value_x,
+        y + 6,
+        if hot { C_ACCENT } else { C_TEXT },
+        None,
+    );
+    if row.copy {
+        inner.hits.push((id, row_rect));
+        inner.copies.push((id, row.value.clone()));
+    }
+}
+
+/// 关于页「网络中转」行：标签 + 实验小标 + 状态文字 + 胶囊开关。
+fn draw_relay_row(hdc: HDC, inner: &mut Inner, l: i32, r: i32, y: i32) {
+    let row = rect(l, y, r - l, ABOUT_RELAY_H);
+    let hot = matches!(inner.hover, Some(h) if h == HIT_RELAY);
+    if hot {
+        round_fill(hdc, row, C_SURFACE, ROUND);
+    }
+    let tx = l + 8;
+    let label = crate::i18n::tr("网络中转");
+    text(hdc, inner.f_small, label, tx, y + 8, C_TEXT_DIM, None);
+    // 「实验」小标签紧跟在标签后面
+    let exp = crate::i18n::tr("实验");
+    let lw = text_w(hdc, inner.f_small, label);
+    let eb = rect(tx + lw + 8, y + 7, text_w(hdc, inner.f_small, exp) + 10, 16);
+    round_fill(hdc, eb, C_RAIL, ROUND);
+    text(hdc, inner.f_small, exp, eb.left + 5, eb.top + 2, C_FAINT, None);
     let on = inner.view.relay_on;
-    let value = if !on {
+    let status = if !on {
         crate::i18n::tr("关").to_string()
     } else if inner.view.relay_status.is_empty() {
         crate::i18n::tr("中转中").to_string()
     } else {
         crate::i18n::tr_string(&inner.view.relay_status)
     };
-    text(hdc, inner.f_small, crate::i18n::tr("网络中转"), l, y + 3, C_FAINT, None);
-    text(hdc, inner.f_small, &value, l + 58, y + 3, if on { C_ACCENT } else { C_TEXT }, None);
-    text(hdc, inner.f_small, crate::i18n::tr("实验"), 0, y + 3, C_FAINT, Some(card.right - PAD));
-    inner.hits.push((HIT_RELAY, r));
+    let sw = rect(r - 8 - 36, y + (ABOUT_RELAY_H - 18) / 2, 36, 18);
+    let room = (sw.left - 8) - (eb.right + 6);
+    let shown = clip(hdc, inner.f_small, &status, room);
+    text(
+        hdc,
+        inner.f_small,
+        &shown,
+        0,
+        y + 8,
+        if on { C_ACCENT } else { C_FAINT },
+        Some(sw.left - 8),
+    );
+    // 36×18 小胶囊：开＝强调色底 + 右侧白点，关＝暗轨 + 左侧灰点
+    round_fill(hdc, sw, if on { C_ACCENT } else { C_RAIL }, ROUND);
+    let knob_x = if on { sw.right - 9 } else { sw.left + 9 };
+    circle(hdc, knob_x, sw.top + 9, 6, if on { C_WHITE } else { C_FAINT }, true);
+    inner.hits.push((HIT_RELAY, row));
+}
+
+/// 把预解码好的品牌图标贴到 (x, y)，尺寸 size×size。
+fn draw_logo(hdc: HDC, inner: &Inner, x: i32, y: i32, size: i32) {
+    let Some(logo) = inner.logo.as_ref() else {
+        return;
+    };
+    let bmi = BITMAPINFOHEADER {
+        bi_size: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        bi_width: logo.w,
+        bi_height: -logo.h, // 负数 = 自上而下，省得倒着贴
+        bi_planes: 1,
+        bi_bit_count: 32,
+        bi_compression: 0, // BI_RGB
+        bi_size_image: 0,
+        bi_x_pels_per_meter: 0,
+        bi_y_pels_per_meter: 0,
+        bi_clr_used: 0,
+        bi_clr_important: 0,
+    };
+    unsafe {
+        StretchDIBits(
+            hdc,
+            x,
+            y,
+            size,
+            size,
+            0,
+            0,
+            logo.w,
+            logo.h,
+            logo.bgra.as_ptr() as *const c_void,
+            &bmi,
+            0, // DIB_RGB_COLORS
+            SRCCOPY,
+        );
+    }
+}
+
+/// 启动时解一次内置图标，盒式缩到 size×size，并和面板底色做 alpha 合成
+/// （GDI 的 StretchDIBits 不做透明混合，透明角落不合成会是一块黑/脏边）。
+fn build_logo(size: usize) -> Option<LogoBmp> {
+    let (sw, sh, rgba) = crate::logo::decode_rgba(crate::logo::ICON)?;
+    if sw == 0 || sh == 0 || size == 0 {
+        return None;
+    }
+    let (br, bg, bb) = (C_PANEL.0 as f32, C_PANEL.1 as f32, C_PANEL.2 as f32);
+    let mut bgra = vec![0u8; size * size * 4];
+    for dy in 0..size {
+        let sy0 = dy * sh / size;
+        let sy1 = ((dy + 1) * sh / size).max(sy0 + 1).min(sh);
+        for dx in 0..size {
+            let sx0 = dx * sw / size;
+            let sx1 = ((dx + 1) * sw / size).max(sx0 + 1).min(sw);
+            let (mut sr, mut sg, mut sb, mut sa, mut n) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let i = (sy * sw + sx) * 4;
+                    let a = rgba[i + 3] as f32 / 255.0;
+                    sr += rgba[i] as f32 * a;
+                    sg += rgba[i + 1] as f32 * a;
+                    sb += rgba[i + 2] as f32 * a;
+                    sa += a;
+                    n += 1.0;
+                }
+            }
+            if n <= 0.0 {
+                continue;
+            }
+            let a = sa / n;
+            let out_r = sr / n + br * (1.0 - a);
+            let out_g = sg / n + bg * (1.0 - a);
+            let out_b = sb / n + bb * (1.0 - a);
+            let o = (dy * size + dx) * 4;
+            bgra[o] = out_b.round().clamp(0.0, 255.0) as u8;
+            bgra[o + 1] = out_g.round().clamp(0.0, 255.0) as u8;
+            bgra[o + 2] = out_r.round().clamp(0.0, 255.0) as u8;
+            bgra[o + 3] = 255;
+        }
+    }
+    Some(LogoBmp {
+        w: size as i32,
+        h: size as i32,
+        bgra,
+    })
 }
 fn back_button(hdc: HDC, inner: &mut Inner, l: i32, y: i32) {
     let back = rect(l, y, 26, 22);
@@ -1033,6 +1244,8 @@ fn on_mouse_move(hwnd: HWND, inner: &mut Inner, x: i32, y: i32) -> bool {
         }
         repaint = true;
         inner.hover = hit;
+        // 可点项上换手型光标（WM_SETCURSOR 在移动前就到了，这里补一次）
+        set_hand(hit.is_some());
     }
     if !inner.tracking_leave {
         inner.tracking_leave = true;
@@ -1111,6 +1324,21 @@ fn emit(inner: &mut Inner, id: i32) {
         }
         else { 0
         }))
+    }
+    else
+    if id == HIT_ABOUT_VERSION
+        || id == HIT_ABOUT_HELP
+        || (HIT_ABOUT_COPY_BASE..HIT_ABOUT_COPY_BASE + 16).contains(&id)
+    {
+        if id == HIT_ABOUT_HELP {
+            Some(Cmd::OpenHelp)
+        } else {
+            inner
+                .copies
+                .iter()
+                .find(|(i, _)| *i == id)
+                .map(|(_, text)| Cmd::Copy(text.clone()))
+        }
     }
     else
     if id == HIT_RELAY {
@@ -1201,6 +1429,18 @@ fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             with_inner(|i| on_mouse_leave(hwnd, i));
             return 0;
         }
+        WM_SETCURSOR => {
+            // 鼠标停在可点项（行 / 按钮 / 滑杆）上给手型，其它位置箭头
+            let in_client = (lp & 0xffff) as i32 == HTCLIENT;
+            let on_hit = STATE.with(|s| {
+                s.borrow()
+                    .as_ref()
+                    .map(|rc| rc.borrow().hover.is_some())
+                    .unwrap_or(false)
+            });
+            set_hand(in_client && on_hit);
+            return 1;
+        }
         WM_TIMER => {
             if wp == 1 {
                 unsafe {
@@ -1250,17 +1490,30 @@ thread_local! {
         RefCell::new(Vec::new())
     };
 }
-fn make_font(height: i32) -> HFONT {
+fn set_hand(on: bool) {
     unsafe {
-        let main = make_font_face(height, "Microsoft YaHei UI");
-        let twin = make_font_face(height, "Tahoma");
+        let id = if on { IDC_HAND } else { IDC_ARROW };
+        SetCursor(LoadCursorW(null_mut(), id as *const u16));
+    }
+}
+fn make_font(height: i32) -> HFONT {
+    make_font_w(height, 400)
+}
+/// 指定字重建字体（标题用粗体，正文 / 标签用常规）
+fn make_font_w(height: i32, weight: i32) -> HFONT {
+    unsafe {
+        let main = make_font_face_w(height, "Microsoft YaHei UI", weight);
+        let twin = make_font_face_w(height, "Tahoma", weight);
         ARA_TWIN.with(|t| t.borrow_mut().push((main as isize, twin)));
         main
     }
 }
 unsafe fn make_font_face(height: i32, face_name: &str) -> HFONT {
+    make_font_face_w(height, face_name, 400)
+}
+unsafe fn make_font_face_w(height: i32, face_name: &str, weight: i32) -> HFONT {
     let face: Vec<u16> = face_name.encode_utf16().chain(std::iter::once(0)).collect();
-    CreateFontW(        height,        0,        0,        0,        400,        0,        0,        0,        DEFAULT_CHARSET,        0,        0,        0,        0,        face.as_ptr(),    )
+    CreateFontW(        height,        0,        0,        0,        weight,        0,        0,        0,        DEFAULT_CHARSET,        0,        0,        0,        0,        face.as_ptr(),    )
 }
 pub struct FloatSettings {
     hwnd: HWND,
@@ -1281,7 +1534,7 @@ impl FloatSettings {
             if hwnd.is_null() {
                 return None;
             }
-            let inner = Rc::new(RefCell::new(Inner {                view: View::default(),                hover: None,                pressed: None,                dragging: None,                hits: Vec::new(),                tracks: [RECT::default(); 4],                cmds: Vec::new(),                origin: (0, 0),                hover_arm: None,                hover_opened: false,                painted_size: (0, 0),                painted_card: (0, 0, 0, 0),                tracking_leave: false,                shown: false,                drawn: false,                f_main: make_font(-14),                f_small: make_font(-11),
+            let inner = Rc::new(RefCell::new(Inner {                view: View::default(),                hover: None,                pressed: None,                dragging: None,                hits: Vec::new(),                tracks: [RECT::default(); 4],                cmds: Vec::new(),                origin: (0, 0),                copies: Vec::new(),                hover_arm: None,                hover_opened: false,                painted_size: (0, 0),                painted_card: (0, 0, 0, 0),                tracking_leave: false,                shown: false,                drawn: false,                f_main: make_font(-14),                f_small: make_font(-11),                f_title: make_font_w(-18, 700),                f_body: make_font(-13),                logo: build_logo(40),
             }));
             STATE.with(|s| {                *s.borrow_mut() = Some(inner.clone());
             });

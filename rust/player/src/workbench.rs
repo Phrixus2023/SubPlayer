@@ -162,33 +162,28 @@ impl Workbench {
     }
 
     /// 字幕地址。`mode` 让后端只排一种语言（双语 / 原文 / 译文）
+    ///
+    /// 注意：`http` 客户端只收 origin-form 路径（`/api/...`），主机和端口已经由
+    /// `Endpoint` 带上了；这里拼成 `http://host:port/api/...` 会被后端当成
+    /// 路径 `http%3A//...` 回 404，状态和字幕就都不会刷新。
     fn subtitle_url(&self) -> String {
         format!(
-            "http://{}:{}/api/jobs/{}/subtitles.ass?mode={}",
-            self.endpoint.host, self.endpoint.port, self.job_id, self.mode
+            "/api/jobs/{}/subtitles.ass?mode={}",
+            self.job_id, self.mode
         )
     }
 
     fn state_url(&self) -> String {
-        format!(
-            "http://{}:{}/api/jobs/{}/state",
-            self.endpoint.host, self.endpoint.port, self.job_id
-        )
+        format!("/api/jobs/{}/state", self.job_id)
     }
 
     fn playback_url(&self) -> String {
-        format!(
-            "http://{}:{}/api/jobs/{}/playback",
-            self.endpoint.host, self.endpoint.port, self.job_id
-        )
+        format!("/api/jobs/{}/playback", self.job_id)
     }
 
     /// 音频峰值的地址（后端第一次算完会缓存到任务目录）
     fn waveform_url(&self) -> String {
-        format!(
-            "http://{}:{}/api/jobs/{}/waveform",
-            self.endpoint.host, self.endpoint.port, self.job_id
-        )
+        format!("/api/jobs/{}/waveform", self.job_id)
     }
 
     /// 偏移等一次性修改后，允许下一轮立即拉取新 ASS，而不是等满 2 秒。
@@ -482,6 +477,22 @@ mod tests {
             .subtitle_url()
             .ends_with("/api/jobs/job7/subtitles.ass?mode=bilingual"));
         assert!(wb.playback_url().ends_with("/api/jobs/job7/playback"));
+    }
+
+    #[test]
+    fn api_paths_are_origin_form() {
+        // http 客户端只收 `/api/...` 路径；带 `http://` 会被后端编码成
+        // `http%3A//...` 并 404，轮询就会永远拿不到状态和字幕。
+        let wb = Workbench::new(Endpoint::default(), "job7");
+        for url in [
+            wb.subtitle_url(),
+            wb.state_url(),
+            wb.playback_url(),
+            wb.waveform_url(),
+        ] {
+            assert!(url.starts_with("/api/"), "不是 origin-form：{url}");
+            assert!(!url.contains("://"), "混进了绝对地址：{url}");
+        }
     }
 
     #[test]

@@ -57,14 +57,14 @@ fn decode_gb(bytes: &[u8]) -> String {
     // GB18030 覆盖 GBK 全集；个别系统没装 54936 就退到 936。
     for cp in [54936u32, 936] {
         let n = unsafe {
-            MultiByteToWideChar(cp, 0, bytes.as_ptr(), bytes.len() as i32, std::ptr::null_mut(), 0)
+            crate::win32::MultiByteToWideChar(cp, 0, bytes.as_ptr(), bytes.len() as i32, std::ptr::null_mut(), 0)
         };
         if n <= 0 {
             continue;
         }
         let mut buf = vec![0u16; n as usize];
         let got = unsafe {
-            MultiByteToWideChar(cp, 0, bytes.as_ptr(), bytes.len() as i32, buf.as_mut_ptr(), n)
+            crate::win32::MultiByteToWideChar(cp, 0, bytes.as_ptr(), bytes.len() as i32, buf.as_mut_ptr(), n)
         };
         if got > 0 {
             buf.truncate(got as usize);
@@ -72,19 +72,6 @@ fn decode_gb(bytes: &[u8]) -> String {
         }
     }
     String::from_utf8_lossy(bytes).to_string()
-}
-
-#[cfg(windows)]
-#[link(name = "kernel32")]
-extern "system" {
-    fn MultiByteToWideChar(
-        code_page: u32,
-        flags: u32,
-        bytes: *const u8,
-        byte_count: i32,
-        wide: *mut u16,
-        wide_count: i32,
-    ) -> i32;
 }
 
 #[cfg(not(windows))]

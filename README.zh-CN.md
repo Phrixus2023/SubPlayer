@@ -1,4 +1,4 @@
-# SubPlayer
+﻿# SubPlayer
 
 **本地离线语音转录 · 字幕翻译 · 播放工作台**
 
@@ -8,7 +8,7 @@
 
 Windows 10/11 · Rust + egui + libmpv 做界面 · Python 后端只监听 `127.0.0.1` · llama.cpp 本地推理
 
-**下载：**[SubPlayer 最新安装包](https://github.com/Phrixus2023/SubPlayer/releases/latest)（Windows，270 MB；自带 Python 运行时、ffmpeg、OCR 权重与音乐引擎，模型在应用内下载）
+**下载：**[SubPlayer 最新安装包](https://github.com/Phrixus2023/SubPlayer/releases/latest)（Windows，约 295 MB；自带 Python 运行时、ffmpeg、OCR 权重与音乐引擎，模型在应用内下载）
 
 **中文** · [English](README.md)
 
@@ -235,10 +235,10 @@ RTX 2070 Max-Q 8GB / i7-9750H / 12 线程：30 秒日语语音，转录 19 秒�
 ## 出包
 
 ```
-pwsh -File scripts\release.ps1 -Version 0.9.5
+powershell -File scripts\release.ps1 -Version 0.9.8
 ```
 
-一条命令串完：改 `Cargo.toml` 与 `installer\subplayer.iss` 的版本号 → 编译 → 铺 `dist\SubPlayer` → 编 Inno Setup 安装包 → 验证。验证会静默装到 `.tmp\relcheck-<版本>`（不碰你真正的安装目录），用空白的 `APPDATA` / `LOCALAPPDATA` / `USERPROFILE` 启动，等价于新机器，再查后端：模型清单一条没下、音乐引擎在但缺权重、电视/广播预置、端口自治；**然后趁着播放器还在跑再覆盖安装一遍**——旧版残留的 `pythonw`、`yaoapp` 锁着 `vendor\python` 正是升级失败的根因，这一步专门盯它；接着确认解释器完整、卸载干净、还原你原来的卸载记录与开始菜单快捷方式，最后用 sha256 和文件数确认本机已装那份一个字节都没变。另外两个开关：`-NoVerify`（只出包）、`-OnlyVerify`（只验证已有安装包）。
+一条命令串完：改 `Cargo.toml` 与 `installer\subplayer.iss` 的版本号 → 编译 → 铺 `dist\SubPlayer` → 跑 `scripts\check_dist.py` 发布自检（清单、禁用文件、PE 导入依赖、自带 Python 隔离导入、侧车启动、libmpv 加载、Cohere 条目）→ 编 Inno Setup 安装包 → 验证。验证会静默装到 `.tmp\relcheck-<版本>`（不碰你真正的安装目录），用空白的 `APPDATA` / `LOCALAPPDATA` / `USERPROFILE` 启动，等价于新机器，再查后端：模型清单一条没下、音乐引擎在但缺权重、电视/广播预置、端口自治；**然后趁着播放器还在跑再覆盖安装一遍**——旧版残留的 `pythonw`、`yaoapp` 锁着 `vendor\python` 正是升级失败的根因，这一步专门盯它；接着确认解释器完整、卸载干净、还原你原来的卸载记录与开始菜单快捷方式，最后用 sha256 和文件数确认本机已装那份一个字节都没变。另外两个开关：`-NoVerify`（只出包）、`-OnlyVerify`（只验证已有安装包）。
 
 ## 测试
 

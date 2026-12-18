@@ -21,6 +21,8 @@ pub enum Kind {
     Mt,
     /// 音乐生成的权重（ACE Music 的 GGUF 量化包）：不参与识别/翻译二选一
     Music,
+    /// 分轨分离的权重（BS-RoFormer-SW GGUF）：按需下载，不随安装包
+    Sep,
 }
 
 impl Kind {
@@ -29,6 +31,7 @@ impl Kind {
             Kind::Asr => "识别模型",
             Kind::Mt => "翻译模型",
             Kind::Music => "音乐生成",
+            Kind::Sep => "分轨分离",
         }
     }
 
@@ -38,6 +41,7 @@ impl Kind {
             Kind::Asr => "asr",
             Kind::Mt => "mt",
             Kind::Music => "music",
+            Kind::Sep => "sep",
         }
     }
 
@@ -46,6 +50,7 @@ impl Kind {
         match s {
             "mt" => Kind::Mt,
             "music" => Kind::Music,
+            "sep" => Kind::Sep,
             _ => Kind::Asr,
         }
     }
@@ -56,6 +61,7 @@ impl Kind {
             Kind::Asr => "下次转录",
             Kind::Mt => "下次翻译",
             Kind::Music => "下次生成音乐",
+            Kind::Sep => "分轨分离",
         }
     }
 }
@@ -280,6 +286,8 @@ impl Catalog {
             Kind::Mt => &self.mt,
             // 音乐权重不在扫描清单里（由模型库 + 音乐引擎状态管）
             Kind::Music => &[],
+            // 分轨分离权重由模型库管理（按需下载），不走识别/翻译的扫描清单
+            Kind::Sep => &[],
         }
     }
 
@@ -288,6 +296,7 @@ impl Catalog {
             Kind::Asr => &self.current_asr,
             Kind::Mt => &self.current_mt,
             Kind::Music => "",
+            Kind::Sep => "",
         }
     }
 
@@ -301,6 +310,7 @@ impl Catalog {
             Kind::Asr => self.running_asr,
             Kind::Mt => self.running_mt,
             Kind::Music => false,
+            Kind::Sep => false,
         }
     }
 

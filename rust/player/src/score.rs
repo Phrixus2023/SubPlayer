@@ -154,7 +154,7 @@ pub fn parse(text: &str) -> Score {
         }
     }
     // 挑主旋律：数「有音高的音」，人声那轨全是休止符就自然落选
-    let mut all: Vec<Vec<Bar>> = voices.iter().map(|(_, b)| parse_body(b)).collect();
+    let all: Vec<Vec<Bar>> = voices.iter().map(|(_, b)| parse_body(b)).collect();
     let mut best = 0usize;
     let mut best_pitched = 0usize;
     for (i, bars) in all.iter().enumerate() {

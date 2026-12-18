@@ -121,6 +121,25 @@ def _coerce(ann: Any, value: Any, errors: list[dict], loc: list) -> Any:
     return None
 
 
+def _coerce_query(ann: Any, raw: str, errors: list[dict], loc: list) -> Any:
+    """query string 里的值永远先是字符串。
+
+    bool 要单独认 `1/0/true/false/on/off/yes/no`，其余类型（int/float/str/
+    Literal）直接交给 `_coerce`，它本来就支持从字符串解析。
+    """
+    if _is_optional(ann):
+        return _coerce_query(_optional_inner(ann), raw, errors, loc)
+    if ann is bool:
+        text = raw.strip().lower()
+        if text in {"1", "true", "yes", "on"}:
+            return True
+        if text in {"0", "false", "no", "off"}:
+            return False
+        errors.append({"loc": loc, "msg": "类型不符，期望 bool", "type": "type_error"})
+        return None
+    return _coerce(ann, raw, errors, loc)
+
+
 class Schema:
     """请求模型基类。字段来自类注解，默认值来自类属性。"""
 
@@ -314,7 +333,13 @@ class App:
                         return JSONResponse({"detail": exc.errors}, status_code=422)
                     continue
                 if name in request.query_params:
-                    kwargs[name] = request.query_params[name]
+                    # query 参数也要按注解校验：`?force=0` 不能因为非空就当 True
+                    q_errors: list[dict] = []
+                    kwargs[name] = _coerce_query(
+                        hint, request.query_params[name], q_errors, [name]
+                    )
+                    if q_errors:
+                        return JSONResponse({"detail": q_errors}, status_code=422)
                 else:
                     kwargs[name] = (
                         None if param.default is inspect.Parameter.empty else param.default

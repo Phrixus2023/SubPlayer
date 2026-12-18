@@ -57,33 +57,26 @@ struct ExtendedLimit {
     peak_job_memory_used: usize,
 }
 
-extern "system" {
-    fn CreateJobObjectW(attrs: *mut c_void, name: *const u16) -> Handle;
-    fn SetInformationJobObject(job: Handle, class: u32, info: *const c_void, len: u32) -> i32;
-    fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
-    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
-    fn CloseHandle(h: Handle) -> i32;
-}
 
 /// 进程内唯一的 Job。句柄故意不关：进程退出时系统自己关，那一下就是收尸信号。
 static JOB: OnceLock<usize> = OnceLock::new();
 
 fn job() -> Option<Handle> {
     let h = JOB.get_or_init(|| unsafe {
-        let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+        let job = crate::win32::CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
         if job.is_null() {
             return 0;
         }
         let mut info = ExtendedLimit::default();
         info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let ok = SetInformationJobObject(
+        let ok = crate::win32::SetInformationJobObject(
             job,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
             &info as *const _ as *const c_void,
             std::mem::size_of::<ExtendedLimit>() as u32,
         );
         if ok == 0 {
-            CloseHandle(job);
+            crate::win32::CloseHandle(job);
             return 0;
         }
         job as usize
@@ -99,11 +92,11 @@ fn job() -> Option<Handle> {
 pub fn attach(pid: u32) {
     let Some(job) = job() else { return };
     unsafe {
-        let proc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+        let proc = crate::win32::OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
         if proc.is_null() {
             return;
         }
-        AssignProcessToJobObject(job, proc);
-        CloseHandle(proc);
+        crate::win32::AssignProcessToJobObject(job, proc);
+        crate::win32::CloseHandle(proc);
     }
 }

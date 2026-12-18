@@ -10,6 +10,7 @@ import base64
 import io
 import json
 import logging
+import math
 import os
 import queue
 import re
@@ -866,8 +867,11 @@ class CohereAsr:
             strip_sentence_periods,
         )
 
+        raw = collapse_repeats(text)
+        if not raw or is_filler_noise(raw):
+            return []
         parts: list[str] = []
-        for p in split_text(collapse_repeats(text)):
+        for p in split_text(raw):
             for q in split_long_line(p, SUBTITLE_MAX_LINE):
                 q = strip_sentence_periods(q)
                 if q:
@@ -1005,6 +1009,7 @@ class CohereAsr:
             if not out:
                 # 老版本/坏输出：退回到 SRT 的整段切分
                 out = self._from_srt(srt_path, offset)
+            out = self._normalize_segments(out)
         finally:
             logf.close()
             for p in (json_path, srt_path):
@@ -1023,6 +1028,101 @@ class CohereAsr:
             progress(1.0)
         return out
 
+    @staticmethod
+    def _entry_bounds(entry: dict, offset: float) -> tuple[float, float]:
+        """取一条 JSON 识别结果在整条音轨上的起止时间（秒）。"""
+        off = entry.get("offsets") or {}
+        try:
+            start = float(off.get("from", 0)) / 1000.0 + offset
+        except (TypeError, ValueError):
+            start = offset
+        try:
+            end = float(off.get("to", off.get("from", 0))) / 1000.0 + offset
+        except (TypeError, ValueError):
+            end = start
+        start = max(0.0, start)
+        return start, max(start, end)
+
+    @staticmethod
+    def _join_sub_text(a: str, b: str) -> str:
+        """拼接相邻字幕；只有两边都是 ASCII 单词字符时补一个空格。"""
+        if not a:
+            return b
+        if not b:
+            return a
+        if a[-1].isascii() and a[-1].isalnum() and b[0].isascii() and b[0].isalnum():
+            return a + " " + b
+        return a + b
+
+    @classmethod
+    def _normalize_segments(cls, segs: list[dict]) -> list[dict]:
+        """收口时间轴：合并极短碎段、去掉纯拟声噪音、消除相邻重叠。
+
+        crispasr 在噪声段可能连续吐出很多间隔 0.1~0.2 秒的短条目；如果每条都
+        单独保留再强制 0.4 秒，字幕就会堆在一起。这里在整条音轨上统一整理。
+        """
+        from .textclean import (
+            SUBTITLE_MAX_LINE,
+            collapse_repeats,
+            is_filler_noise,
+            strip_sentence_periods,
+        )
+
+        items: list[dict] = []
+        for raw in segs or []:
+            try:
+                start = float(raw.get("start"))
+                end = float(raw.get("end"))
+            except (TypeError, ValueError):
+                continue
+            text = (raw.get("text") or "").strip()
+            if not text or not math.isfinite(start) or not math.isfinite(end):
+                continue
+            start = max(0.0, start)
+            end = max(start, end)
+            items.append({"start": start, "end": end, "text": text})
+        if not items:
+            return []
+        items.sort(key=lambda x: (x["start"], x["end"]))
+
+        merged = [items[0]]
+        for cur in items[1:]:
+            prev = merged[-1]
+            gap = cur["start"] - prev["end"]
+            prev_dur = prev["end"] - prev["start"]
+            cur_dur = cur["end"] - cur["start"]
+            joined = cls._join_sub_text(prev["text"], cur["text"])
+            overlap = gap < -0.02
+            both_short = prev_dur < 0.8 and cur_dur < 0.8
+            if (overlap or (both_short and gap <= 0.25)) and len(joined) <= SUBTITLE_MAX_LINE:
+                prev["text"] = joined
+                prev["end"] = max(prev["end"], cur["end"])
+                continue
+            merged.append({"start": cur["start"], "end": cur["end"], "text": cur["text"]})
+
+        cleaned: list[dict] = []
+        for seg in merged:
+            txt = strip_sentence_periods(collapse_repeats(seg["text"]))
+            txt = re.sub(r"(?<=[\u4e00-\u9fff]),(?=[\u4e00-\u9fff])", "，", txt)
+            txt = txt.strip().rstrip("，,、；;：:")
+            if not txt or is_filler_noise(txt):
+                continue
+            seg["text"] = txt
+            cleaned.append(seg)
+
+        out: list[dict] = []
+        for seg in cleaned:
+            start = round(seg["start"], 2)
+            end = round(seg["end"], 2)
+            if out and start < out[-1]["end"]:
+                if start <= out[-1]["start"] + 0.01:
+                    continue
+                out[-1]["end"] = start
+            if end <= start:
+                continue
+            out.append({"start": start, "end": end, "text": seg["text"]})
+        return out
+
     def _timed_chars(self, entry: dict, offset: float) -> list[tuple[str, float, float, bool]]:
         """把「整段文本 + 词级时间戳」对齐成逐字时间。
 
@@ -1033,9 +1133,11 @@ class CohereAsr:
         if not text:
             return []
         n = len(text)
+        entry_start, entry_end = self._entry_bounds(entry, offset)
         times: list[list[float] | None] = [None] * n
         wstart = [False] * n
         pos = 0
+        matched = False
         for w in entry.get("words") or []:
             piece = (w.get("text") or "").strip()
             off = w.get("offsets") or {}
@@ -1045,30 +1147,48 @@ class CohereAsr:
             idx = text.find(piece, pos)
             if idx < 0:
                 continue
-            t0 = t0 / 1000.0 + offset
-            t1 = t1 / 1000.0 + offset
+            t0 = max(entry_start, float(t0) / 1000.0 + offset)
+            t1 = max(t0, float(t1) / 1000.0 + offset)
             for k in range(idx, min(idx + len(piece), n)):
                 times[k] = [t0, t1]
             wstart[idx] = True
             pos = idx + len(piece)
-        # 没对上的字（漏词、标点、空格）按左右邻居线性补
-        last_end = 0.0
+            matched = True
+        if not matched:
+            # 词级时间戳整体缺失（CTC 对齐失败）时不要在字符层瞎补；
+            # 交给 _from_json 按整条 entry 的 offsets 均匀切分。
+            return []
+        # 没对上的字（漏词、标点、空格）只补很短的一段，不能把两个词之间
+        # 几秒钟的停顿全算到标点头上，否则上一句字幕会一直挂到下一句开口。
+        last_end = entry_start
+        has_prev = False
         i = 0
         while i < n:
             if times[i] is not None:
                 last_end = times[i][1]
+                has_prev = True
                 i += 1
                 continue
             j = i
             while j < n and times[j] is None:
                 j += 1
-            nxt = times[j][0] if j < n else last_end + 0.12 * (j - i)
-            gap = max(0.0, nxt - last_end)
-            step = gap / max(1, j - i)
-            for k in range(i, j):
-                s = last_end + step * (k - i)
-                times[k] = [s, s + step]
+            cnt = j - i
             if j < n:
+                nxt = times[j][0]
+                gap = max(0.0, nxt - last_end)
+                fill = min(gap, 0.12 * cnt)
+                start = last_end if has_prev else max(entry_start, nxt - fill)
+                step = fill / cnt
+                for k in range(i, j):
+                    s = start + step * (k - i)
+                    times[k] = [s, s + step]
+            else:
+                limit = entry_end if entry_end > last_end else last_end + 0.12 * cnt
+                fill = min(max(0.0, limit - last_end), 0.12 * cnt)
+                step = fill / cnt
+                for k in range(i, j):
+                    s = last_end + step * (k - i)
+                    times[k] = [s, s + step]
                 last_end = times[j - 1][1]
             i = j
         return [(text[k], times[k][0], times[k][1], wstart[k])
@@ -1096,11 +1216,12 @@ class CohereAsr:
         for entry in data.get("transcription") or []:
             chars = self._timed_chars(entry, offset)
             if not chars:
-                off = entry.get("offsets") or {}
-                start = (off.get("from") or 0) / 1000.0 + offset
-                end = (off.get("to") or 0) / 1000.0 + offset
-                if entry.get("text"):
-                    out.extend(self._clean(start, end, entry["text"]))
+                start, end = self._entry_bounds(entry, offset)
+                text = entry.get("text") or ""
+                if text:
+                    if end <= start + 0.01:
+                        end = start + max(0.4, 0.12 * len(text))
+                    out.extend(self._clean(start, end, text))
                 continue
 
             buf: list[str] = []
@@ -1143,7 +1264,7 @@ class CohereAsr:
                 elif ch in "，,、：:" and len("".join(buf).strip()) >= SUBTITLE_MAX_LINE * 0.6:
                     flush()
             flush()
-        return out
+        return self._normalize_segments(out)
 
     def _from_srt(self, srt_path: str, offset: float) -> list[dict]:
         if not os.path.exists(srt_path):
@@ -1264,6 +1385,7 @@ class CohereAsr:
                             os.remove(p)
                         except OSError:
                             pass
+            out = self._normalize_segments(out)
             if progress:
                 progress(1.0)
             return out

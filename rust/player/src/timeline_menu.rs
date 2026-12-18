@@ -13,140 +13,14 @@
 
 use crate::win_util::{RECT, POINT};
 use std::cell::RefCell;
-use std::ffi::c_void;
 use std::ptr::null;
 use std::ptr::null_mut;
 use std::rc::Rc;
 
+use crate::win32::*;
 /// 内部圆角取主框架那一档的一半：Win11 给窗口的半径 8、内部一律 4。GDI 的 `RoundRect` /
 /// `CreateRoundRectRgn` 收的是椭圆宽高，所以这里是 4 * 2。
 const ROUND: i32 = 8;
-
-type HWND = *mut c_void;
-type HINSTANCE = *mut c_void;
-type HDC = *mut c_void;
-type HBRUSH = *mut c_void;
-type HFONT = *mut c_void;
-type HRGN = *mut c_void;
-type WPARAM = usize;
-type LPARAM = isize;
-type LRESULT = isize;
-
-#[repr(C)]
-#[derive(Default)]
-struct SIZE {
-    cx: i32,
-    cy: i32,
-}
-
-#[repr(C)]
-#[allow(non_snake_case)]
-struct WNDCLASSEXW {
-    cbSize: u32,
-    style: u32,
-    lpfnWndProc: Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>,
-    cb_cls_extra: i32,
-    cb_wnd_extra: i32,
-    h_instance: HINSTANCE,
-    h_icon: HINSTANCE,
-    h_cursor: *mut c_void,
-    hbr_background: HBRUSH,
-    menu_name: *const u16,
-    class_name: *const u16,
-    h_icon_sm: HINSTANCE,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct TRACKMOUSEEVENT {
-    cb_size: u32,
-    flags: u32,
-    hwnd: HWND,
-    hover_time: u32,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct PAINTSTRUCT {
-    hdc: HDC,
-    erase: i32,
-    paint: RECT,
-    restore: i32,
-    inc_update: i32,
-    reserved: [u8; 32],
-}
-
-#[link(name = "user32")]
-extern "system" {
-    fn DefWindowProcW(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
-    fn RegisterClassExW(wc: *const WNDCLASSEXW) -> u16;
-    fn CreateWindowExW(
-        ex: u32,
-        class: *const u16,
-        name: *const u16,
-        style: u32,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        parent: HWND,
-        menu: *mut c_void,
-        instance: HINSTANCE,
-        param: *const c_void,
-    ) -> HWND;
-    fn DestroyWindow(hwnd: HWND) -> bool;
-    fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
-    fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, w: i32, h: i32, flags: u32) -> bool;
-    fn SetWindowRgn(hwnd: HWND, rgn: HRGN, redraw: bool) -> i32;
-    fn GetDC(hwnd: HWND) -> HDC;
-    fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
-    fn BeginPaint(hwnd: HWND, ps: *mut PAINTSTRUCT) -> HDC;
-    fn EndPaint(hwnd: HWND, ps: *const PAINTSTRUCT) -> bool;
-    fn InvalidateRect(hwnd: HWND, rect: *const RECT, erase: bool) -> bool;
-    fn SetCapture(hwnd: HWND) -> HWND;
-    fn ReleaseCapture() -> bool;
-    fn TrackMouseEvent(tme: *mut TRACKMOUSEEVENT) -> bool;
-    fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
-    fn LoadCursorW(instance: HINSTANCE, name: *const u16) -> *mut c_void;
-    fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> i32;
-    fn GetSystemMetrics(index: i32) -> i32;
-    fn GetCursorPos(p: *mut POINT) -> i32;
-    fn GetAsyncKeyState(vk: i32) -> i16;
-}
-
-#[link(name = "gdi32")]
-extern "system" {
-    fn CreateCompatibleDC(hdc: HDC) -> HDC;
-    fn CreateCompatibleBitmap(hdc: HDC, w: i32, h: i32) -> *mut c_void;
-    fn DeleteDC(hdc: HDC) -> bool;
-    fn DeleteObject(obj: *mut c_void) -> bool;
-    fn SelectObject(hdc: HDC, obj: *mut c_void) -> *mut c_void;
-    fn CreateSolidBrush(color: u32) -> HBRUSH;
-    fn CreatePen(style: i32, width: i32, color: u32) -> *mut c_void;
-    fn CreateFontW(
-        height: i32,
-        width: i32,
-        esc: i32,
-        orient: i32,
-        weight: i32,
-        italic: u32,
-        underline: u32,
-        strike: u32,
-        charset: u32,
-        out_precision: u32,
-        clip_precision: u32,
-        quality: u32,
-        pitch: u32,
-        face: *const u16,
-    ) -> HFONT;
-    fn SetBkMode(hdc: HDC, mode: i32) -> i32;
-    fn SetTextColor(hdc: HDC, color: u32) -> u32;
-    fn TextOutW(hdc: HDC, x: i32, y: i32, s: *const u16, len: i32) -> bool;
-    fn GetTextExtentPoint32W(hdc: HDC, s: *const u16, len: i32, size: *mut SIZE) -> bool;
-    fn RoundRect(hdc: HDC, l: i32, t: i32, r: i32, b: i32, ew: i32, eh: i32) -> bool;
-    fn BitBlt(hdc: HDC, x: i32, y: i32, w: i32, h: i32, src: HDC, sx: i32, sy: i32, rop: u32) -> bool;
-    fn CreateRoundRectRgn(l: i32, t: i32, r: i32, b: i32, ew: i32, eh: i32) -> HRGN;
-}
 
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;

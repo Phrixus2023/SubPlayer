@@ -75,6 +75,9 @@ mod waveform;
 #[cfg(windows)]
 mod video_menu;
 #[cfg(windows)]
+mod win32;
+#[cfg(windows)]
+mod win_resize;
 mod win_util;
 #[cfg(windows)]
 mod winjob;
@@ -142,12 +145,10 @@ fn usage() -> String {
 /// 还有父进程（返回 ≥2），没有控制台时返回 0。后两种都不能动。
 #[cfg(windows)]
 fn console_is_own() -> bool {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
-    }
     let mut pids = [0u32; 4];
-    unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1 }
+    unsafe {
+        crate::win32::GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1
+    }
 }
 
 #[cfg(not(windows))]
@@ -161,22 +162,14 @@ fn console_is_own() -> bool {
 /// `--control stdio` / `--mcp` / `--describe` 这些 AI 入口失去标准输出。
 #[cfg(windows)]
 fn hide_own_console() {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetConsoleWindow() -> *mut std::ffi::c_void;
-    }
-    #[link(name = "user32")]
-    extern "system" {
-        fn ShowWindow(hwnd: *mut std::ffi::c_void, cmd: i32) -> i32;
-    }
     const SW_HIDE: i32 = 0;
     if !console_is_own() {
         return;
     }
     unsafe {
-        let h = GetConsoleWindow();
+        let h = crate::win32::GetConsoleWindow();
         if !h.is_null() {
-            ShowWindow(h, SW_HIDE);
+            crate::win32::ShowWindow(h, SW_HIDE);
         }
     }
 }
@@ -189,22 +182,6 @@ fn hide_own_console() {}
 /// 走管道（AI 调用方）时句柄本来就能继承，这里 attach 失败也不影响。
 #[cfg(all(windows, not(debug_assertions)))]
 fn attach_console_if_cli() {
-    use std::os::raw::{c_int, c_void};
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn AttachConsole(process_id: u32) -> c_int;
-        fn GetStdHandle(kind: i32) -> *mut c_void;
-        fn SetStdHandle(kind: i32, handle: *mut c_void) -> c_int;
-        fn CreateFileW(
-            name: *const u16,
-            access: u32,
-            share: u32,
-            sec: *mut c_void,
-            disp: u32,
-            flags: u32,
-            template: *mut c_void,
-        ) -> *mut c_void;
-    }
     const ATTACH_PARENT: u32 = 0xFFFF_FFFF;
     const STD_OUTPUT: i32 = -11;
     const STD_ERROR: i32 = -12;
@@ -224,15 +201,15 @@ fn attach_console_if_cli() {
     unsafe {
         // 管道 / 重定向进来的句柄直接可用，别拿 CONOUT$ 覆盖掉——
         // 覆盖了 `--describe > out.json` 就写进控制台、文件是空的。
-        let inherited = GetStdHandle(STD_OUTPUT);
+        let inherited = crate::win32::GetStdHandle(STD_OUTPUT);
         if !inherited.is_null() && inherited as isize != -1 {
             return;
         }
-        if AttachConsole(ATTACH_PARENT) == 0 {
+        if crate::win32::AttachConsole(ATTACH_PARENT) == 0 {
             return; // 没有父控制台（Explorer 启动 / 已是唯一控制台）
         }
         let wide: Vec<u16> = "CONOUT$\0".encode_utf16().collect();
-        let h = CreateFileW(
+        let h = crate::win32::CreateFileW(
             wide.as_ptr(),
             GENERIC_WRITE,
             FILE_SHARE_RW,
@@ -242,8 +219,8 @@ fn attach_console_if_cli() {
             std::ptr::null_mut(),
         );
         if !h.is_null() && h as isize != -1 {
-            SetStdHandle(STD_OUTPUT, h);
-            SetStdHandle(STD_ERROR, h);
+            crate::win32::SetStdHandle(STD_OUTPUT, h);
+            crate::win32::SetStdHandle(STD_ERROR, h);
         }
     }
 }
@@ -269,19 +246,11 @@ fn report_fatal(e: &anyhow::Error) {
     }
     #[cfg(windows)]
     if console_is_own() {
-        extern "system" {
-            fn MessageBoxW(
-                hwnd: *mut std::ffi::c_void,
-                text: *const u16,
-                caption: *const u16,
-                ty: u32,
-            ) -> i32;
-        }
         let body = crate::win_util::wide_cstr(&format!("播放器没能启动：\n\n{msg}"));
         let cap = crate::win_util::wide_cstr("SubPlayer");
         // MB_ICONERROR | MB_OK = 0x10
         unsafe {
-            MessageBoxW(std::ptr::null_mut(), body.as_ptr(), cap.as_ptr(), 0x10);
+            crate::win32::MessageBoxW(std::ptr::null_mut(), body.as_ptr(), cap.as_ptr(), 0x10);
         }
     }
 }
@@ -322,6 +291,16 @@ fn load_last_job() -> Option<(String, String)> {
         .unwrap_or("127.0.0.1:8765")
         .to_string();
     Some((id, url))
+}
+
+/// 某条任务对应的入口被删掉时，顺手清掉「上次工作台」记忆；
+/// 否则下次启动还会按 last_job.txt 把这条任务/源片自动恢复出来。
+fn clear_last_job_if(job_id: &str) {
+    if let Some((id, _)) = load_last_job() {
+        if id == job_id {
+            let _ = std::fs::remove_file(last_job_path());
+        }
+    }
 }
 
 /// 从偏好里恢复速度；缺失、损坏、非有限值都回原速，越界值钳到边界。
@@ -379,8 +358,54 @@ fn job_state(ep: &http::Endpoint, job_id: &str) -> Option<JobPeek> {
     })
 }
 
-/// 上次看过的那份片子（positions.json 里最新的一条本地视频，文件还在才算）。
+/// 上次看过的本地视频的显式指针（`work/ui/last_played.txt`）。
+/// 文件存在且为空 = 最近那条已被用户移出列表，不要退回去恢复更早的旧记录；
+/// 文件不存在 = 老版本升级，沿用 positions.json 里最新的视频。
+fn last_played_marker_path() -> PathBuf {
+    positions::default_path().with_file_name("last_played.txt")
+}
+
+fn note_last_played(media: &Path) {
+    if !positions::is_video(media) {
+        return;
+    }
+    let p = last_played_marker_path();
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = crate::io_util::write_atomic(&p, media.to_string_lossy().as_bytes());
+}
+
+fn clear_last_played_marker() {
+    let p = last_played_marker_path();
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = crate::io_util::write_atomic(&p, b"");
+}
+
+fn clear_last_played_if_matches(key: &str) {
+    let p = last_played_marker_path();
+    if let Ok(text) = std::fs::read_to_string(&p) {
+        let text = text.trim();
+        if !text.is_empty() && same_media_path(Path::new(text), Path::new(key)) {
+            clear_last_played_marker();
+        }
+    }
+}
+
+/// 上次看过的那份片子。优先用显式指针，避免删掉最新视频后又把更早的旧记录翻出来。
 fn last_played_media() -> Option<PathBuf> {
+    let marker = last_played_marker_path();
+    if marker.exists() {
+        let text = std::fs::read_to_string(&marker).unwrap_or_default();
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(text);
+        return (path.is_file() && positions::is_video(&path)).then_some(path);
+    }
     positions::Positions::load_default().latest_file()
 }
 
@@ -691,6 +716,15 @@ enum PendingAfterSave {
     ExportAs { job_id: String, kind: String, fmt: String, path: PathBuf },
 }
 
+/// 进音乐页之前正在播放器里的本地视频：离开音乐页回去时按原位置装回（暂停态）。
+#[derive(Debug, Clone)]
+struct PrevVideo {
+    media: PathBuf,
+    subtitle: Option<PathBuf>,
+    pos: f64,
+    item: Option<playlist::Item>,
+}
+
 /// 离开当前字幕表前，先确保旧表保存成功，再执行真正的切换。
 /// 等待期间不阻塞 UI，也不提前改变播放列表或任务绑定。
 #[derive(Debug, Clone)]
@@ -761,6 +795,12 @@ struct CueTranslateResult {
     row: usize,
     expect: String,
     result: Result<String, String>,
+}
+
+/// 单句重译 / 多句批量重译共用的回话。
+enum CueTranslateMsg {
+    One(CueTranslateResult),
+    Many(Vec<CueTranslateResult>),
 }
 
 /// 全片识图的一格：第 `t` 秒这一帧认出来的字，回到 UI 线程再决定要不要落成一条。
@@ -857,6 +897,9 @@ fn ass_escape(text: &str) -> String {
 
 struct PlayerApp {
     window: Option<Window>,
+    /// 上一次处理的客户区尺寸（物理像素）。拖边框时 Windows 会连发 WM_SIZE，
+    /// 手上有旧尺寸才能把画面子窗口按比例先挪过去，等不到下一帧 egui 布局。
+    last_client: Option<(u32, u32)>,
     player: Option<MpvEngine>,
     /// 给 mpv 画面的子窗口容器
     video_host: Option<VideoHost>,
@@ -998,8 +1041,8 @@ struct PlayerApp {
     ocr_translate_tx: mpsc::Sender<OcrTranslateResult>,
     ocr_translate_rx: mpsc::Receiver<OcrTranslateResult>,
     /// 字幕表单句重译（行右键「重新翻译这一句」）
-    cue_translate_tx: mpsc::Sender<CueTranslateResult>,
-    cue_translate_rx: mpsc::Receiver<CueTranslateResult>,
+    cue_translate_tx: mpsc::Sender<CueTranslateMsg>,
+    cue_translate_rx: mpsc::Receiver<CueTranslateMsg>,
     /// 画面文字层：OCR 认出的字按自己的时间窗和位置挂在画面上，
     /// 与对白字幕完全分开（不进 ASS、不占对白轨、不写对白表）。
     ocr_notes: Vec<ocr::Note>,
@@ -1045,6 +1088,19 @@ struct PlayerApp {
     /// 本地媒体的波形拉取（路径 + 波形）；本地表没有任务 id，走 /api/waveform?path=
     wave_tx: mpsc::Sender<(PathBuf, Option<std::sync::Arc<waveform::Waveform>>)>,
     wave_rx: mpsc::Receiver<(PathBuf, Option<std::sync::Arc<waveform::Waveform>>)>,
+    /// 多轨视图的波形缓存（按音频文件路径）与正在后台拉取的路径集合
+    track_waves: std::collections::HashMap<String, std::sync::Arc<waveform::Waveform>>,
+    track_wave_loading: std::collections::HashSet<String>,
+    /// 多轨视图绑定的歌 id（这份工程的整曲 + 分轨）；None = 没开多轨视图
+    music_tracks_id: Option<String>,
+    /// 多选独奏选中的分轨 id（空 = 整曲）
+    music_solo: Vec<String>,
+    /// 当前播的是这份独奏组合叠出来的混音文件（后端 amix 的结果）；非混音播放时为 None
+    music_mix_path: Option<String>,
+    /// 选中的音乐已经播到结尾：底栏显示 ▶，按播放从头来
+    music_ended: bool,
+    /// 进音乐页之前播放器里的本地视频（切回视频页时还原成暂停在原位置的原片）
+    music_prev_video: Option<PrevVideo>,
     /// 本地翻译的分批进度（已翻句数 / 总句数）；空闲时为 0
     local_translate_done: usize,
     local_translate_total: usize,
@@ -1196,6 +1252,11 @@ struct PlayerApp {
     live_level: f32,
     /// 最新一段真实波形（后端按 0.125 秒切出来的 64 列包络）
     live_wave: Vec<f32>,
+    /// 频谱柱的跨帧平滑值（128 根）+ 每根的峰值帽，见 radio_meter_step
+    radio_bars: Vec<f32>,
+    radio_peaks: Vec<f32>,
+    /// 上一次推进频谱平滑的时刻（算 dt）
+    radio_meter_at: Instant,
     /// 下一次问响度的时间点（12 Hz）
     live_level_due: std::time::Instant,
     /// 上一问还没回来：别一帧起一个线程
@@ -1255,6 +1316,10 @@ struct PlayerApp {
     pending_seek_target: Option<f64>,
     /// seek / 切媒体后即使 mpv 尚未回调新帧，也强制往 FBO 画一次
     force_video_redraw: bool,
+    /// 主窗口当前处于最小化状态（用来识别「最小化 → 还原」这一下）
+    window_minimized: bool,
+    /// 刚从最小化恢复：下一帧布局完成后要把视频子窗口摆正并让 mpv 重画
+    need_video_restore: bool,
     /// 上一帧开始时间，用于把绘制耗时排除在定时间隔之外
     frame_started: Instant,
     /// 实际重绘间隔（由显示器刷新率决定，夹在 30–60Hz）
@@ -1957,43 +2022,177 @@ impl PlayerApp {
             body.set("source_path", json::Value::from(src_path));
             let result =
                 translate_local_text(&ep, &body.to_json()).map(|mut v| v.pop().unwrap_or_default());
-            let _ = tx.send(CueTranslateResult {
+            let _ = tx.send(CueTranslateMsg::One(CueTranslateResult {
                 row,
                 expect: src,
                 result,
-            });
+            }));
         });
     }
 
-    /// 收单句重译：原文没变才写回译文，然后照常落盘。
-    fn poll_cue_translate(&mut self) {
-        while let Ok(r) = self.cue_translate_rx.try_recv() {
-            match r.result {
-                Ok(text) => {
-                    let text = text.trim().to_string();
+    /// 字幕表多选后右键「重新翻译所选 N 句」：一次请求把选中的原文都送过去，
+    /// 回来按原顺序写回各自的译文；原文中途被改过的那些行照旧丢弃。
+    fn spawn_cues_translate(&mut self, rows: Vec<usize>) {
+        if cfg!(test) {
+            return;
+        }
+        let (items, lang) = {
+            let Some(t) = self.table.as_ref() else {
+                return;
+            };
+            let mut selected: Vec<usize> = rows
+                .into_iter()
+                .filter(|&i| i < t.rows.len())
+                .collect();
+            selected.sort_unstable();
+            selected.dedup();
+            let items: Vec<(usize, String)> = selected
+                .into_iter()
+                .filter_map(|row| {
+                    let text = t.rows.get(row)?.text.trim().to_string();
                     if text.is_empty() {
-                        self.toast("译文是空的，没写进去");
-                        continue;
+                        None
+                    } else {
+                        Some((row, text))
                     }
-                    let same = self
-                        .table
-                        .as_ref()
-                        .and_then(|t| t.rows.get(r.row))
-                        .map(|row| row.text.trim() == r.expect.trim())
-                        .unwrap_or(false);
-                    if !same {
-                        self.toast("这一句已经改过，旧译文没写进去");
-                        continue;
-                    }
-                    if let Some(t) = self.table.as_mut() {
-                        if let Some(row) = t.rows.get_mut(r.row) {
-                            row.translation = text;
-                        }
-                        t.note_edit();
-                    }
-                    self.toast(format!("第 {} 句重译完了", r.row + 1));
+                })
+                .collect();
+            (items, t.target_lang.clone())
+        };
+        if items.is_empty() {
+            self.toast("所选句子没有原文，先写原文再翻");
+            return;
+        }
+        if items.len() == 1 {
+            self.spawn_cue_translate(items[0].0);
+            return;
+        }
+        let ep = self.backend.clone();
+        let tx = self.cue_translate_tx.clone();
+        let src_path = self.current_media_path().unwrap_or_default();
+        let count = items.len();
+        self.toast(format!("正在重译所选 {count} 句…"));
+        std::thread::spawn(move || {
+            let mut body = json::Value::object();
+            body.set(
+                "lines",
+                json::Value::Arr(
+                    items
+                        .iter()
+                        .map(|(_, s)| json::Value::from(s.clone()))
+                        .collect(),
+                ),
+            );
+            body.set("target_lang", json::Value::from(lang));
+            body.set("source_path", json::Value::from(src_path));
+            let msg = match translate_local_text(&ep, &body.to_json()) {
+                Ok(texts) => {
+                    let results = items
+                        .into_iter()
+                        .enumerate()
+                        .map(|(k, (row, expect))| CueTranslateResult {
+                            row,
+                            expect,
+                            result: texts.get(k).cloned().ok_or_else(|| {
+                                "翻译服务返回的译文条数不对".to_string()
+                            }),
+                        })
+                        .collect();
+                    CueTranslateMsg::Many(results)
                 }
-                Err(e) => self.toast(format!("重译没成功：{e}")),
+                Err(e) => CueTranslateMsg::Many(
+                    items
+                        .into_iter()
+                        .map(|(row, expect)| CueTranslateResult {
+                            row,
+                            expect,
+                            result: Err(e.clone()),
+                        })
+                        .collect(),
+                ),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    /// 收单句 / 批量重译：原文没变才写回译文，然后照常落盘。
+    fn poll_cue_translate(&mut self) {
+        while let Ok(msg) = self.cue_translate_rx.try_recv() {
+            let (results, batched) = match msg {
+                CueTranslateMsg::One(r) => (vec![r], false),
+                CueTranslateMsg::Many(rs) => (rs, true),
+            };
+            let mut ok_count = 0usize;
+            let mut empty_count = 0usize;
+            let mut stale_count = 0usize;
+            let mut first_err: Option<String> = None;
+            for r in results {
+                match r.result {
+                    Ok(text) => {
+                        let text = text.trim().to_string();
+                        if text.is_empty() {
+                            if !batched {
+                                self.toast("译文是空的，没写进去");
+                            } else {
+                                empty_count += 1;
+                            }
+                            continue;
+                        }
+                        let same = self
+                            .table
+                            .as_ref()
+                            .and_then(|t| t.rows.get(r.row))
+                            .map(|row| row.text.trim() == r.expect.trim())
+                            .unwrap_or(false);
+                        if !same {
+                            if !batched {
+                                self.toast("这一句已经改过，旧译文没写进去");
+                            } else {
+                                stale_count += 1;
+                            }
+                            continue;
+                        }
+                        if let Some(t) = self.table.as_mut() {
+                            if let Some(row) = t.rows.get_mut(r.row) {
+                                row.translation = text;
+                            }
+                            t.note_edit();
+                        }
+                        ok_count += 1;
+                        if !batched {
+                            self.toast(format!("第 {} 句重译完了", r.row + 1));
+                        }
+                    }
+                    Err(e) => {
+                        if !batched {
+                            self.toast(format!("重译没成功：{e}"));
+                        } else if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+            if batched {
+                if let Some(e) = first_err {
+                    if ok_count > 0 {
+                        self.toast(format!("重译完成 {ok_count} 句，其余失败：{e}"));
+                    } else {
+                        self.toast(format!("重译没成功：{e}"));
+                    }
+                } else if ok_count > 0 {
+                    let mut msg = format!("已重译所选 {ok_count} 句");
+                    if stale_count > 0 {
+                        msg.push_str(&format!("（{stale_count} 句已经改过，旧译文没写进去）"));
+                    }
+                    if empty_count > 0 {
+                        msg.push_str(&format!("（{empty_count} 句译文为空）"));
+                    }
+                    self.toast(msg);
+                } else if stale_count > 0 {
+                    self.toast("所选句子已经改过，旧译文没写进去");
+                } else if empty_count > 0 {
+                    self.toast("译文是空的，没写进去");
+                }
             }
         }
     }
@@ -2487,20 +2686,6 @@ impl PlayerApp {
             const SWP_NOSIZE: u32 = 0x0001;
             const SWP_NOMOVE: u32 = 0x0002;
             const SWP_NOACTIVATE: u32 = 0x0010;
-            #[link(name = "user32")]
-            extern "system" {
-                // 签名必须和 caption_edit.rs 里那份一致（同一符号，
-                // 不同签名会被链接器当成重复声明）
-                fn SetWindowPos(
-                    hwnd: *mut std::ffi::c_void,
-                    after: *mut std::ffi::c_void,
-                    x: i32,
-                    y: i32,
-                    cx: i32,
-                    cy: i32,
-                    flags: u32,
-                ) -> bool;
-            }
             let h = self.hwnd();
             if h != 0 {
                 unsafe {
@@ -2509,7 +2694,7 @@ impl PlayerApp {
                     } else {
                         HWND_NOTOPMOST
                     };
-                    SetWindowPos(
+                    crate::win32::SetWindowPos(
                         h as *mut std::ffi::c_void,
                         after as *mut std::ffi::c_void,
                         0,
@@ -2879,6 +3064,7 @@ impl PlayerApp {
         if !self.prepare_switch(switch)? {
             return Ok(false);
         }
+        self.exit_music_view_for_media();
         self.open_media_now(media.clone(), subtitle.clone())?;
         // 播放列表必须能看见正在播的东西：从命令行、启动恢复、任务中心或
         // AI 命令打开的文件，也入队并标成当前项，否则「播放」页里是空的。
@@ -2996,6 +3182,7 @@ impl PlayerApp {
         self.audio_misses = 0;
         // 断点键换成这个片子的
         self.position_key = positions::media_key(&media);
+        note_last_played(&media);
         // 注意：不要清 pending_seek —— 命令行的 --start 是在 open_media 之前设好的，
         // 清掉它就丢了起播位置。切换文件时由 open_media 的调用方决定要不要重置。
         // 字幕要等文件加载完再挂（见 about_to_wait 里的 FileLoaded）
@@ -3036,7 +3223,13 @@ impl PlayerApp {
 
     fn poll_local_waveform(&mut self) {
         while let Ok((path, w)) = self.wave_rx.try_recv() {
-            // 期间的片子已经换了：这份峰值属于上一片，丢掉
+            let key = path.to_string_lossy().to_string();
+            if let Some(w) = &w {
+                // 曲库多轨视图也用这份缓存（整曲 / 各分轨按路径取）
+                self.track_waves.insert(key.clone(), w.clone());
+            }
+            self.track_wave_loading.remove(&key);
+            // 期间的片子已经换了：这份峰值只留在多轨缓存里，不上主时间轴
             if self.media != path {
                 continue;
             }
@@ -3102,21 +3295,134 @@ impl PlayerApp {
         self.control = Some(ch);
     }
 
-    /// 把音乐曲库里的一首交给播放器本体播（mp3 走音频舞台）。
-    ///
-    /// 同一首再点一下就是播/暂停——按钮上写的“播放/暂停”要照这个来。
-    fn play_music_file(&mut self, path: &str) {
-        let p = PathBuf::from(path);
+    /// 当前加载的媒体是不是这首歌的音频：整曲、某条分轨，或多选独奏叠出来的混音
+    fn media_is_song_audio(&self, song: &music::Song) -> bool {
+        (!song.file.is_empty() && same_media_path(&self.media, Path::new(&song.file)))
+            || song
+                .stems
+                .iter()
+                .any(|st| same_media_path(&self.media, Path::new(&st.file)))
+            || self
+                .music_mix_path
+                .as_deref()
+                .is_some_and(|m| same_media_path(&self.media, Path::new(m)))
+    }
+
+    /// 播放器里现在装的是不是曲库里的音乐（整曲 / 分轨 / 独奏混音）。
+    fn media_is_library_music(&self) -> bool {
+        if self.media.as_os_str().is_empty() {
+            return false;
+        }
+        self.music.songs.iter().any(|s| self.media_is_song_audio(s))
+    }
+
+    /// 进音乐页（第一次装音乐文件）之前，把播放器里原来的本地视频记下来：
+    /// 路径、字幕、当前进度和对应的列表项。音乐之间切换时不清掉这条记忆。
+    fn remember_video_before_music(&mut self) {
+        if self.media_is_library_music() {
+            return;
+        }
+        let keep = self.live.is_none()
+            && !self.media.as_os_str().is_empty()
+            && self.media.is_file();
+        if !keep {
+            self.music_prev_video = None;
+            return;
+        }
+        let pos = self.player.as_ref().map(|p| p.position()).unwrap_or(0.0);
+        self.save_position_now();
+        let item = self
+            .playlist
+            .items()
+            .iter()
+            .find(|it| same_media_path(&it.media, &self.media))
+            .cloned();
+        self.music_prev_video = Some(PrevVideo {
+            media: self.media.clone(),
+            subtitle: self.subtitle.clone(),
+            pos,
+            item,
+        });
+    }
+
+    /// 要播本地视频 / 开任务时，先把音乐页收掉：画面还给视频这一摊，
+/// 不留下「音乐视图 + 视频在底下播」的混搭状态。
+    fn exit_music_view_for_media(&mut self) {
+        self.music_view = false;
+        self.music_ended = false;
+        self.music_prev_video = None;
+        if self.playlist_tab == 2 {
+            self.playlist_tab = 0;
+        }
+    }
+
+    /// 从音乐页回到视频页：把正在装的曲库音乐停下，再把进音乐页之前那部本地视频
+    /// 按原进度以暂停态装回来（没有可还原的就清空，绝不让音乐留在视频栏里）。
+    fn restore_video_after_music(&mut self) {
+        if !self.media_is_library_music() {
+            return;
+        }
+        self.music_ended = false;
+        let Some(prev) = self.music_prev_video.take().filter(|p| p.media.is_file()) else {
+            self.clear_loaded_media();
+            return;
+        };
+        // 暂停态 + 原位置：FileLoaded 会消费 pending_seek
+        if let Some(pl) = self.player.as_mut() {
+            let _ = pl.set_pause(true);
+        }
+        self.pending_seek_target = None;
+        self.pending_seek = if prev.pos > 0.05 { Some(prev.pos) } else { None };
+        if let Err(e) = self.open_media_now(prev.media, prev.subtitle) {
+            self.toast(e);
+            self.clear_loaded_media();
+            return;
+        }
+        if let Some(item) = prev.item.as_ref() {
+            self.playlist.set_current_item(item);
+        }
+    }
+
+    /// 按当前独奏选择算出该播哪个文件：整曲 / 单条分轨 / 多条叠加的混音。
+    fn music_selection_file(&mut self, song: &music::Song) -> Option<String> {
+        if self.music_solo.is_empty() {
+            return Some(song.file.clone());
+        }
+        if self.music_solo.len() == 1 {
+            return song
+                .stems
+                .iter()
+                .find(|s| s.id == self.music_solo[0])
+                .map(|s| s.file.clone());
+        }
+        match music::mix(&self.backend, &song.id, &self.music_solo) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                self.toast(format!("混音失败：{e}"));
+                None
+            }
+        }
+    }
+
+    /// 选中的这首音乐是不是已经播到结尾（播完停住 / 位置贴到末尾）
+    fn at_music_end(&self) -> bool {
+        if self.music_ended {
+            return true;
+        }
+        let Some(p) = self.player.as_ref() else {
+            return false;
+        };
+        p.duration() > 0.5 && p.position() >= p.duration() - 0.15
+    }
+
+    /// 打开一个音乐文件，从 `pos` 秒开始；`paused` 为 true 时载入后停在原地不响。
+    /// 用于换歌、换独奏组合时无缝保持位置/播放状态。
+    fn open_music_file_at(&mut self, p: PathBuf, pos: f64, paused: bool) {
         if !p.is_file() {
             self.toast("音频文件不在了，双击列表里的歌重新取一次");
             return;
         }
-        if same_media_path(&self.media, &p) {
-            if let Some(pl) = self.player.as_mut() {
-                let _ = pl.set_pause(!pl.is_paused());
-            }
-            return;
-        }
+        self.remember_video_before_music();
         let switch = PendingSwitch::Media {
             media: p.clone(),
             subtitle: None,
@@ -3124,6 +3430,13 @@ impl PlayerApp {
         };
         match self.prepare_switch(switch) {
             Ok(true) => {
+                // 切歌/切分轨不该继承上一首的暂停态
+                if let Some(pl) = self.player.as_mut() {
+                    let _ = pl.set_pause(paused);
+                }
+                self.pending_seek_target = None;
+                self.pending_seek = if pos > 0.05 { Some(pos) } else { None };
+                self.music_ended = false;
                 if let Err(e) = self.open_media_now(p, None) {
                     self.toast(format!("播放失败：{e}"));
                 }
@@ -3135,12 +3448,179 @@ impl PlayerApp {
         }
     }
 
+    /// 把音乐曲库里的一首交给播放器本体播（mp3 走音频舞台）。
+    ///
+    /// 同一首再点一下就是播/暂停——按钮上写的“播放/暂停”要照这个来；
+    /// 已经播到结尾时再点则是从头重新播放。
+    fn play_music_file(&mut self, path: &str) {
+        let p = PathBuf::from(path);
+        if !p.is_file() {
+            self.toast("音频文件不在了，双击列表里的歌重新取一次");
+            return;
+        }
+        if same_media_path(&self.media, &p) {
+            let ended = self.at_music_end();
+            if let Some(pl) = self.player.as_mut() {
+                if ended {
+                    let _ = pl.seek(0.0);
+                    let _ = pl.set_pause(false);
+                } else {
+                    let _ = pl.set_pause(!pl.is_paused());
+                }
+            }
+            self.music_ended = false;
+            return;
+        }
+        self.open_music_file_at(p, 0.0, false);
+    }
+
+    /// 播曲库里第 i 首整曲。
+    ///
+    /// `toggle_if_stem`：正在听这首歌（整曲 / 分轨 / 独奏混音）时，只做播/暂停
+    /// （底栏播放键的口径）；点「整曲」独奏 / 「播放整曲」/ 双击卡片时传 false，
+    /// 一定要切回整曲混音。
+    fn start_music_song(&mut self, i: usize, toggle_if_stem: bool) {
+        let Some(song) = self.music.songs.get(i).cloned() else {
+            return;
+        };
+        if toggle_if_stem && self.media_is_song_audio(&song) {
+            let ended = self.at_music_end();
+            if let Some(pl) = self.player.as_mut() {
+                if ended {
+                    // 播完了再按播放：回到开头重新播
+                    let _ = pl.seek(0.0);
+                    let _ = pl.set_pause(false);
+                } else {
+                    let _ = pl.set_pause(!pl.is_paused());
+                }
+            }
+            self.music_ended = false;
+            return;
+        }
+        // 多轨视图里还留着独奏组合（比如刚从视频页切回音乐页）：底栏播放就播这个组合，
+        // 而不是把它清掉改播整曲
+        if toggle_if_stem
+            && !self.music_solo.is_empty()
+            && song
+                .stems
+                .iter()
+                .any(|st| self.music_solo.iter().any(|id| id == &st.id))
+        {
+            let target = self.music_selection_file(&song).unwrap_or_default();
+            if target.is_empty() {
+                self.toast("这首歌还没有音频文件");
+                return;
+            }
+            self.music_sel = Some(song.id.clone());
+            self.music_view = true;
+            self.music_progress = None;
+            self.music_poll_at = Instant::now();
+            self.music_mix_path = if self.music_solo.len() >= 2 {
+                Some(target.clone())
+            } else {
+                None
+            };
+            self.open_music_file_at(PathBuf::from(target), 0.0, false);
+            return;
+        }
+        // 播整曲：清掉独奏选择
+        self.music_solo.clear();
+        self.music_mix_path = None;
+        // 点播放就该出声：本地没 mp3 就先悄悄取回来再放，别让人多按一次
+        let mut path = song.file.clone();
+        if path.is_empty() {
+            if !matches!(song.status.as_str(), "complete" | "stopped" | "paused") {
+                self.toast("还在生成，完成后会自动取回来");
+                return;
+            }
+            self.music_busy = true;
+            let ep = self.backend.clone();
+            match music::save(&ep, &song.id) {
+                Ok(p) => {
+                    path = p;
+                    if let Ok(st) = music::State::load(&ep) {
+                        self.music = st;
+                    }
+                }
+                Err(e) => {
+                    self.music_busy = false;
+                    self.toast(format!("取音频失败：{e}"));
+                    return;
+                }
+            }
+            self.music_busy = false;
+        }
+        self.play_music_file(&path);
+    }
+
+    /// 多选独奏：整曲 = 清空独奏；分轨 = 勾选/取消勾选，可多条叠加。
+    ///
+    /// 正在放这首歌时保持当前位置和播放/暂停状态换成新的组合；
+    /// 没在放这首歌（视频/别的歌）就立刻从 0 开播选中的组合。
+    fn toggle_music_solo(&mut self, i: usize, lane: &str) {
+        let Some(song) = self.music.songs.get(i).cloned() else {
+            return;
+        };
+        if lane == "master" {
+            self.music_solo.clear();
+        } else if song.stems.iter().any(|s| s.id == lane) {
+            if let Some(k) = self.music_solo.iter().position(|x| x == lane) {
+                self.music_solo.remove(k);
+            } else {
+                self.music_solo.push(lane.to_string());
+            }
+        } else {
+            return;
+        }
+        // 分轨固定顺序：混音缓存文件名/命中都稳定
+        let order = ["vocals", "drums", "bass", "guitar", "piano", "other"];
+        self.music_solo
+            .sort_by_key(|id| order.iter().position(|x| x == id).unwrap_or(99));
+
+        let was_here =
+            self.music_sel.as_deref() == Some(song.id.as_str()) && self.media_is_song_audio(&song);
+        let ended = self.music_ended;
+        let pos = if was_here && !ended {
+            self.player.as_ref().map(|p| p.position()).unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let keep_paused =
+            was_here && !ended && self.player.as_ref().is_some_and(|p| p.is_paused());
+
+        let target = self.music_selection_file(&song).unwrap_or_default();
+        if target.is_empty() {
+            self.toast("这首歌还没有音频文件");
+            return;
+        }
+        self.music_sel = Some(song.id.clone());
+        self.music_view = true;
+        self.music_progress = None;
+        self.music_poll_at = Instant::now();
+        self.music_mix_path = if self.music_solo.len() >= 2 {
+            Some(target.clone())
+        } else {
+            None
+        };
+        if same_media_path(&self.media, Path::new(&target)) {
+            // 选来选去还是同一个文件（比如整曲状态下再点整曲）：不打断播放
+            return;
+        }
+        let p = PathBuf::from(target);
+        if was_here {
+            self.open_music_file_at(p, pos, keep_paused);
+        } else {
+            self.open_music_file_at(p, 0.0, false);
+        }
+    }
+
     /// 正在播的这首在曲库里的下标；播的是视频/别的文件时是 None。
     fn current_music_index(&self) -> Option<usize> {
         let id = self.music_sel.as_deref()?;
-        self.music.songs.iter().position(|s| {
-            s.id == id && !s.file.is_empty() && same_media_path(&self.media, Path::new(&s.file))
-        })
+        self.music
+            .songs
+            .iter()
+            .position(|s| s.id == id && self.media_is_song_audio(s))
     }
 
     /// 一首放完：顺序接下一首（到底就停），列表循环接回第一首。
@@ -3167,6 +3647,8 @@ impl PlayerApp {
                 continue;
             }
             self.music_sel = Some(id);
+            self.music_solo.clear();
+            self.music_mix_path = None;
             self.music_progress = None;
             self.music_poll_at = Instant::now();
             if j == from {
@@ -3175,7 +3657,9 @@ impl PlayerApp {
                     let _ = p.seek(0.0);
                     let _ = p.set_pause(false);
                 }
+                self.music_ended = false;
             } else {
+                self.music_ended = false;
                 self.play_music_file(&file);
             }
             return;
@@ -3189,6 +3673,19 @@ impl PlayerApp {
     /// 在这儿停掉就成了「点一下音乐页就断歌」。
     fn pause_for_music(&mut self) {
         if self.current_music_index().is_some() {
+            return;
+        }
+        // 正在放的是选中这首歌的分轨：同样是音乐页要的声音，别停
+        let on_stem = self
+            .music_sel
+            .as_ref()
+            .and_then(|id| self.music.songs.iter().find(|s| &s.id == id))
+            .is_some_and(|s| {
+                s.stems
+                    .iter()
+                    .any(|st| same_media_path(&self.media, Path::new(&st.file)))
+            });
+        if on_stem {
             return;
         }
         if let Some(p) = self.player.as_mut() {
@@ -3332,6 +3829,7 @@ impl PlayerApp {
         let Some(item) = self.playlist.items().get(i).cloned() else {
             return false;
         };
+        self.exit_music_view_for_media();
         let switch = PendingSwitch::Media {
             media: item.media.clone(),
             subtitle: item.subtitle.clone(),
@@ -3382,10 +3880,24 @@ impl PlayerApp {
     }
 
     /// 从队列移除一项。只删列表记录，不删文件、不停止当前播放。
+    ///
+    /// 同时清掉这条媒体的断点记录：否则用户把它从列表删掉后，下次启动
+    /// `last_played_media()` 还会按 positions.json 把片子恢复回来并自动播放。
     fn remove_playlist_item(&mut self, index: usize) -> bool {
+        let Some(item) = self.playlist.items().get(index).cloned() else {
+            return false;
+        };
         let Some(was_current) = self.playlist.remove(index) else {
             return false;
         };
+        let key = positions::media_key(&item.media);
+        self.positions.forget(&key);
+        self.positions.save();
+        clear_last_played_if_matches(&key);
+        // 正在播这条：继续播，但别再定时把断点写回去；否则下一次启动又会恢复。
+        if !self.position_key.is_empty() && same_media_path(Path::new(&self.position_key), &item.media) {
+            self.position_key.clear();
+        }
         if was_current {
             self.toast("已从列表移除当前项（继续播放，不删除磁盘文件）");
         }
@@ -3404,7 +3916,14 @@ impl PlayerApp {
         if final_seek {
             self.pending_seek_target = None;
         } else if let Some(last) = self.last_seek_target {
-            if (last - target).abs() < 0.05 {
+            // 只有「还停在刚才跳到的地方」才算重复事件；
+            // 播放已经走远了再点同一句，必须能跳回去
+            let still_there = self
+                .player
+                .as_ref()
+                .map(|p| (p.position() - target).abs() < 0.25)
+                .unwrap_or(false);
+            if (last - target).abs() < 0.05 && still_there {
                 self.pending_seek_target = None;
                 return;
             }
@@ -3443,6 +3962,8 @@ impl PlayerApp {
         self.last_seek_at = Some(now);
         self.last_seek_target = Some(target);
         self.pending_seek_target = None;
+        // 播完之后手动拖/点进度条：位置已经变了，不再是「停在结尾」状态
+        self.music_ended = false;
     }
 
     /// 右下角弹个提示，3 秒后自动消失
@@ -4155,6 +4676,70 @@ impl PlayerApp {
         });
     }
 
+    /// 频谱柱的跨帧平滑：后端每 0.125 秒才给一段 64 列包络，直接换到画面上
+    /// 是一跳一跳的（8 Hz 的台阶）。这里把 64 列余弦插值成 46 根柱子，
+    /// 再按 dt 做「起音快、落音慢」的指数逼近，并维护每根柱子的峰值帽
+    /// （跟不上就慢慢往下掉，像真电平表的 peak hold）。
+    ///
+    /// 数据仍然完全来自后端解出来的真实波形——这里只补帧间的过渡，不造数据：
+    /// 声音停了，柱子最终还是会落到 0。
+    fn radio_meter_step(&mut self) {
+        const BARS: usize = 46;
+        let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(self.radio_meter_at)
+            .as_secs_f32()
+            .clamp(0.0, 0.2);
+        self.radio_meter_at = now;
+        if self.radio_bars.len() != BARS {
+            self.radio_bars = vec![0.0; BARS];
+            self.radio_peaks = vec![0.0; BARS];
+        }
+        // 没在听广播：直接归零，下次进来不会带着上一次的残留
+        if !(self.live_radio && self.live.is_some()) {
+            for v in self.radio_bars.iter_mut() {
+                *v = 0.0;
+            }
+            for v in self.radio_peaks.iter_mut() {
+                *v = 0.0;
+            }
+            return;
+        }
+        // 暂停时定住画面（和后端数据那层保持一致）
+        if self.player.as_ref().map(|p| p.is_paused()).unwrap_or(false) {
+            return;
+        }
+        let src = self.live_wave.len();
+        // 起音 ~45ms、落音 ~220ms：按 dt 做指数逼近，帧率变了手感也不变
+        let ka = 1.0 - (-dt / 0.045).exp();
+        let kr = 1.0 - (-dt / 0.22).exp();
+        for i in 0..BARS {
+            let target = if src >= 2 {
+                let pos = i as f32 / (BARS - 1) as f32 * (src - 1) as f32;
+                let i0 = pos.floor() as usize;
+                let i1 = (i0 + 1).min(src - 1);
+                let w = pos - i0 as f32;
+                let ww = (1.0 - (w * std::f32::consts::PI).cos()) * 0.5;
+                self.live_wave[i0] * (1.0 - ww) + self.live_wave[i1] * ww
+            } else {
+                0.0
+            };
+            let cur = self.radio_bars[i];
+            let k = if target > cur { ka } else { kr };
+            let next = (cur + (target - cur) * k).clamp(0.0, 1.0);
+            self.radio_bars[i] = next;
+            // 峰值帽：跟不上就落，每秒掉 0.85（约 1.2 秒从顶到底），
+            // 比柱子落得慢一截、但不会长时间飘在低柱子头顶太远
+            let peak = self.radio_peaks[i];
+            let np = if next >= peak {
+                next
+            } else {
+                (peak - dt * 0.85).max(next)
+            };
+            self.radio_peaks[i] = np.clamp(0.0, 1.0);
+        }
+    }
+
     fn live_speed_tick(&mut self, now: Instant) {
         let Some(live) = self.live.as_ref() else {
             self.live_bps = 0.0;
@@ -4847,6 +5432,10 @@ impl PlayerApp {
     }
 
     fn start_live_now(&mut self, r: live::Resolved) {
+        // 进直播这一摊：音乐视图/音乐状态都收掉，别让音乐界面盖着直播
+        self.music_view = false;
+        self.music_ended = false;
+        self.music_prev_video = None;
         if self.table.is_some() {
             self.clear_workbench_binding();
         }
@@ -4921,6 +5510,12 @@ impl PlayerApp {
         if self.live.is_some() || self.media.as_os_str().is_empty() {
             return;
         }
+        self.clear_loaded_media();
+    }
+
+    /// 把播放器里当前加载的媒体停掉并清干净（不碰播放列表 / 曲库）。
+    /// 离开「视频 / 直播 / 音乐」某一条线时用：别让下一条线的底栏按钮去控制上一条线的媒体。
+    fn clear_loaded_media(&mut self) {
         if let Some(p) = self.player.as_mut() {
             let _ = p.stop();
         }
@@ -5385,6 +5980,29 @@ impl PlayerApp {
 
     /// 整句平移 ±0.1 秒（键盘和表格里的按钮都走这儿）
     fn nudge_cue(&mut self, row: usize, delta: f64) {
+        // 多选时点任意一句的 ± 或按 Alt+←/→：选中的句子一起平移同样的量
+        let selected = self
+            .table
+            .as_ref()
+            .map(|t| t.sel_rows.clone())
+            .unwrap_or_default();
+        if selected.len() > 1 && selected.contains(&row) {
+            let ok = self
+                .table
+                .as_mut()
+                .map(|t| t.nudge_many(&selected, delta))
+                .unwrap_or(false);
+            if !ok {
+                self.toast("所选句子挪不动了（会跑到 0 秒前，或撞到未选中的相邻句）");
+                return;
+            }
+            self.toast(format!(
+                "所选 {} 句{} 0.1 秒（未保存）",
+                selected.len(),
+                if delta < 0.0 { "提前" } else { "推后" }
+            ));
+            return;
+        }
         let Some(t) = self.table.as_mut() else {
             return;
         };
@@ -5673,6 +6291,7 @@ impl PlayerApp {
             relay_on,
             relay_status,
             about: self.about_rows(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
         }
     }
 
@@ -5910,6 +6529,47 @@ impl PlayerApp {
                 shown += 1;
             }
         }
+        // 分轨分离：BS-RoFormer-SW（约 180 MB，按需下载，不随安装包）。只管下载/删除，
+        // 入口在音乐列表右键「分离分轨」。
+        {
+            let lib_sep: Vec<models::LibModel> = self
+                .model_lib
+                .as_ref()
+                .map(|l| l.of_kind(models::Kind::Sep).cloned().collect())
+                .unwrap_or_default();
+            let mut first = true;
+            for item in lib_sep {
+                let mut label = item.name.clone();
+                for part in [&item.size, &item.format, &item.device] {
+                    if !part.is_empty() {
+                        label = format!("{label} · {part}");
+                    }
+                }
+                let key = format!("mllib:{}", item.model);
+                let confirm_delete = self
+                    .pending_model_delete
+                    .as_ref()
+                    .map(|(k, at)| *k == item.model && at.elapsed() < std::time::Duration::from_secs(4))
+                    .unwrap_or(false);
+                rows.push(model_win::Row {
+                    group: if first {
+                        "分轨分离".to_string()
+                    } else {
+                        String::new()
+                    },
+                    label,
+                    selected: false,
+                    key,
+                    status: item.status(),
+                    can_download: item.can_download(),
+                    can_delete: item.exists
+                        && item.state != "downloading"
+                        && item.state != "probing",
+                    confirm_delete,
+                });
+                first = false;
+            }
+        }
         let hint = match self.models.as_ref() {
             Some(cat) => {
                 let short = |kind: models::Kind| {
@@ -5945,7 +6605,7 @@ impl PlayerApp {
         let gb = |mb: i64| format!("{:.1} GB", mb as f64 / 1024.0);
         let stage = |st: &models::Stage, need_mb: i64| {
             let where_ = if st.on_gpu() { "显卡" } else { "CPU" };
-            let mut s = format!("{where_} · ngl {}", st.ngl);
+            let mut s = format!("{where_} · {} 层", st.ngl);
             if st.threads > 0 {
                 s.push_str(&format!(" · {} 线程", st.threads));
             }
@@ -5962,7 +6622,7 @@ impl PlayerApp {
             lines.push("显卡 没检测到可用的 NVIDIA 显卡（按 CPU 跑）".to_string());
         }
         let cpu = tidy(&plan.hw.cpu);
-        let mut sys = format!("CPU {}", if cpu.is_empty() { "未识别".to_string() } else { cpu });
+        let mut sys = format!("处理器 {}", if cpu.is_empty() { "未识别".to_string() } else { cpu });
         if plan.hw.cores > 0 {
             sys.push_str(&format!(" · {} 线程", plan.hw.cores));
         }
@@ -6041,7 +6701,10 @@ impl PlayerApp {
                 model_win::Cmd::Recheck => self.recheck_plan(),
                 model_win::Cmd::Pick(model) => {
                     if model == MUSIC_KEY {
-                        // 这不是识别/翻译权重，点了就进音乐生成视图
+                        // 这不是识别/翻译权重，点了就进音乐生成视图：
+                        // 落下的视频先停住，侧栏也切到「音乐」页跟着走
+                        self.pause_for_music();
+                        self.playlist_tab = 2;
                         self.music_view = true;
                         self.music_sel = None;
                         self.music_progress = None;
@@ -6049,7 +6712,26 @@ impl PlayerApp {
                     } else if let Some(file) = model.strip_prefix("music:") {
                         self.change_music_weight(file.to_string());
                     } else if let Some(name) = model.strip_prefix("mllib:") {
-                        self.pick_music_lib(name.to_string());
+                        let item = self
+                            .model_lib
+                            .as_ref()
+                            .and_then(|l| l.models.iter().find(|m| m.model == name))
+                            .cloned();
+                        if item.as_ref().is_some_and(|m| m.kind == models::Kind::Sep) {
+                            match item {
+                                Some(it) if it.exists => self.toast(
+                                    "分轨分离权重已就绪：在音乐列表右键一首歌选「分离分轨」"
+                                        .to_string(),
+                                ),
+                                Some(it) if it.can_download() => {
+                                    self.download_model(name.to_string())
+                                }
+                                Some(it) => self.toast(it.status()),
+                                None => {}
+                            }
+                        } else {
+                            self.pick_music_lib(name.to_string());
+                        }
                     } else {
                         self.pick_model(&model);
                     }
@@ -6066,15 +6748,21 @@ impl PlayerApp {
                     } else if let Some(file) = key.strip_prefix("music:") {
                         self.request_music_file_delete(file.to_string());
                     } else if let Some(name) = key.strip_prefix("mllib:") {
-                        let file = self
+                        let item = self
                             .model_lib
                             .as_ref()
-                            .and_then(|l| l.models.iter().find(|m| m.model == name).map(|m| m.file.clone()))
-                            .unwrap_or_default();
-                        if file.is_empty() {
-                            self.toast("这个权重没有可删的文件".to_string());
+                            .and_then(|l| l.models.iter().find(|m| m.model == name))
+                            .cloned();
+                        // 分轨分离权重归模型库管（models/ 下独立目录），走通用删除
+                        if item.as_ref().is_some_and(|m| m.kind == models::Kind::Sep) {
+                            self.request_model_delete(name.to_string());
                         } else {
-                            self.request_music_file_delete(file);
+                            let file = item.map(|m| m.file).unwrap_or_default();
+                            if file.is_empty() {
+                                self.toast("这个权重没有可删的文件".to_string());
+                            } else {
+                                self.request_music_file_delete(file);
+                            }
                         }
                     } else {
                         self.request_model_delete(key);
@@ -6124,6 +6812,8 @@ impl PlayerApp {
             Cmd::Models => UiAction::OpenModels,
             Cmd::SetLang(code) => UiAction::SetUiLang(code),
             Cmd::OpenHelp => UiAction::OpenHelp,
+            // 复制在 poll_settings_float 里就地处理（直接写剪贴板 + 轻提示），不到这一步
+            Cmd::Copy(_) => return None,
         })
     }
     /// 菜单该摆在哪（屏幕坐标，物理像素）。
@@ -6313,6 +7003,15 @@ impl PlayerApp {
         float.set_origin(x, y);
         float.show();
         for cmd in float.take_commands() {
+            // 复制类命令不走 UiAction：直接交给 egui 的剪贴板通道，并弹一句轻提示
+            if let settings_float::Cmd::Copy(text) = &cmd {
+                if let Some(g) = self.gui.as_ref() {
+                    let ctx = g.ctx.clone();
+                    ctx.copy_text(text.clone());
+                    self.toast(crate::i18n::tr("已复制"));
+                }
+                continue;
+            }
             if let Some(act) = self.settings_float_action(cmd) {
                 actions.push(act);
             }
@@ -6636,6 +7335,25 @@ impl PlayerApp {
         0
     }
 
+    /// 主窗口是不是真的最小化了。
+    ///
+    /// Windows 上以 `IsIconic` 为准：winit 的 `is_minimized()` 在
+    /// WM_SIZE 刚到的过渡帧里可能还没同步，而最小化时的客户区尺寸又
+    /// 不是 0×0（常见 160×28），不能靠尺寸猜。
+    fn window_is_minimized(&self) -> bool {
+        #[cfg(windows)]
+        {
+            let h = self.hwnd();
+            if h != 0 {
+                return unsafe { crate::win32::IsIconic(h as *mut std::ffi::c_void) };
+            }
+        }
+        self.window
+            .as_ref()
+            .and_then(|w| w.is_minimized())
+            .unwrap_or(false)
+    }
+
     /// 已做完的任务按「文件」打开：源片 + 它保存到磁盘的那份字幕。
     ///
     /// 命中（包括源片或字幕已经不在磁盘上）都返回 true，调用方不再进任务库。
@@ -6796,6 +7514,7 @@ impl PlayerApp {
             self.replace_table(None);
             self.table_load_in_flight = None;
         }
+        self.exit_music_view_for_media();
         let ep = self.backend.clone();
         let mut wb = workbench::Workbench::new(ep, job_id);
         wb.set_mode(&self.sub_display);
@@ -7609,7 +8328,12 @@ impl PlayerApp {
     }
 
     /// 关于页的信息行（标签都走 i18n，值保持官方写法）
-    fn about_rows(&self) -> Vec<(String, String)> {
+    ///
+    /// 分组：0 应用（版本 / 构建时间 / 作者 / 电子邮件 / QQ群）、
+    /// 1 技术栈（内核 / 界面 / 转录 / 翻译 / 后端 / 代码库）、
+    /// 2 服务（在线播放器；「网络中转」开关行由浮窗单独画在服务组末尾）。
+    fn about_rows(&self) -> Vec<settings_float::AboutRow> {
+        use settings_float::AboutRow;
         let t = crate::i18n::tr;
         // 在线数放在这里而不是顶栏：首发阶段人还少，天天看着一个 1 没意义，
         // 想查的时候在关于页看一眼就够。未接网时把话说明白，别让人以为"就我一个"。
@@ -7625,21 +8349,36 @@ impl PlayerApp {
         } else {
             format!("{} · {}", ys.online, t("未接入网络"))
         };
+        // 版本按 Cargo.toml 走，构建时间单独一行（编译时刻，精确到分钟就够）
+        let version = env!("CARGO_PKG_VERSION").to_string();
+        let build = env!("SUBPLAYER_BUILD");
+        let build_short = if build.len() >= 16 {
+            build[..16].to_string()
+        } else {
+            build.to_string()
+        };
+        let row = |group: u8, label: &str, value: String, copy: bool| AboutRow {
+            group,
+            label: label.to_string(),
+            value,
+            copy,
+        };
         // 中转状态（2026-12-08）：不再当关于页的普通信息行——它是个开关，
         // 由 settings_float 的关于页画成可点行（实验项，没有公网落点前
         // 只在本网段有实际作用），这里只留在线数这类纯读信息。
         vec![
-            // 版本按编译时刻走（年月日时分秒），每次构建自动更替
-            (t("版本").to_string(), env!("SUBPLAYER_BUILD").to_string()),
-            (t("作者").to_string(), "Phrixus".to_string()),
-            (t("电子邮件").to_string(), "hatm1860f@163.com".to_string()),
-            (t("QQ群").to_string(), "779839319".to_string()),
-            (t("内核").to_string(), "libmpv (mpv)".to_string()),
-            (t("界面").to_string(), "egui 0.38 · winit · glutin".to_string()),
-            (t("转录").to_string(), "Qwen3-ASR / Whisper".to_string()),
+            row(0, t("版本"), version, true),
+            row(0, t("构建时间"), build_short, false),
+            row(0, t("作者"), "Phrixus".to_string(), false),
+            row(0, t("电子邮件"), "hatm1860f@163.com".to_string(), true),
+            row(0, t("QQ群"), "779839319".to_string(), true),
+            row(1, t("内核"), "libmpv (mpv)".to_string(), false),
+            row(1, t("界面"), "egui 0.38 · winit · glutin".to_string(), false),
+            row(1, t("转录"), "Qwen3-ASR / Whisper".to_string(), false),
             // 翻译权重是可切的，别写死成一个型号——切到 9B 还显示 Hy-MT3 会让人以为没生效
-            (
-                t("翻译").to_string(),
+            row(
+                1,
+                t("翻译"),
                 self.models
                     .as_ref()
                     .and_then(|c| {
@@ -7652,10 +8391,11 @@ impl PlayerApp {
                     .filter(|d| !d.is_empty())
                     .map(|d| format!("{d} GGUF (llama.cpp)"))
                     .unwrap_or_else(|| "GGUF (llama.cpp)".to_string()),
+                false,
             ),
-            (t("后端").to_string(), "FastAPI + uvicorn".to_string()),
-            (t("代码库").to_string(), "Rust · egui · libmpv".to_string()),
-            (t("在线播放器").to_string(), online),
+            row(1, t("后端"), "FastAPI + uvicorn".to_string(), false),
+            row(1, t("代码库"), "Rust · egui · libmpv".to_string(), false),
+            row(2, t("在线播放器"), online, false),
         ]
     }
 
@@ -7743,6 +8483,9 @@ impl PlayerApp {
         let fbo = gui.video.fbo();
         if let Some(p) = self.player.as_mut() {
             p.render_into(&fbo, force);
+        }
+        if self.video_mode == VideoMode::RenderApi {
+            self.need_video_restore = false;
         }
         self.force_video_redraw = false;
 
@@ -7863,7 +8606,7 @@ impl PlayerApp {
             None => (0.0, 0.0, 100.0, false, true),
         };
         perf_phase("props", t, 8);
-        let mut t_state = Instant::now();
+        let t_state = Instant::now();
         // 工作台模式显示源文件名；独立模式显示本地文件名
         let media_name = if let Some(live) = self.live.as_ref() {
             format!("直播 · {}", live.label())
@@ -7946,6 +8689,9 @@ impl PlayerApp {
         // 顺序很重要：egui 采样的是纹理，纹理里得已经有画面。
         let video_img = self.prepare_video();
 
+        // 频谱柱：把上一帧到这一帧之间的起音/落音过渡算出来，再交给界面画
+        self.radio_meter_step();
+
         let wb_state = self.workbench.as_ref().and_then(|w| w.state());
         // 只有真正在跑的阶段才显示进度条：转录完/翻译完停在 100% 没意义
         let wb_running = matches!(
@@ -8021,6 +8767,73 @@ impl PlayerApp {
         } else {
             None
         };
+
+        // ---- 曲库多轨视图（生成的歌 = 一个工程：整曲 + 分轨） ----
+        let music_sel_song = self
+            .music_sel
+            .as_ref()
+            .and_then(|id| self.music.songs.iter().find(|s| &s.id == id));
+        let music_tracks_ready = music_sel_song.is_some_and(|s| !s.stems.is_empty());
+        let music_tracks = music_tracks_ready
+            && self.music_tracks_id.is_some()
+            && self.music_tracks_id.as_deref() == music_sel_song.map(|s| s.id.as_str());
+        let music_active_track: String = music_sel_song
+            .map(|s| {
+                if !s.file.is_empty() && same_media_path(&self.media, Path::new(&s.file)) {
+                    "master".to_string()
+                } else if let Some(st) = s
+                    .stems
+                    .iter()
+                    .find(|st| same_media_path(&self.media, Path::new(&st.file)))
+                {
+                    st.id.clone()
+                } else if self
+                    .music_mix_path
+                    .as_deref()
+                    .is_some_and(|m| same_media_path(&self.media, Path::new(m)))
+                {
+                    // 多选独奏叠出来的混音文件：具体是哪几条看 music_solo
+                    "__mix".to_string()
+                } else {
+                    String::new()
+                }
+            })
+            .unwrap_or_default();
+        let mut music_track_waves: Vec<(String, Option<std::sync::Arc<waveform::Waveform>>)> =
+            Vec::new();
+        if music_tracks {
+            if let Some(s) = music_sel_song {
+                let mut files: Vec<String> = Vec::new();
+                if !s.file.is_empty() {
+                    files.push(s.file.clone());
+                }
+                for st in &s.stems {
+                    files.push(st.file.clone());
+                }
+                for f in files {
+                    let w = self.track_waves.get(&f).cloned();
+                    if w.is_none()
+                        && !self.track_wave_loading.contains(&f)
+                        && Path::new(&f).is_file()
+                    {
+                        self.track_wave_loading.insert(f.clone());
+                        let ep = self.backend.clone();
+                        let tx = self.wave_tx.clone();
+                        let fp = f.clone();
+                        std::thread::spawn(move || {
+                            let q = format!("/api/waveform?path={}", percent_encode(&fp));
+                            let w = http::get(&ep, &q, None, Duration::from_secs(120))
+                                .ok()
+                                .filter(|r| r.status == 200)
+                                .and_then(|r| waveform::Waveform::parse(&r.body))
+                                .map(std::sync::Arc::new);
+                            let _ = tx.send((PathBuf::from(fp), w));
+                        });
+                    }
+                    music_track_waves.push((f, w));
+                }
+            }
+        }
 
         let st = UiState {
             media_name,
@@ -8118,6 +8931,8 @@ impl PlayerApp {
             live_radio: self.live.is_some() && self.live_radio,
             live_level: self.live_level,
             live_wave: self.live_wave.clone(),
+            radio_bars: self.radio_bars.clone(),
+            radio_peaks: self.radio_peaks.clone(),
             live_current: self.live_url.clone(),
             live_tab: self.live_tab,
             // 只有电视 / 广播页签要频道表；「直播」页签只放自己的直播
@@ -8188,13 +9003,43 @@ impl PlayerApp {
             music_score: self.music_score.clone(),
             music_score_tab: self.music_score_tab,
             music_score_paper: self.music_score_paper,
-            music_playing: self
-                .music_sel
-                .as_ref()
-                .and_then(|id| self.music.songs.iter().find(|s| &s.id == id))
-                .is_some_and(|s| {
-                    !s.file.is_empty() && same_media_path(&self.media, Path::new(&s.file))
-                }),
+            music_playing: music_sel_song.is_some_and(|s| self.media_is_song_audio(s)),
+            music_stem: music_sel_song
+                .map(|s| {
+                    if !self.media_is_song_audio(s) {
+                        return String::new();
+                    }
+                    // 正在播单条分轨：显示轨名
+                    if let Some(st) = s
+                        .stems
+                        .iter()
+                        .find(|st| same_media_path(&self.media, Path::new(&st.file)))
+                    {
+                        return st.label().to_string();
+                    }
+                    // 多选独奏（混音）：显示「钢琴 + 吉他」
+                    if !self.music_solo.is_empty() {
+                        let order = ["vocals", "drums", "bass", "guitar", "piano", "other"];
+                        let mut ids: Vec<&String> = self.music_solo.iter().collect();
+                        ids.sort_by_key(|id| {
+                            order.iter().position(|x| *x == id.as_str()).unwrap_or(99)
+                        });
+                        let names: Vec<&str> = ids
+                            .iter()
+                            .filter_map(|id| s.stems.iter().find(|st| &st.id == *id))
+                            .map(|st| st.label())
+                            .collect();
+                        return names.join(" + ");
+                    }
+                    String::new()
+                })
+                .unwrap_or_default(),
+            music_active_track,
+            music_solo: self.music_solo.clone(),
+            music_ended: self.music_ended,
+            music_tracks_ready,
+            music_tracks,
+            music_track_waves,
             music_repeat: self.music_repeat,
         };
 
@@ -8290,8 +9135,23 @@ impl PlayerApp {
         for act in actions {
             match act {
                 UiAction::TogglePlay => {
+                    // 选中的音乐已经播完：空格/播放键从头重播，而不是在结尾空 toggle 暂停
+                    let on_song = self
+                        .music_sel
+                        .as_ref()
+                        .and_then(|id| self.music.songs.iter().find(|s| &s.id == id))
+                        .is_some_and(|s| self.media_is_song_audio(s));
+                    let ended = on_song && self.at_music_end();
                     if let Some(p) = self.player.as_mut() {
-                        let _ = p.set_pause(!p.is_paused());
+                        if ended {
+                            let _ = p.seek(0.0);
+                            let _ = p.set_pause(false);
+                        } else {
+                            let _ = p.set_pause(!p.is_paused());
+                        }
+                    }
+                    if ended {
+                        self.music_ended = false;
                     }
                 }
                 UiAction::Seek(t) => self.seek_to(t, false, false),
@@ -8328,6 +9188,7 @@ impl PlayerApp {
                     if let Some(w) = self.window.as_ref() {
                         w.set_minimized(true);
                     }
+                    self.window_minimized = true;
                     // 浮窗是独立顶层窗口，主窗口最小化后它会留在桌面上，
                     // 跟着一起收起来。
                     #[cfg(windows)]
@@ -8383,20 +9244,33 @@ impl PlayerApp {
                 UiAction::OpenModels => self.open_model_win(),
                 UiAction::SetPlaylistTab(tab) => {
                     self.playlist_tab = tab.min(2);
-                    // 播放和直播是两条独立的线：切到直播页就把本地视频收掉（画面别留着），
-                    // 反过来回到播放页时直播也停掉，别让两边的画面/声音串在一起。
-                    if tab == 1 && self.live.is_none() {
-                        self.stop_video_for_live_tab();
-                    } else if tab == 0 && self.live.is_some() {
-                        self.stop_live();
+                    // 视频 / 直播 / 音乐是三条独立的线：切走时把上一条线的声音收干净，
+                    // 底栏按钮只控制当前这一条的媒体。
+                    if tab != 2 && self.music_view {
+                        self.music_view = false;
+                    }
+                    if tab == 0 {
+                        // 从音乐页回视频：停下音乐，把进音乐页之前的视频按原位置装回来（暂停态）；
+                        // 正在直播的话则把直播收掉（和原来一致）
+                        self.restore_video_after_music();
+                        if self.live.is_some() {
+                            self.stop_live();
+                        }
+                    } else if tab == 1 {
+                        // 去直播页：音乐声音不能留着；没有直播在放时把本地媒体一并收掉
+                        if self.media_is_library_music() {
+                            self.clear_loaded_media();
+                            self.music_ended = false;
+                            self.music_prev_video = None;
+                        }
+                        if self.live.is_none() {
+                            self.stop_video_for_live_tab();
+                        }
                     }
                     // 切到音乐页就把曲库刷一遍：那边可能刚生成完
                     if tab == 2 {
                         self.pause_for_music();
                         self.music_poll_at = Instant::now();
-                    } else if self.music_view {
-                        // 回到播放/直播页就把主画面还给视频
-                        self.music_view = false;
                     }
                 }
                 // ---- ACE Music 音乐生成 ----
@@ -8418,6 +9292,13 @@ impl PlayerApp {
                     // 这里以前会顺手 play_music_file，同一首歌再点一下就成了暂停，
                     // 表现就是「点界面任何地方歌都断」。
                     if let Some(song) = self.music.songs.get(i) {
+                        // 换了一首歌就回到生成表单；点的是同一首就别把人从多轨视图里踢出去
+                        if self.music_sel.as_deref() != Some(song.id.as_str()) {
+                            self.music_tracks_id = None;
+                            // 独奏选择是跟着歌走的，换歌清零
+                            self.music_solo.clear();
+                            self.music_mix_path = None;
+                        }
                         self.music_sel = Some(song.id.clone());
                         self.music_view = true;
                         self.music_progress = None;
@@ -8426,6 +9307,11 @@ impl PlayerApp {
                 }
                 UiAction::NewMusic => {
                     self.music_sel = None;
+                    self.music_tracks_id = None;
+                    self.music_score = None;
+                    self.music_solo.clear();
+                    self.music_mix_path = None;
+                    self.music_ended = false;
                     self.music_view = true;
                     self.music_progress = None;
                     self.music_poll_at = Instant::now();
@@ -8470,35 +9356,24 @@ impl PlayerApp {
                         MusicRepeat::All => MusicRepeat::Off,
                     };
                 }
-                UiAction::MusicPlay(i) => {
+                UiAction::MusicPlay(i) => self.start_music_song(i, true),
+                UiAction::MusicPlayMaster(i) => self.start_music_song(i, false),
+                UiAction::MusicSoloToggle(i, lane) => self.toggle_music_solo(i, &lane),
+                UiAction::MusicSeparate(i) => {
                     let Some(song) = self.music.songs.get(i).cloned() else {
                         continue;
                     };
-                    // 点播放就该出声：本地没 mp3 就先悄悄取回来再放，别让人多按一次
-                    let mut path = song.file.clone();
-                    if path.is_empty() {
-                        if !matches!(song.status.as_str(), "complete" | "stopped" | "paused") {
-                            self.toast("还在生成，完成后会自动取回来");
-                            continue;
-                        }
-                        self.music_busy = true;
-                        let ep = self.backend.clone();
-                        match music::save(&ep, &song.id) {
-                            Ok(p) => {
-                                path = p;
-                                if let Ok(st) = music::State::load(&ep) {
-                                    self.music = st;
-                                }
+                    let ep = self.backend.clone();
+                    match music::separate(&ep, &song.id) {
+                        Ok(()) => {
+                            self.toast("开始分离分轨（BS-RoFormer-SW 六轨 GGUF，Vulkan 显卡加速），完成后列在这首歌下面");
+                            if let Ok(st) = music::State::load(&ep) {
+                                self.music = st;
                             }
-                            Err(e) => {
-                                self.music_busy = false;
-                                self.toast(format!("取音频失败：{e}"));
-                                continue;
-                            }
+                            self.music_poll_at = Instant::now();
                         }
-                        self.music_busy = false;
+                        Err(e) => self.toast(format!("分轨失败：{e}")),
                     }
-                    self.play_music_file(&path);
                 }
                 UiAction::MusicDelete(i) => {
                     let Some(song) = self.music.songs.get(i).cloned() else {
@@ -8510,6 +9385,12 @@ impl PlayerApp {
                             if self.music_sel.as_deref() == Some(song.id.as_str()) {
                                 self.music_sel = None;
                                 self.music_progress = None;
+                                self.music_solo.clear();
+                                self.music_mix_path = None;
+                                self.music_ended = false;
+                            }
+                            if self.music_tracks_id.as_deref() == Some(song.id.as_str()) {
+                                self.music_tracks_id = None;
                             }
                             self.toast("已从曲库删除");
                             if let Ok(st) = music::State::load(&ep) {
@@ -8579,10 +9460,34 @@ impl PlayerApp {
                     }
                 }
                 UiAction::MusicRenameCancel => self.music_rename_on = false,
+                UiAction::MusicTracksOpen(i) => {
+                    let Some(song) = self.music.songs.get(i).cloned() else {
+                        continue;
+                    };
+                    if song.stems.is_empty() {
+                        self.toast("这首歌还没有分轨：先右键「分离分轨」");
+                        continue;
+                    }
+                    // 多轨视图是音乐页里的另一个视图：进来就把视频声音停掉
+                    if self.music_sel.as_deref() != Some(song.id.as_str()) {
+                        self.music_solo.clear();
+                        self.music_mix_path = None;
+                    }
+                    self.music_sel = Some(song.id.clone());
+                    self.music_view = true;
+                    self.music_tracks_id = Some(song.id);
+                    self.music_score = None;
+                    self.music_rename_on = false;
+                    self.music_progress = None;
+                    self.music_poll_at = Instant::now();
+                    self.pause_for_music();
+                }
+                UiAction::MusicTracksClose => self.music_tracks_id = None,
                 UiAction::MusicScoreOpen(i) => {
                     let Some(song) = self.music.songs.get(i).cloned() else {
                         continue;
                     };
+                    self.music_tracks_id = None;
                     let ep = self.backend.clone();
                     match music::score(&ep, &song.id) {
                         Ok(text) if !text.trim().is_empty() => {
@@ -8673,6 +9578,7 @@ impl PlayerApp {
                             self.toast("这条还在转录：先点卡片上的「取消任务」，停下后再移除");
                             continue;
                         }
+                        clear_last_job_if(&task.job_id);
                         self.jobs.request_action(&self.backend, &task.job_id, "delete");
                     }
                     self.remove_playlist_item(i);
@@ -8939,6 +9845,7 @@ impl PlayerApp {
                 }
                 UiAction::TranslateJob(lang) => self.submit_translate(lang),
                 UiAction::TranslateCue(row) => self.spawn_cue_translate(row),
+                UiAction::TranslateCues(rows) => self.spawn_cues_translate(rows),
                 UiAction::RetrySave => {
                     let ep = self.backend.clone();
                     if let Some(t) = self.table.as_mut() {
@@ -9048,6 +9955,8 @@ impl PlayerApp {
                             Some(i) if i > row => Some(i - 1),
                             other => other,
                         };
+                        t.sel = None;
+                        t.sel_rows.clear();
                     }
                     // 正在编辑的那句被删了就退出编辑；删的是前面的句子则行号前移，
                     // 否则输入框会突然套到下一句的文字上
@@ -9065,6 +9974,47 @@ impl PlayerApp {
                         other => other,
                     };
                     self.toast("已删除这一句");
+                }
+                // 字幕表多选后一次删除：删掉选中的所有行，并同步所有行号状态
+                UiAction::DeleteCues(rows) => {
+                    self.timeline_menu_target = None;
+                    let table_len = self.table.as_ref().map(|t| t.rows.len()).unwrap_or(0);
+                    let mut removed: Vec<usize> = rows
+                        .into_iter()
+                        .filter(|&i| i < table_len)
+                        .collect();
+                    removed.sort_unstable();
+                    removed.dedup();
+                    let deleted = self
+                        .table
+                        .as_mut()
+                        .map(|t| t.delete_rows(&removed))
+                        .unwrap_or(false);
+                    if !deleted {
+                        self.toast("所选句子删不掉：至少要留一句，或者是 ASS 字幕（请转成 SRT）");
+                        continue;
+                    }
+                    let shift = |i: usize| -> Option<usize> {
+                        if removed.binary_search(&i).is_ok() {
+                            None
+                        } else {
+                            let before = removed.partition_point(|&x| x < i);
+                            Some(i - before)
+                        }
+                    };
+                    if let Some(t) = self.table.as_mut() {
+                        t.editing_row = t.editing_row.and_then(shift);
+                        t.sel = None;
+                        t.sel_rows.clear();
+                    }
+                    if let Some((i, a, b)) = self.caption_snapshot.take() {
+                        match shift(i) {
+                            Some(j) => self.caption_snapshot = Some((j, a, b)),
+                            None => self.caption_editing = false,
+                        }
+                    }
+                    self.timeline_row = self.timeline_row.and_then(shift);
+                    self.toast(format!("已删除所选 {} 句", removed.len()));
                 }
             }
         }
@@ -9104,8 +10054,34 @@ impl PlayerApp {
         // 下限保护：尺寸非法时别去动 mpv 的子窗口。
         // （展开/收起播放列表时矩形会瞬间变小，mpv 拿到 0 或负尺寸会出问题）
         if self.video_mode == VideoMode::Legacy && rect.w >= 16 && rect.h >= 16 {
+            // 最小化时 mpv 的 D3D 子窗口会停掉，还原后必须重新显示并重画，
+            // 否则子窗口虽然还在原位置，里面却一直是黑的。
+            if self.need_video_restore {
+                self.need_video_restore = false;
+                if std::env::var_os("SUBT_RESTORE_TRACE").is_some() {
+                    eprintln!(
+                        "[restore] legacy restore rect=({},{} {}x{})",
+                        rect.x, rect.y, rect.w, rect.h
+                    );
+                }
+                if let Some(host) = self.video_host.as_mut() {
+                    host.restore(rect);
+                }
+                if let Some(gui) = self.gui.as_mut() {
+                    gui.video_rect = rect;
+                }
+                if let Some(p) = self.player.as_mut() {
+                    p.refresh_video();
+                }
+            }
             if let Some(host) = self.video_host.as_mut() {
                 if rect != self.gui.as_ref().unwrap().video_rect {
+                    if std::env::var_os("SUBT_RESTORE_TRACE").is_some() {
+                        eprintln!(
+                            "[restore] host.set_rect ({},{} {}x{})",
+                            rect.x, rect.y, rect.w, rect.h
+                        );
+                    }
                     host.set_rect(rect);
                     self.gui.as_mut().unwrap().video_rect = rect;
                 }
@@ -9250,19 +10226,13 @@ fn clamp_window_size(preferred: (f32, f32), work_area: Option<(f32, f32)>) -> (f
 
 #[cfg(windows)]
 fn initial_window_size() -> (f32, f32) {
-    #[repr(C)]
-    struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
-    #[link(name = "user32")]
-    extern "system" {
-        fn SystemParametersInfoW(action: u32, param: u32, data: *mut Rect, win_ini: u32) -> i32;
-    }
     // SPI_GETWORKAREA = 0x0030：主显示器工作区，不含任务栏。
-    let mut work = Rect { left: 0, top: 0, right: 0, bottom: 0 };
-    let ok = unsafe { SystemParametersInfoW(0x0030, 0, &mut work, 0) != 0 };
+    let mut work = crate::win_util::RECT::default();
+    let ok = unsafe { crate::win32::SystemParametersInfoW(0x0030, 0, &mut work, 0) != 0 };
     let area = if ok {
         // winit 的 LogicalSize 会按窗口所在显示器的 scale factor 解释；
         // 系统工作区是物理像素，主显示器 DPI 可通过下面的 API 换算。
-        let dpi = unsafe { GetDpiForSystem() }.max(96) as f32;
+        let dpi = unsafe { crate::win32::GetDpiForSystem() }.max(96) as f32;
         Some((
             (work.right - work.left) as f32 * 96.0 / dpi,
             (work.bottom - work.top) as f32 * 96.0 / dpi,
@@ -9273,11 +10243,6 @@ fn initial_window_size() -> (f32, f32) {
     clamp_window_size((1280.0, 800.0), area)
 }
 
-#[cfg(windows)]
-#[link(name = "user32")]
-extern "system" {
-    fn GetDpiForSystem() -> u32;
-}
 
 #[cfg(not(windows))]
 fn initial_window_size() -> (f32, f32) {
@@ -9295,40 +10260,7 @@ fn initial_window_size() -> (f32, f32) {
 /// 全屏必须清掉——否则整屏播放时四个角会露出桌面。
 #[cfg(windows)]
 fn set_window_corner(hwnd: isize, round: bool) {
-    #[repr(C)]
-    #[derive(Default)]
-    struct Rect {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
-    }
-    #[link(name = "user32")]
-    extern "system" {
-        fn GetClientRect(hwnd: *mut std::ffi::c_void, rect: *mut Rect) -> bool;
-        fn SetWindowRgn(
-            hwnd: *mut std::ffi::c_void,
-            rgn: *mut std::ffi::c_void,
-            redraw: bool,
-        ) -> i32;
-        fn CreateRoundRectRgn(
-            l: i32,
-            t: i32,
-            r: i32,
-            b: i32,
-            ew: i32,
-            eh: i32,
-        ) -> *mut std::ffi::c_void;
-    }
-    #[link(name = "dwmapi")]
-    extern "system" {
-        fn DwmSetWindowAttribute(
-            hwnd: *mut std::ffi::c_void,
-            attr: u32,
-            value: *const std::ffi::c_void,
-            size: u32,
-        ) -> i32;
-    }
+    use crate::win_util::RECT;
     // DWMWA_WINDOW_CORNER_PREFERENCE = 33
     const DWMWA_CORNER: u32 = 33;
     const DO_NOT_ROUND: i32 = 1;
@@ -9342,22 +10274,33 @@ fn set_window_corner(hwnd: isize, round: bool) {
     }
     unsafe {
         let pref = if round { ROUND } else { DO_NOT_ROUND };
-        let dwm_ok = DwmSetWindowAttribute(h, DWMWA_CORNER, &pref as *const i32 as *const _, 4) >= 0;
+        let dwm_ok = crate::win32::DwmSetWindowAttribute(
+            h,
+            DWMWA_CORNER,
+            &pref as *const i32 as *const _,
+            4,
+        ) >= 0;
         if dwm_ok {
             // DWM 接管了；清掉可能残留的区域，别叠两层裁剪
-            SetWindowRgn(h, std::ptr::null_mut(), true);
+            crate::win32::SetWindowRgn(h, std::ptr::null_mut(), true);
             return;
         }
         if round {
-            let mut rc = Rect::default();
-            if GetClientRect(h, &mut rc) {
+            let mut rc = RECT::default();
+            if crate::win32::GetClientRect(h, &mut rc) {
                 let (w, hgt) = (rc.right - rc.left, rc.bottom - rc.top);
-                let rgn =
-                    CreateRoundRectRgn(0, 0, w + 1, hgt + 1, FALLBACK_R * 2, FALLBACK_R * 2);
-                SetWindowRgn(h, rgn, true);
+                let rgn = crate::win32::CreateRoundRectRgn(
+                    0,
+                    0,
+                    w + 1,
+                    hgt + 1,
+                    FALLBACK_R * 2,
+                    FALLBACK_R * 2,
+                );
+                crate::win32::SetWindowRgn(h, rgn, true);
             }
         } else {
-            SetWindowRgn(h, std::ptr::null_mut(), true);
+            crate::win32::SetWindowRgn(h, std::ptr::null_mut(), true);
         }
     }
 }
@@ -9570,7 +10513,9 @@ impl ApplicationHandler for PlayerApp {
             // （置顶 / 最小化 / 最大化 / 全屏 / 关闭）。
             // 拖动由顶层开始拖、改大小由 ui.rs 的 8 条拖边区接管。
             .with_decorations(false)
-            .with_min_inner_size(winit::dpi::LogicalSize::new(720.0, 480.0))
+            // 起手给一个宽松的下限；真正的下限由 ui.rs 按「右侧那栏开没开」
+            // 动态下发（关栏 420×260，开栏 720×480），竖屏视频才能缩到手机比例。
+            .with_min_inner_size(winit::dpi::LogicalSize::new(420.0, 260.0))
             .with_inner_size(winit::dpi::LogicalSize::new(initial_size.0, initial_size.1));
         // 任务栏 / Alt+Tab 的图标：无边框窗口没有系统标题栏，只能从这里给
         match winit::window::Icon::from_rgba(ICON_RGBA.to_vec(), 64, 64) {
@@ -9620,6 +10565,10 @@ impl ApplicationHandler for PlayerApp {
 
         // 四角小圆角：Win11 交给 DWM（缩放、DPI、最大化都自动跟）
         set_window_corner(hwnd as isize, true);
+
+        // 拖边改大小的自定义循环（win_resize.rs）要知道操作的是哪个窗口
+        #[cfg(windows)]
+        win_resize::attach(hwnd as isize);
 
         // ---- 建 OpenGL 上下文（egui 用）----
         let gui = match create_gui(elwt, &window) {
@@ -9683,6 +10632,11 @@ impl ApplicationHandler for PlayerApp {
         // 先加载一次命令行给的媒体
         self.player = Some(player);
         self.window = Some(window);
+        // 记下起手尺寸：第一次拖边框时才有「旧尺寸」可算缩放比
+        if let Some(w) = self.window.as_ref() {
+            let s = w.inner_size();
+            self.last_client = Some((s.width, s.height));
+        }
         self.gui = Some(gui);
         // 空画面的 logo 纹理：gui 建好之后才有 egui 上下文可挂
         self.logo = self.gui.as_ref().and_then(|g| g.logo.clone());
@@ -9762,12 +10716,69 @@ impl ApplicationHandler for PlayerApp {
                 }
             }
             WindowEvent::Resized(size) => {
+                // Windows 最小化时客户区不一定变 0×0，常见的是一个极小的
+                // 「图标尺寸」（如 160×28）。只看 0×0 会把它当成一次普通缩放，
+                // 把视频子窗口按比例放大到离谱的尺寸；所以用系统真实的最小化状态判断。
+                let iconic = self.window_is_minimized();
+                if std::env::var_os("SUBT_RESTORE_TRACE").is_some() {
+                    eprintln!(
+                        "[restore] Resized {}x{} iconic={} minimized={} need={}",
+                        size.width,
+                        size.height,
+                        iconic,
+                        self.window_minimized,
+                        self.need_video_restore
+                    );
+                }
+                if iconic || size.width == 0 || size.height == 0 {
+                    self.window_minimized = true;
+                    // 最小化时不做按比例预估，也不把 last_client 写成图标尺寸；
+                    // 等真正还原后的真实尺寸到来时再走恢复流程。
+                    if let Some(g) = self.gui.as_mut() {
+                        use glutin::surface::GlSurface;
+                        let w = std::num::NonZeroU32::new(size.width.max(1)).unwrap();
+                        let h = std::num::NonZeroU32::new(size.height.max(1)).unwrap();
+                        g.surface.resize(&g.context, w, h);
+                    }
+                    return;
+                }
+                if self.window_minimized {
+                    self.window_minimized = false;
+                    self.force_video_redraw = true;
+                    self.need_video_restore = true;
+                }
                 // 尺寸变了，GL surface 要跟上
                 if let Some(g) = self.gui.as_mut() {
                     use glutin::surface::GlSurface;
                     let w = std::num::NonZeroU32::new(size.width.max(1)).unwrap();
                     let h = std::num::NonZeroU32::new(size.height.max(1)).unwrap();
                     g.surface.resize(&g.context, w, h);
+                }
+                // 拖边框时 Windows 连发 WM_SIZE，中间等不到下一帧 egui 布局：
+                // 画面子窗口还停在旧尺寸，露出来的那一圈就是黑边。
+                // 这里按新旧客户区的比例先把子窗口挪过去（下一帧再被精确布局覆盖），
+                // 顺带立刻请求一帧，整条界面跟着一起动。
+                let old = self.last_client.replace((size.width, size.height));
+                if let (Some((ow, oh)), Some(g)) = (old, self.gui.as_ref()) {
+                    if ow > 0 && oh > 0 && (ow, oh) != (size.width, size.height) {
+                        let r = g.video_rect;
+                        let sx = size.width as f32 / ow as f32;
+                        let sy = size.height as f32 / oh as f32;
+                        let scaled = HostRect {
+                            x: (r.x as f32 * sx).round() as i32,
+                            y: (r.y as f32 * sy).round() as i32,
+                            w: (r.w as f32 * sx).round() as i32,
+                            h: (r.h as f32 * sy).round() as i32,
+                        };
+                        if scaled.w >= 16 && scaled.h >= 16 {
+                            if let Some(host) = self.video_host.as_mut() {
+                                host.set_rect(scaled);
+                            }
+                        }
+                    }
+                }
+                if let Some(w) = self.window.as_ref() {
+                    w.request_redraw();
                 }
                 // Win10 的兜底圆角是区域裁剪，尺寸一变就得按新客户区重设；
                 // Win11 走 DWM，这次调用里面直接返回，几乎没有开销。
@@ -9825,6 +10836,59 @@ impl ApplicationHandler for PlayerApp {
         // 末尾按「开始时间 + 一个显示间隔」调度，避免把绘制/垂直同步耗时
         // 额外加到固定 sleep 上（否则 60Hz + 33ms 会变成约 50ms 一帧）。
         self.frame_started = Instant::now();
+        // 最小化期间有些系统路径不发 0×0 的 Resized，这里按窗口真实状态兜底：
+        // 一旦从未最小化变成已最小化，或反过来，就记下状态转换。
+        let minimized = self.window_is_minimized();
+        if minimized {
+            self.window_minimized = true;
+        } else if self.window_minimized {
+            self.window_minimized = false;
+            self.force_video_redraw = true;
+            self.need_video_restore = true;
+            if std::env::var_os("SUBT_RESTORE_TRACE").is_some() {
+                eprintln!("[restore] about_to_wait detected restore");
+            }
+        }
+        // 拖边改大小：按这一帧的鼠标位置把窗口摆过去（见 win_resize.rs）。
+        // 必须排在画 UI 之前——这一帧的排版、GL 绘制和 mpv 子窗口就都直接
+        // 按新尺寸走，不会出现「窗口已经变大、内容还停在旧尺寸」的黑边。
+        #[cfg(windows)]
+        {
+            // 全屏 / 最大化时不挂拖边（egui 那边也是同样条件）
+            let resizable = !self.fullscreen
+                && !self
+                    .window
+                    .as_ref()
+                    .is_some_and(|w| w.is_maximized());
+            // 先收「刚按在窗口边带上」的按下（视频子窗口盖住的左右两边
+            // egui 收不到，只能全局判），再按这一帧的鼠标位置摆窗口
+            let ppp = self
+                .gui
+                .as_ref()
+                .map(|g| g.ctx.pixels_per_point())
+                .unwrap_or(1.0);
+            let m = ui::min_inner_size(self.show_playlist, self.edit_mode);
+            win_resize::poll_press((m.x * ppp, m.y * ppp), ppp, resizable);
+            if win_resize::tick() {
+                // 窗口已经挪好：客户区尺寸当场同步给 last_client，下一轮补发的
+                // Resized 事件看到新旧尺寸相同，就会跳过「按比例预估子窗口」那一支
+                // （那一支是给系统拖边时没帧可画准备的，自己拖边时每帧都在重排）。
+                if let Some(w) = self.window.as_ref() {
+                    let s = w.inner_size();
+                    self.last_client = Some((s.width, s.height));
+                    if let Some(g) = self.gui.as_mut() {
+                        use glutin::surface::GlSurface;
+                        if let (Some(nw), Some(nh)) = (
+                            std::num::NonZeroU32::new(s.width.max(1)),
+                            std::num::NonZeroU32::new(s.height.max(1)),
+                        ) {
+                            g.surface.resize(&g.context, nw, nh);
+                        }
+                    }
+                }
+                set_window_corner(self.hwnd(), !self.fullscreen);
+            }
+        }
         self.poll_style_results();
         self.poll_models_results();
         self.tick_model_lib();
@@ -9961,16 +11025,42 @@ impl ApplicationHandler for PlayerApp {
                             let key = self.position_key.clone();
                             self.positions.forget(&key);
                             self.positions.save();
+                            clear_last_played_if_matches(&key);
                         }
                         // 放完的是一首歌：按音乐栏选的方式接着来
                         if reason == crate::mpv::ffi::MPV_END_FILE_REASON_EOF {
-                            if let Some(i) = self.current_music_index() {
+                            // 正在放的是选中这首歌的音频（整曲/分轨/独奏混音）：先记「已播完」，
+                            // 若后面真的重播或接了下一首，会把标记清掉；没清掉就停在结尾等再按播放
+                            let song_here = self
+                                .music_sel
+                                .as_ref()
+                                .and_then(|id| self.music.songs.iter().find(|s| &s.id == id))
+                                .is_some_and(|s| self.media_is_song_audio(s));
+                            if song_here {
+                                self.music_ended = true;
+                            }
+                            // 放完的是一条分轨：单曲循环才重播，顺序/列表都不接下一首整歌
+                            let on_stem = self.music.songs.iter().any(|s| {
+                                s.stems
+                                    .iter()
+                                    .any(|st| same_media_path(&self.media, Path::new(&st.file)))
+                            });
+                            if on_stem {
+                                if self.music_repeat == MusicRepeat::One {
+                                    if let Some(p) = self.player.as_mut() {
+                                        let _ = p.seek(0.0);
+                                        let _ = p.set_pause(false);
+                                    }
+                                    self.music_ended = false;
+                                }
+                            } else if let Some(i) = self.current_music_index() {
                                 match self.music_repeat {
                                     MusicRepeat::One => {
                                         if let Some(p) = self.player.as_mut() {
                                             let _ = p.seek(0.0);
                                             let _ = p.set_pause(false);
                                         }
+                                        self.music_ended = false;
                                     }
                                     MusicRepeat::Off => self.advance_music(i, false),
                                     MusicRepeat::All => self.advance_music(i, true),
@@ -10606,6 +11696,7 @@ fn run() -> Result<()> {
         window: None,
         player: None,
         video_host: None,
+        last_client: None,
         dll,
         media: args.media.clone(),
         subtitle: args.subtitle.clone(),
@@ -10720,6 +11811,13 @@ fn run() -> Result<()> {
         local_translate_lang: None,
         wave_tx,
         wave_rx,
+        track_waves: std::collections::HashMap::new(),
+        track_wave_loading: std::collections::HashSet::new(),
+        music_tracks_id: None,
+        music_solo: Vec::new(),
+        music_mix_path: None,
+        music_ended: false,
+        music_prev_video: None,
         local_translate_done: 0,
         local_translate_total: 0,
         table_generation: 0,
@@ -10805,6 +11903,9 @@ fn run() -> Result<()> {
         live_bps: 0.0,
         live_level: 0.0,
         live_wave: Vec::new(),
+        radio_bars: Vec::new(),
+        radio_peaks: Vec::new(),
+        radio_meter_at: Instant::now(),
         live_level_due: Instant::now(),
         live_level_in_flight: false,
         live_speed_due: Instant::now(),
@@ -10828,6 +11929,8 @@ fn run() -> Result<()> {
         last_seek_target: None,
         pending_seek_target: None,
         force_video_redraw: true,
+        window_minimized: false,
+        need_video_restore: false,
         frame_started: Instant::now(),
         frame_interval: Duration::from_millis(16),
         perf_stats_at: Instant::now(),
@@ -10886,6 +11989,7 @@ impl PlayerApp {
             window: None,
             player: None,
             video_host: None,
+        last_client: None,
             dll: PathBuf::new(),
             media: PathBuf::new(),
             subtitle: None,
@@ -10988,6 +12092,13 @@ impl PlayerApp {
             local_translate_lang: None,
             wave_tx,
             wave_rx,
+            track_waves: std::collections::HashMap::new(),
+            track_wave_loading: std::collections::HashSet::new(),
+            music_tracks_id: None,
+            music_solo: Vec::new(),
+            music_mix_path: None,
+            music_ended: false,
+            music_prev_video: None,
             local_translate_done: 0,
             local_translate_total: 0,
             table_generation: 0,
@@ -11073,6 +12184,9 @@ impl PlayerApp {
             live_bps: 0.0,
             live_level: 0.0,
             live_wave: Vec::new(),
+            radio_bars: Vec::new(),
+            radio_peaks: Vec::new(),
+            radio_meter_at: Instant::now(),
             live_level_due: Instant::now(),
             live_level_in_flight: false,
             live_speed_due: Instant::now(),
@@ -11098,6 +12212,8 @@ impl PlayerApp {
             last_seek_target: None,
             pending_seek_target: None,
             force_video_redraw: true,
+            window_minimized: false,
+            need_video_restore: false,
             frame_started: Instant::now(),
             frame_interval: Duration::from_millis(16),
             perf_stats_at: Instant::now(),
@@ -11369,6 +12485,7 @@ mod tests {
             scroll_to: None,
             current: None,
             sel: None,
+            sel_rows: Vec::new(),
             target_lang: "zh".into(),
             save_fmt: table::SAVE_FMT_DEFAULT.into(),
             save_kind: table::SAVE_KIND_DEFAULT.into(),

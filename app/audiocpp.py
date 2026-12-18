@@ -38,6 +38,11 @@ VARIANT_ORDER = (
 PORT = 23865
 HOST = f"http://127.0.0.1:{PORT}"
 MODEL_ID = "ace_music"
+# 分轨：audio.cpp 自带的 BS-RoFormer-SW 六轨 GGUF（和音乐生成共用同一个服务，
+# max_loaded_models=1，切模型时自动卸载另一个，省显存）
+SEP_MODEL_ID = "bs_roformer"
+SEP_MODELS = os.path.join(ROOT, "models", "BS-RoFormer-SW-GGUF")
+SEP_WEIGHT = os.path.join(SEP_MODELS, "bs-roformer-sw-q8_0.gguf")
 
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _LOCK = threading.Lock()
@@ -116,6 +121,11 @@ def weight() -> str:
     return os.path.join(MODELS, name) if name else ""
 
 
+def sep_weight() -> str:
+    """BS-RoFormer-SW 六轨分轨权重；缺失返回空串。"""
+    return SEP_WEIGHT if os.path.isfile(SEP_WEIGHT) else ""
+
+
 def weights() -> tuple[bool, int]:
     path = weight()
     if not path:
@@ -154,6 +164,26 @@ def _backend() -> str:
 
 
 def _config_body() -> dict:
+    models: list[dict] = []
+    if weight():
+        models.append({
+            "id": MODEL_ID,
+            "family": "ace_music",
+            "path": weight().replace("\\", "/"),
+            "task": "gen",
+            "mode": "streaming",
+            # 8 GB 卡：文本编码器放 CPU、解码分片 64 帧，峰值能压到 6.4 GB
+            "session_options": {"mem_saver": True},
+        })
+    sep = sep_weight()
+    if sep:
+        models.append({
+            "id": SEP_MODEL_ID,
+            "family": "bs_roformer",
+            "path": sep.replace("\\", "/"),
+            "task": "sep",
+            "mode": "offline",
+        })
     return {
         "host": "127.0.0.1",
         "port": PORT,
@@ -163,18 +193,21 @@ def _config_body() -> dict:
         "lazy_load": True,
         "max_loaded_models": 1,
         "ui": False,
-        "models": [
-            {
-                "id": MODEL_ID,
-                "family": "ace_music",
-                "path": weight().replace("\\", "/"),
-                "task": "gen",
-                "mode": "streaming",
-                # 8 GB 卡：文本编码器放 CPU、解码分片 64 帧，峰值能压到 6.4 GB
-                "session_options": {"mem_saver": True},
-            }
-        ],
+        "models": models,
     }
+
+
+def configured_ids() -> set[str]:
+    """正在跑的服务里挂了哪些模型 id（config 是起服务时读的，后下的权重要重开才认识）。"""
+    try:
+        data = _get("/v1/models", timeout=3.0)
+    except (OSError, ValueError, urlerr.HTTPError):
+        return set()
+    out: set[str] = set()
+    for item in data.get("data") or []:
+        if isinstance(item, dict) and item.get("id"):
+            out.add(str(item["id"]))
+    return out
 
 
 # ---------- HTTP ----------
@@ -222,17 +255,49 @@ def _mark_running() -> None:
     _HEALTH.update(ok=True, known=True, at=time.time())
 
 
-def start() -> None:
-    """起服务，等 /health 通。模型是懒加载，这里只等进程起来。"""
+def start(require_id: str = "") -> None:
+    """起服务，等 /health 通。模型是懒加载，这里只等进程起来。
+
+    require_id 指定这次要用的模型：如果服务已经在跑但当时配置里没有这份权重
+    （例如服务起来后才下载完模型），会重启服务重新读配置。
+    """
     global _PROC
     with _LOCK:
         if running(force=True):
-            return
+            if not require_id or require_id in configured_ids():
+                _mark_running()
+                return
+            # 运行中的配置没有要用的模型：收掉，按最新权重重起
+            try:
+                _post("/v1/tasks/unload_all_models", {})
+            except (OSError, ValueError, urlerr.HTTPError):
+                pass
+            if _PROC is not None:
+                try:
+                    _PROC.terminate()
+                    _PROC.wait(timeout=8)
+                except (OSError, subprocess.TimeoutExpired):
+                    try:
+                        _PROC.kill()
+                    except OSError:
+                        pass
+                _PROC = None
+            _HEALTH.update(ok=False, known=True, at=time.time())
         path = exe()
         if not path:
             raise RuntimeError("没找到 audiocpp_server.exe（tools/audiocpp 下）")
-        if not weight():
-            raise RuntimeError("没找到 ace-music-v1-flash-q8_0.gguf（models/ace-music-v1-flash 下）")
+        entries = _config_body()["models"]
+        ids = {m["id"] for m in entries}
+        if require_id and require_id not in ids:
+            if require_id == MODEL_ID:
+                raise RuntimeError("没找到 ace-music-v1-flash-q8_0.gguf（models/ace-music-v1-flash 下）")
+            if require_id == SEP_MODEL_ID:
+                raise RuntimeError(
+                    "没找到 BS-RoFormer-SW 权重（models/BS-RoFormer-SW-GGUF 下）"
+                )
+            raise RuntimeError(f"没有配置要用的模型：{require_id}")
+        if not entries:
+            raise RuntimeError("没有可用模型：先下载 ACE Music 或 BS-RoFormer-SW 权重")
         os.makedirs(BASE, exist_ok=True)
         with open(CONFIG, "w", encoding="utf-8") as fh:
             json.dump(_config_body(), fh, ensure_ascii=False, indent=2)
@@ -335,6 +400,7 @@ def run_job(song_id: str, caption: str, lyrics: str, duration: float, seed: int,
     )
     chunks: list[bytes] = []
     final: dict = {}
+    err = ""
     t0 = time.time()
     try:
         with _OPENER.open(req, timeout=3600) as resp:
@@ -349,6 +415,14 @@ def run_job(song_id: str, caption: str, lyrics: str, duration: float, seed: int,
                     ev = json.loads(payload)
                 except ValueError:
                     continue
+                if ev.get("type") in ("error", "task.stream.error"):
+                    # 引擎在流里报错（比如模型族不支持、权重不匹配）时要把它带出来，
+                    # 不能再吞成「服务没有返回音频」。
+                    detail = ev.get("error") or ev.get("message") or ev
+                    if isinstance(detail, dict):
+                        detail = detail.get("message") or json.dumps(detail, ensure_ascii=False)
+                    err = str(detail).strip()[:300] or "引擎返回了错误"
+                    break
                 if ev.get("type") == "task.stream.event":
                     inner = ev.get("event") or {}
                     audio = inner.get("audio")
@@ -370,7 +444,7 @@ def run_job(song_id: str, caption: str, lyrics: str, duration: float, seed: int,
     if not data and chunks:
         data = _concat_wavs([base64.b64decode(c) for c in chunks])
     if not data:
-        done(False, "服务没有返回音频", "")
+        done(False, err or "服务没有返回音频", "")
         return
     os.makedirs(OUT, exist_ok=True)
     wav = os.path.join(OUT, f"{song_id}.wav")
@@ -386,6 +460,67 @@ def run_job(song_id: str, caption: str, lyrics: str, duration: float, seed: int,
     progress["seconds"] = max(progress.get("seconds", 0.0), _wav_seconds(data))
     progress["elapsed"] = time.time() - t0
     done(True, "", wav)
+
+
+def _http_error_text(exc: urlerr.HTTPError) -> str:
+    """把引擎的 HTTP 错误体压成一句人话。"""
+    try:
+        raw = exc.read().decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001
+        return str(exc)
+    try:
+        j = json.loads(raw)
+    except ValueError:
+        return raw.strip()[:300] or str(exc)
+    if isinstance(j, dict):
+        err = j.get("error") or j.get("detail") or j.get("message") or raw
+        if isinstance(err, dict):
+            err = err.get("message") or json.dumps(err, ensure_ascii=False)
+        return str(err)[:300]
+    return raw.strip()[:300] or str(exc)
+
+
+def separate_wav(wav_path: str, timeout: float = 3600.0) -> dict[str, bytes]:
+    """把 44.1 kHz 立体声 WAV 交给 BS-RoFormer-SW 六轨分离，返回 {轨名: WAV 字节}。"""
+    body = {
+        "model": SEP_MODEL_ID,
+        "request": {"audio": os.path.abspath(wav_path).replace("\\", "/")},
+    }
+    req = urllib.request.Request(
+        HOST + "/v1/tasks/run",
+        data=json.dumps(body).encode("utf-8"),
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with _OPENER.open(req, timeout=timeout) as resp:
+            data = json.loads(resp.read() or b"{}")
+    except urlerr.HTTPError as exc:
+        raise RuntimeError(_http_error_text(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"BS-RoFormer 分离失败：{exc}") from exc
+    if isinstance(data, dict) and data.get("error"):
+        raise RuntimeError(str(data.get("error"))[:300])
+    outs = data.get("named_audio_outputs") if isinstance(data, dict) else None
+    if not isinstance(outs, list):
+        outs = []
+    parts: dict[str, bytes] = {}
+    for item in outs:
+        if not isinstance(item, dict):
+            continue
+        sid = str(item.get("id") or "").strip()
+        audio_b64 = str(item.get("audio") or "")
+        if not sid or not audio_b64:
+            continue
+        try:
+            raw = base64.b64decode(audio_b64)
+        except Exception:  # noqa: BLE001
+            continue
+        if raw:
+            parts[sid] = raw
+    if not parts:
+        raise RuntimeError("BS-RoFormer 没有返回分轨音频")
+    return parts
 
 
 def _concat_wavs(parts: list[bytes]) -> bytes:

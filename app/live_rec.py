@@ -254,7 +254,9 @@ def _finalize(job: dict[str, Any]) -> None:
             cmd += ["-movflags", "+faststart"]
         cmd.append(dst)
         log.info("转封装 %s → %s", os.path.basename(src), os.path.basename(dst))
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300,
+                           creationflags=flags)
         if r.returncode != 0 or not os.path.exists(dst) or os.path.getsize(dst) <= 0:
             raise RuntimeError(((r.stderr or "").strip().splitlines() or ["ffmpeg 转换失败"])[-1])
         os.remove(src)

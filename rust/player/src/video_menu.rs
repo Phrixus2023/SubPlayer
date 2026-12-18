@@ -8,15 +8,7 @@
 
 #![allow(non_snake_case)]
 
-use std::ffi::c_void;
-
-type HWND = *mut c_void;
-
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn GetForegroundWindow() -> HWND;
-    fn GetAsyncKeyState(vkey: i32) -> i16;
-}
+use crate::win_util::HWND;
 
 const VK_LBUTTON: i32 = 0x01;
 const VK_RBUTTON: i32 = 0x02;
@@ -30,11 +22,11 @@ pub fn poll_right_click(owner: HWND, down: &mut bool) -> Option<(i32, i32)> {
     }
     unsafe {
         // 只有自己的窗口在前台才管：否则在别的程序里点右键也会弹我们的菜单
-        if GetForegroundWindow() != owner {
+        if crate::win32::GetForegroundWindow() != owner {
             *down = false;
             return None;
         }
-        let state = GetAsyncKeyState(VK_RBUTTON);
+        let state = crate::win32::GetAsyncKeyState(VK_RBUTTON);
         let is_down = state < 0;
         let pressed_since = (state as u16) & 0x0001 != 0;
         let edge = pressed_since || (is_down && !*down);
@@ -72,11 +64,11 @@ pub fn poll_left_click(owner: HWND, st: &mut LeftClick) -> Option<(i32, i32)> {
     }
     unsafe {
         // 别的程序在前台时不动：否则在别处点一下也会切我们的播放状态
-        if GetForegroundWindow() != owner {
+        if crate::win32::GetForegroundWindow() != owner {
             st.reset();
             return None;
         }
-        let is_down = GetAsyncKeyState(VK_LBUTTON) < 0;
+        let is_down = crate::win32::GetAsyncKeyState(VK_LBUTTON) < 0;
         if is_down && !st.down {
             st.since = crate::caption_edit::cursor_screen()
                 .and_then(|s| crate::caption_edit::screen_to_client(owner, s))

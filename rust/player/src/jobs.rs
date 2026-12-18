@@ -124,22 +124,14 @@ impl JobSummary {
         if self.created <= 0.0 {
             return String::new();
         }
-        #[repr(C)]
-        struct SystemTime {
-            year: u16, month: u16, day_of_week: u16, day: u16,
-            hour: u16, minute: u16, second: u16, milliseconds: u16,
-        }
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn FileTimeToLocalFileTime(lp_file_time: &u64, lp_local_file_time: &mut u64) -> i32;
-            fn FileTimeToSystemTime(lp_file_time: &u64, lp_system_time: &mut SystemTime) -> i32;
-        }
         // Unix epoch (1970-01-01) 与 Windows FILETIME (1601-01-01) 的 100ns 差。
         let filetime = ((self.created.max(0.0) as u64) * 10_000_000) + 116_444_736_000_000_000;
         let mut local = 0u64;
-        let mut st = unsafe { std::mem::zeroed::<SystemTime>() };
-        let ok = unsafe { FileTimeToLocalFileTime(&filetime, &mut local) } != 0
-            && unsafe { FileTimeToSystemTime(&local, &mut st) } != 0;
+        let mut st = crate::win32::SYSTEMTIME::default();
+        let ok = unsafe {
+            crate::win32::FileTimeToLocalFileTime(&filetime, &mut local) != 0
+                && crate::win32::FileTimeToSystemTime(&local, &mut st) != 0
+        };
         if ok {
             format!("{:02}-{:02} {:02}:{:02}", st.month, st.day, st.hour, st.minute)
         } else {

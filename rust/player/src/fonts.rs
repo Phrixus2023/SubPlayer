@@ -9,27 +9,31 @@
 
 use egui::{FontData, FontDefinitions, FontFamily, FontTweak};
 
-/// Windows 上按优先级找的中文字体候选（都是 TTF，egui 直接能读）
-/// 注意：TTC（字体集合）egui 读不了，所以只列单个 TTF/OTF。
-const WINDOWS_CANDIDATES: &[&str] = &[
-    r"C:\Windows\Fonts\simhei.ttf", // 黑体
-    r"C:\Windows\Fonts\msyh.ttf",   // 微软雅黑（部分系统是 ttf）
-    r"C:\Windows\Fonts\Deng.ttf",   // 等线
-    r"C:\Windows\Fonts\simkai.ttf", // 楷体
+/// Windows 上按优先级找的中文字体候选（路径 + 字体集合里的 face 索引）
+///
+/// egui 0.38 的 `FontData` 带 `index`，TTC（字体集合）也能读，所以微软雅黑
+/// 这类系统自带的 `msyh.ttc` 可以直接用。顺序按观感排：现代无衬线优先，
+/// 黑体放最后兜底——黑体在小字号下发重、数字不精致，是界面显旧的主因。
+const WINDOWS_CANDIDATES: &[(&str, u32)] = &[
+    (r"C:\Windows\Fonts\HarmonyOS_SansSC_Regular.ttf", 0), // HarmonyOS Sans SC（有就优先）
+    (r"C:\Windows\Fonts\msyh.ttc", 0),                      // 微软雅黑（Win10/11 自带）
+    (r"C:\Windows\Fonts\msyh.ttf", 0),                      // 旧版系统是单文件 TTF
+    (r"C:\Windows\Fonts\Deng.ttf", 0),                      // 等线
+    (r"C:\Windows\Fonts\simhei.ttf", 0),                    // 黑体（兜底）
 ];
 
 /// macOS 上的候选
-const MACOS_CANDIDATES: &[&str] = &[
-    "/System/Library/Fonts/PingFang.ttc",
-    "/System/Library/Fonts/Hiragino Sans GB.ttc",
-    "/Library/Fonts/Arial Unicode.ttf",
+const MACOS_CANDIDATES: &[(&str, u32)] = &[
+    ("/System/Library/Fonts/PingFang.ttc", 0),
+    ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
+    ("/Library/Fonts/Arial Unicode.ttf", 0),
 ];
 
 /// Linux 上的候选
-const LINUX_CANDIDATES: &[&str] = &[
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-    "/usr/share/fonts/truetype/arphic/uming.ttc",
+const LINUX_CANDIDATES: &[(&str, u32)] = &[
+    ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
+    ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0),
+    ("/usr/share/fonts/truetype/arphic/uming.ttc", 0),
 ];
 
 /// Windows 上补其它文字的系统字体（按回退顺序，越靠前越优先）
@@ -71,9 +75,9 @@ static BRAND_BYTES: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::
 /// 品牌名字体家族名
 const BRAND_KEY: &str = "brand";
 
-/// 候选列表：TTC（字体集合）egui 读不了，优先挑单个 TTF/OTF
-fn candidates() -> Vec<&'static str> {
-    let mut v: Vec<&'static str> = Vec::new();
+/// 候选列表：按平台返回（路径, face 索引）
+fn candidates() -> Vec<(&'static str, u32)> {
+    let mut v: Vec<(&'static str, u32)> = Vec::new();
     if cfg!(target_os = "windows") {
         v.extend(WINDOWS_CANDIDATES);
     } else if cfg!(target_os = "macos") {
@@ -85,11 +89,11 @@ fn candidates() -> Vec<&'static str> {
 }
 
 /// 补字体：主字体没字形时按顺序往后找
-fn fallbacks() -> Vec<&'static str> {
+fn fallbacks() -> Vec<(&'static str, u32)> {
     if cfg!(target_os = "windows") {
-        WINDOWS_EXTRA.to_vec()
+        WINDOWS_EXTRA.iter().map(|p| (*p, 0)).collect()
     } else {
-        UNIX_EXTRA.to_vec()
+        UNIX_EXTRA.iter().map(|p| (*p, 0)).collect()
     }
 }
 
@@ -102,8 +106,10 @@ fn read_face(path: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn add_face(fonts: &mut FontDefinitions, name: &str, bytes: Vec<u8>, front: bool) {
-    let data = FontData::from_owned(bytes).tweak(FontTweak {
+fn add_face(fonts: &mut FontDefinitions, name: &str, bytes: Vec<u8>, index: u32, front: bool) {
+    let mut data = FontData::from_owned(bytes);
+    data.index = index;
+    let data = data.tweak(FontTweak {
         // 稍微放大一点，中文在小字号下发糊
         scale: 1.0,
         ..Default::default()
@@ -136,9 +142,9 @@ fn add_face(fonts: &mut FontDefinitions, name: &str, bytes: Vec<u8>, front: bool
 
 /// 装好中文字体（外加各脚本的补字体）的 egui 字体配置
 pub fn install_cjk(ctx: &egui::Context) -> Option<String> {
-    let primary = candidates()
+    let (primary, primary_index) = candidates()
         .into_iter()
-        .find(|p| std::path::Path::new(p).exists())?;
+        .find(|(p, _)| std::path::Path::new(p).exists())?;
     let primary_bytes = read_face(primary)?;
 
     let mut fonts = FontDefinitions::default();
@@ -147,12 +153,12 @@ pub fn install_cjk(ctx: &egui::Context) -> Option<String> {
     // 字母间距散、粗细不匀——界面显示英文时「乱」的一半原因在这里。
     if cfg!(target_os = "windows") {
         if let Some(bytes) = read_face(r"C:\Windows\Fonts\segoeui.ttf") {
-            add_face(&mut fonts, "latin", bytes, true);
+            add_face(&mut fonts, "latin", bytes, 0, true);
         }
     }
     // 中文：CJK 字体排在后面兜底（前面的拉丁字体没有汉字，egui 会继续往后找）
     // 等宽字体族里也塞一份：时间码用等宽才不会跳
-    add_face(&mut fonts, "cjk", primary_bytes, false);
+    add_face(&mut fonts, "cjk", primary_bytes, primary_index, false);
 
     // 品牌名字体单独注册成一个家族：顶栏只认它（`ui::brand_name`），
     // 不跟界面正文的字体混。找不到就留空，顶栏退回比例字体。
@@ -173,12 +179,12 @@ pub fn install_cjk(ctx: &egui::Context) -> Option<String> {
     }
 
     let mut idx = 0;
-    for path in fallbacks() {
+    for (path, index) in fallbacks() {
         if path == primary || !std::path::Path::new(path).exists() {
             continue;
         }
         if let Some(bytes) = read_face(path) {
-            add_face(&mut fonts, &format!("fb{idx}"), bytes, false);
+            add_face(&mut fonts, &format!("fb{idx}"), bytes, index, false);
             idx += 1;
         }
     }
@@ -269,7 +275,7 @@ mod tests {
 
     fn font_bytes() -> Vec<(String, Vec<u8>)> {
         let mut out = Vec::new();
-        for path in candidates().into_iter().chain(fallbacks()) {
+        for (path, _index) in candidates().into_iter().chain(fallbacks()) {
             if !std::path::Path::new(path).exists() {
                 continue;
             }

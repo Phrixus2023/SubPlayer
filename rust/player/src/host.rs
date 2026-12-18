@@ -14,14 +14,7 @@
 
 use std::ffi::c_void;
 
-type HWND = *mut c_void;
-type HINSTANCE = *mut c_void;
-type HBRUSH = *mut c_void;
-type HCURSOR = *mut c_void;
-type WPARAM = usize;
-type LPARAM = isize;
-type LRESULT = isize;
-
+use crate::win32::*;
 const WS_CHILD: u32 = 0x4000_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
 const WS_CLIPCHILDREN: u32 = 0x0200_0000;
@@ -94,46 +87,11 @@ extern "system" fn container_wndproc(
     }
 }
 
-#[link(name = "user32")]
-extern "system" {
-    fn DefWindowProcW(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
-    fn RegisterClassExW(lpwcx: *const WNDCLASSEXW) -> u16;
-    fn CreateWindowExW(
-        dwExStyle: u32,
-        lpClassName: *const u16,
-        lpWindowName: *const u16,
-        dwStyle: u32,
-        x: i32,
-        y: i32,
-        nWidth: i32,
-        nHeight: i32,
-        hWndParent: HWND,
-        hMenu: *mut c_void,
-        hInstance: HINSTANCE,
-        lpParam: *const c_void,
-    ) -> HWND;
-    fn SetWindowPos(
-        hwnd: HWND,
-        hwndInsertAfter: HWND,
-        x: i32,
-        y: i32,
-        cx: i32,
-        cy: i32,
-        uFlags: u32,
-    ) -> bool;
-    fn DestroyWindow(hwnd: HWND) -> bool;
-    fn ShowWindow(hwnd: HWND, nCmdShow: i32) -> i32;
-    fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
-    fn LoadCursorW(hinstance: HINSTANCE, name: *const u16) -> HCURSOR;
-    fn SetCursor(cursor: HCURSOR) -> HCURSOR;
-    fn GetParent(hwnd: HWND) -> HWND;
-    fn PostMessageW(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool;
-}
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct CREATESTRUCTW {
     lpCreateParams: HWND,
-    hInstance: HINSTANCE,
+    h_instance: HINSTANCE,
     hMenu: *mut c_void,
     hwndParent: HWND,
     cy: i32,
@@ -144,23 +102,6 @@ struct CREATESTRUCTW {
     lpszName: *const u16,
     lpszClass: *const u16,
     dwExStyle: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct WNDCLASSEXW {
-    cbSize: u32,
-    style: u32,
-    lpfnWndProc: Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>,
-    cbClsExtra: i32,
-    cbWndExtra: i32,
-    hInstance: HINSTANCE,
-    hIcon: HINSTANCE,
-    hCursor: HCURSOR,
-    hbrBackground: HBRUSH,
-    lpszMenuName: *const u16,
-    lpszClassName: *const u16,
-    hIconSm: HINSTANCE,
 }
 
 /// 一个 Win32 子窗口容器。Drop 时自动销毁。
@@ -190,16 +131,16 @@ impl VideoHost {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: 0,
                 lpfnWndProc: Some(container_wndproc),
-                cbClsExtra: 0,
-                cbWndExtra: 0,
-                hInstance: hinstance,
-                hIcon: std::ptr::null_mut(),
-                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW as *const u16),
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: hinstance,
+                h_icon: std::ptr::null_mut(),
+                h_cursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW as *const u16),
                 // 背景刷 null = 不擦背景，省一次重绘
-                hbrBackground: std::ptr::null_mut(),
-                lpszMenuName: std::ptr::null(),
-                lpszClassName: class_name.as_ptr(),
-                hIconSm: std::ptr::null_mut(),
+                hbr_background: std::ptr::null_mut(),
+                menu_name: std::ptr::null(),
+                class_name: class_name.as_ptr(),
+                h_icon_sm: std::ptr::null_mut(),
             };
             RegisterClassExW(&wc);
 
@@ -241,6 +182,39 @@ impl VideoHost {
                 0x0004 | 0x0010, // NOZORDER | NOACTIVATE
             );
         }
+    }
+
+    /// 从最小化还原后，把容器和里面的 mpv 子窗口重新摆正并强制重绘。
+    ///
+    /// 只调 set_rect 不够：父窗口最小化期间 Windows 会把子窗口一起藏掉，
+    /// mpv 的 D3D 输出在恢复后可能还停在“不可见”的旧状态，表现就是视频区全黑。
+    /// 这里先隐藏再以 SW_SHOWNA 显示一次，并让整棵子窗口树立刻重绘；
+    /// 之后调用方再让 mpv 重画当前帧（见 `Engine::refresh_video`）。
+    pub fn restore(&mut self, r: HostRect) {
+        const RDW_INVALIDATE: u32 = 0x0001;
+        const RDW_ERASE: u32 = 0x0004;
+        const RDW_ALLCHILDREN: u32 = 0x0080;
+        const RDW_UPDATENOW: u32 = 0x0100;
+        unsafe {
+            ShowWindow(self.hwnd, SW_HIDE);
+            SetWindowPos(
+                self.hwnd,
+                std::ptr::null_mut(),
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                0x0004 | 0x0010 | 0x0020, // NOZORDER | NOACTIVATE | FRAMECHANGED
+            );
+            ShowWindow(self.hwnd, SW_SHOWNA);
+            RedrawWindow(
+                self.hwnd,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+            );
+        }
+        self.visible = true;
     }
 
     /// 显示 / 隐藏容器。

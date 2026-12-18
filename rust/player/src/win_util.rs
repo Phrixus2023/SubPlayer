@@ -5,7 +5,7 @@ use std::ffi::c_void;
 pub type HWND = *mut c_void;
 
 #[repr(C)]
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RECT {
     pub left: i32,
     pub top: i32,
@@ -45,12 +45,9 @@ pub fn contains(r: RECT, x: i32, y: i32) -> bool {
 /// DPI 缩放这些两套坐标各自怎么算——命中判定和拖动都用这一把尺子。
 #[cfg(windows)]
 pub fn cursor_screen() -> Option<(f32, f32)> {
-    extern "system" {
-        fn GetCursorPos(p: *mut POINT) -> i32;
-    }
     let mut pt = POINT { x: 0, y: 0 };
     unsafe {
-        if GetCursorPos(&mut pt) == 0 {
+        if crate::win32::GetCursorPos(&mut pt) == 0 {
             return None;
         }
     }
@@ -66,11 +63,8 @@ pub fn cursor_screen() -> Option<(f32, f32)> {
 #[cfg(windows)]
 pub fn window_screen_rect(hwnd: HWND) -> Option<(f32, f32, f32, f32)> {
     let mut r = RECT::default();
-    extern "system" {
-        fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> i32;
-    }
     unsafe {
-        if hwnd.is_null() || GetWindowRect(hwnd, &mut r) == 0 {
+        if hwnd.is_null() || crate::win32::GetWindowRect(hwnd, &mut r) == 0 {
             return None;
         }
     }
@@ -90,11 +84,8 @@ pub fn window_screen_rect(_hwnd: HWND) -> Option<(f32, f32, f32, f32)> {
 /// 左键、右键此刻是否按着（全局，不看窗口焦点）。
 #[cfg(windows)]
 pub fn mouse_buttons() -> (bool, bool) {
-    extern "system" {
-        fn GetAsyncKeyState(v: i32) -> i16;
-    }
     unsafe {
-        let down = |vk: i32| (GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
+        let down = |vk: i32| (crate::win32::GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
         (down(0x01), down(0x02)) // 左键、右键
     }
 }

@@ -17,11 +17,13 @@
 ```
 
 下载沿用 `scripts/dl_gguf.py` 的思路：8 MB 一段、并发取、`.parts` + `.meta.json` 支持断点续传，
-下完合并、校验总字节、再 rename。hf-mirror 单线程只有 200-300 KB/s，分段并发是唯一能把带宽拉起来的办法。
+下完合并、逐块算 SHA-256 对照清单里的官方哈希（模型仓库 API 的 Sha256；对不上直接删掉报错）、
+再 rename。hf-mirror 单线程只有 200-300 KB/s，分段并发是唯一能把带宽拉起来的办法。
 """
 from __future__ import annotations
 
 import concurrent.futures as cf
+import hashlib
 import json
 import os
 import re
@@ -72,14 +74,21 @@ MODELS = {
         "kind": "music", "name": "ACE Music v1 Flash Q4_0",
         "note": "音乐生成 · 省显存", "device": "GPU",
     },
+    # 分轨分离：生成完之后把成品拆成人声/鼓/贝斯/吉他/钢琴/其他 6 条（BS-RoFormer-SW GGUF）
+    "bs-roformer": {
+        "kind": "sep", "name": "BS-RoFormer-SW",
+        "note": "分轨分离 · 人声 / 鼓 / 贝斯 / 吉他 / 钢琴 / 其他 · Q8_0", "device": "GPU",
+    },
 }
 
-# 每份文件：模型名（MODELS 的键）、仓库内相对 key（和 models.scan 的 key 一致）、字节数、三个源上的 repo
+# 每份文件：模型名（MODELS 的键）、仓库内相对 key（和 models.scan 的 key 一致）、字节数、
+# 官方 sha256、三个源上的 repo
 LIB = [
     {
         "model": "qwen3-asr",
         "key": "models/qwen3-asr/Qwen3-ASR-1.7B-Q8_0.gguf",
         "size": 2165035232,
+        "sha256": "cd5f5ce9d7c9c03ff47d54d7f2726e63a39e61e3001640c5d08b6e4d3aed1e6d",
         "repos": {
             "魔搭": "ggml-org/Qwen3-ASR-1.7B-GGUF",
             "HF 镜像": "ggml-org/Qwen3-ASR-1.7B-GGUF",
@@ -91,6 +100,7 @@ LIB = [
         "model": "qwen3-asr",
         "key": "models/qwen3-asr/mmproj-Qwen3-ASR-1.7B-Q8_0.gguf",
         "size": 355709376,
+        "sha256": "24eaf9a96fa94fe36ed0c1de68d44cccdb3f2229ee614e5b1b5bab951bc37883",
         "repos": {
             "魔搭": "ggml-org/Qwen3-ASR-1.7B-GGUF",
             "HF 镜像": "ggml-org/Qwen3-ASR-1.7B-GGUF",
@@ -102,6 +112,7 @@ LIB = [
         "model": "fun-asr-nano",
         "key": "models/fun-asr-nano/funasr-encoder-f16.gguf",
         "size": 469331008,
+        "sha256": "f92f91d01a24fbed6c863495b2ee8c6a6788144a02858b75743f0946668de8a2",
         "repos": {
             "魔搭": "FunAudioLLM/Fun-ASR-Nano-GGUF",
             "HF 镜像": "FunAudioLLM/Fun-ASR-Nano-GGUF",
@@ -113,6 +124,7 @@ LIB = [
         "model": "fun-asr-nano",
         "key": "models/fun-asr-nano/qwen3-0.6b-q8_0.gguf",
         "size": 804753280,
+        "sha256": "819f385dc0e035dccc3d9e7edaf6b7b044b8ba7ace63cbcbf84c7e397eecbf27",
         "repos": {
             "魔搭": "FunAudioLLM/Fun-ASR-Nano-GGUF",
             "HF 镜像": "FunAudioLLM/Fun-ASR-Nano-GGUF",
@@ -124,6 +136,7 @@ LIB = [
         "model": "fun-asr-nano",
         "key": "models/fun-asr-nano/fsmn-vad.gguf",
         "size": 1720512,
+        "sha256": "1270f2559c495f4e7b6e739541151027d360761a3fda43fc147034f5719f5479",
         "repos": {
             "魔搭": "FunAudioLLM/fsmn-vad-GGUF",
             "HF 镜像": "FunAudioLLM/fsmn-vad-GGUF",
@@ -135,6 +148,7 @@ LIB = [
         "model": "cohere-transcribe-2",
         "key": "models/cohere-transcribe-2/cohere-transcribe-2-q8_0.gguf",
         "size": 2313732064,
+        "sha256": "4f9e7fa9b5af1f4f993d6984f2218ffa38502a8578dc821f99aecefbea561820",
         "repos": {
             "HF 镜像": "cstr/cohere-transcribe-2.0-GGUF",
             "HuggingFace": "cstr/cohere-transcribe-2.0-GGUF",
@@ -145,6 +159,7 @@ LIB = [
         "model": "hy-mt3-7b",
         "key": "models/hy-mt3-7b/Hy-MT3-7B-Q4_K_M.gguf",
         "size": 5145531232,
+        "sha256": "e08a5098918c6615e1a84fbe714637237bfdc832e17761bdde4bb65878eb17c9",
         "repos": {
             "魔搭": "Tencent-Hunyuan/Hy-MT3-7B-GGUF",
             "HF 镜像": "tencent/Hy-MT3-7B-GGUF",
@@ -156,6 +171,7 @@ LIB = [
         "model": "hy-mt3-1.8b",
         "key": "models/hy-mt3-1.8b/Hy-MT3-1.8B-Q4_K_M.gguf",
         "size": 1348432160,
+        "sha256": "bae6e591103654ff43ef0de7d1492f6e6df1f955505f6bb2cc52e86fc399a942",
         "repos": {
             "魔搭": "Tencent-Hunyuan/Hy-MT3-1.8B-GGUF",
             "HF 镜像": "tencent/Hy-MT3-1.8B-GGUF",
@@ -167,6 +183,7 @@ LIB = [
         "model": "ace-music-q8",
         "key": "models/ace-music-v1-flash/ace-music-v1-flash-q8_0.gguf",
         "size": 6772986560,
+        "sha256": "ba4214d5165a7868c36971936d96da79d521d120c6bbadaa79bf7952400ea485",
         "repos": {
             "魔搭": "audio-cpp/ACE-Music-V1-Flash-GGUF",
             "HF 镜像": "audio-cpp/ACE-Music-V1-Flash-GGUF",
@@ -178,12 +195,25 @@ LIB = [
         "model": "ace-music-q4",
         "key": "models/ace-music-v1-flash/ace-music-v1-flash-q4_0.gguf",
         "size": 4889678528,
+        "sha256": "6c29a9a25f1f4f4d303f36437f0a7055d4ecffcedb7d6a8885d61370fb66b9b3",
         "repos": {
             "魔搭": "audio-cpp/ACE-Music-V1-Flash-GGUF",
             "HF 镜像": "audio-cpp/ACE-Music-V1-Flash-GGUF",
             "HuggingFace": "audio-cpp/ACE-Music-V1-Flash-GGUF",
         },
         "note": "Q4_0 单文件权重",
+    },
+    {
+        "model": "bs-roformer",
+        "key": "models/BS-RoFormer-SW-GGUF/bs-roformer-sw-q8_0.gguf",
+        "size": 188281088,
+        "sha256": "eaaa4319db0d486f228beb277849055f02fac20c51338b411d9f2aca97618c1c",
+        "repos": {
+            "HF 镜像": "audio-cpp/audio.cpp-gguf",
+            "HuggingFace": "audio-cpp/audio.cpp-gguf",
+        },
+        "rev": "6cfb9fb92f11caa4c99665eff95f9ed44daad818",
+        "note": "Q8_0 六轨 GGUF 权重",
     },
 ]
 
@@ -286,12 +316,13 @@ def _sources(e: dict) -> list[tuple[str, str]]:
         if not repo:
             continue
         for path in _paths(e):
+            rev = str(e.get("rev") or "")
             if src == "魔搭":
-                url = f"https://modelscope.cn/models/{repo}/resolve/master/{path}"
+                url = f"https://modelscope.cn/models/{repo}/resolve/{rev or 'master'}/{path}"
             elif src == "HF 镜像":
-                url = f"https://hf-mirror.com/{repo}/resolve/main/{path}"
+                url = f"https://hf-mirror.com/{repo}/resolve/{rev or 'main'}/{path}"
             else:
-                url = f"https://huggingface.co/{repo}/resolve/main/{path}"
+                url = f"https://huggingface.co/{repo}/resolve/{rev or 'main'}/{path}"
             out.append((src, url))
     return out
 
@@ -480,7 +511,7 @@ def _fetch_range(url: str, start: int, end: int, dst: str, retries: int = 4) -> 
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, headers={**UA, "Range": f"bytes={start}-{end}"})
-            with urllib.request.urlopen(req, timeout=60) as r:
+            with urllib.request.urlopen(req, timeout=180) as r:
                 data = r.read()
             if len(data) != end - start + 1:
                 raise IOError(f"少读了：{len(data)} / {end - start + 1}")
@@ -550,13 +581,31 @@ def _download(e: dict, url: str, total: int, key: str) -> None:
         json.dump({"total": total, "chunk": CHUNK, "n": n, "done": sorted(done)}, f)
 
     merged = out + ".part"
+    digest = hashlib.sha256()
     with open(merged, "wb") as fo:
         for i in range(n):
             p = os.path.join(part_dir, f"{i:05d}.part")
             if os.path.getsize(p) != chunk_size(i):
                 raise IOError(f"第 {i} 段大小不对")
             with open(p, "rb") as fi:
-                fo.write(fi.read())
+                while True:
+                    block = fi.read(1024 * 1024)
+                    if not block:
+                        break
+                    digest.update(block)
+                    fo.write(block)
+    want_sha = str(e.get("sha256") or "").strip().lower()
+    got_sha = digest.hexdigest()
+    if want_sha and got_sha != want_sha:
+        # 下完才发现不对：别把坏文件 rename 成正式权重，否则服务加载时崩溃更难查。
+        # 分段也一起清掉——留着只会下次合并继续失败。
+        os.remove(merged)
+        for f in os.listdir(part_dir):
+            os.remove(os.path.join(part_dir, f))
+        os.rmdir(part_dir)
+        if os.path.exists(meta_path):
+            os.remove(meta_path)
+        raise IOError(f"SHA-256 校验失败（得到 {got_sha[:12]}…）")
     os.replace(merged, out)
 
     for f in os.listdir(part_dir):

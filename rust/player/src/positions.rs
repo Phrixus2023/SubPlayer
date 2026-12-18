@@ -156,7 +156,7 @@ pub fn media_key(path: &Path) -> String {
 }
 
 /// 启动恢复时只认视频：转写中断留下的 wav 也是断点记录，却不是"上次看的片子"。
-fn is_video(path: &Path) -> bool {
+pub fn is_video(path: &Path) -> bool {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())

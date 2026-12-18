@@ -30,8 +30,9 @@ pub const BORDER: Color32 = Color32::from_rgb(42, 48, 58);
 pub const TEXT: Color32 = Color32::from_rgb(230, 233, 239);
 /// 次要文字（时间码、提示）
 pub const TEXT_DIM: Color32 = Color32::from_rgb(152, 160, 174);
-/// 更淡的（禁用、占位）
-pub const TEXT_FAINT: Color32 = Color32::from_rgb(136, 144, 156);
+/// 更淡的（禁用、占位）：比原来的 #88909C 提亮一档，
+/// 10–11px 的小字在 1x 屏上不再发灰看不清
+pub const TEXT_FAINT: Color32 = Color32::from_rgb(148, 156, 170);
 /// 强调色：进度、当前行、主按钮
 pub const ACCENT: Color32 = Color32::from_rgb(76, 154, 255);
 /// 强调色的暗调（按下态、当前行底色）
@@ -250,6 +251,15 @@ pub fn plain_button(text: impl Into<String>) -> egui::Button<'static> {
     // 不指定字色：交给 visuals 走 inactive→hovered 那套（TEXT→WHITE），
     // 无框按钮仅靠字色变化也能看出悬停
     egui::Button::new(RichText::new(text.into()).size(12.0)).frame(false)
+}
+
+/// 提醒按钮：有问题、保存失败这类「需要被看见」的状态按钮。
+/// 暖色字 + 淡暖底：不再是灰字里混一句，又不像主按钮那样抢戏。
+pub fn warn_button(text: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text.into()).size(12.0).color(WARN))
+        .fill(Color32::from_rgba_unmultiplied(232, 178, 92, 28))
+        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(232, 178, 92, 96)))
+        .corner_radius(CornerRadius::same(R_CTRL))
 }
 
 /// 主按钮：强调色实心（播放 / 新建转录）

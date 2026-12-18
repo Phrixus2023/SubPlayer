@@ -36,15 +36,7 @@ use std::rc::Rc;
 use crate::host::HostRect;
 use crate::table::SegRow;
 
-type HWND = *mut c_void;
-type HINSTANCE = *mut c_void;
-type HBRUSH = *mut c_void;
-type HFONT = *mut c_void;
-type HDC = *mut c_void;
-type WPARAM = usize;
-type LPARAM = isize;
-type LRESULT = isize;
-
+use crate::win32::*;
 const WS_CHILD: u32 = 0x4000_0000;
 const WS_TABSTOP: u32 = 0x0001_0000;
 /// 单行 + 居中 + 横向滚动。
@@ -89,7 +81,7 @@ const BTN_BG_HOT: (u8, u8, u8) = (46, 53, 66);
 const BTN_BORDER: (u8, u8, u8) = (60, 68, 82);
 const BTN_TEXT: (u8, u8, u8) = (230, 233, 239);
 
-/// 容器窗口的自留字段（`cbWndExtra` 里那几格）。
+/// 容器窗口的自留字段（`cb_wnd_extra` 里那几格）。
 ///
 /// 注意：`Get/SetWindowLongPtrW` 的索引只要非负就是**字节偏移**，不是第几格。
 /// 早先写成 0/1/2 结果是三格互相压着写，读出来的指针是拼出来的野值——
@@ -139,182 +131,6 @@ pub enum ClickOutcome {
 }
 
 type SharedCommands = Rc<RefCell<Vec<EditorCommand>>>;
-
-/// 「拆分」按钮自己画的缓冲（`BeginPaint` 的输出结构）
-#[repr(C)]
-#[derive(Default)]
-struct PAINTSTRUCT {
-    hdc: HDC,
-    erase: i32,
-    paint: RECT,
-    restore: i32,
-    inc_update: i32,
-    reserved: [u8; 32],
-}
-
-/// GDI 量文字宽度用（`GetTextExtentPoint32W` 的输出）
-#[repr(C)]
-#[derive(Default)]
-struct SIZE {
-    cx: i32,
-    cy: i32,
-}
-
-/// 只用来量行高，字段名按 GDI 的 TEXTMETRICW 顺序排（大小必须一样，
-/// 少写一个字段系统就会往后面写脏内存）。
-#[repr(C)]
-#[derive(Default)]
-struct TEXTMETRICW {
-    tm_height: i32,
-    tm_ascent: i32,
-    tm_descent: i32,
-    tm_internal_leading: i32,
-    tm_external_leading: i32,
-    tm_ave_char_width: i32,
-    tm_max_char_width: i32,
-    tm_weight: i32,
-    tm_overhang: i32,
-    tm_digitized_aspect_x: i32,
-    tm_digitized_aspect_y: i32,
-    tm_first_char: u16,
-    tm_last_char: u16,
-    tm_default_char: u16,
-    tm_break_char: u16,
-    tm_italic: u8,
-    tm_underlined: u8,
-    tm_struck_out: u8,
-    tm_pitch_and_family: u8,
-    tm_char_set: u8,
-}
-
-#[repr(C)]
-struct WNDCLASSEXW {
-    cbSize: u32,
-    style: u32,
-    lpfnWndProc: Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>,
-    cbClsExtra: i32,
-    cbWndExtra: i32,
-    hInstance: HINSTANCE,
-    hIcon: HINSTANCE,
-    hCursor: *mut c_void,
-    hbrBackground: HBRUSH,
-    lpszMenuName: *const u16,
-    lpszClassName: *const u16,
-    hIconSm: HINSTANCE,
-}
-
-#[link(name = "user32")]
-extern "system" {
-    fn DefWindowProcW(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
-    fn CallWindowProcW(
-        prev: *const c_void,
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT;
-    fn RegisterClassExW(wc: *const WNDCLASSEXW) -> u16;
-    fn CreateWindowExW(
-        ex: u32,
-        class: *const u16,
-        name: *const u16,
-        style: u32,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        parent: HWND,
-        menu: *mut c_void,
-        instance: HINSTANCE,
-        param: *const c_void,
-    ) -> HWND;
-    fn DestroyWindow(hwnd: HWND) -> bool;
-    fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
-    fn MoveWindow(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, repaint: bool) -> bool;
-    fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, w: i32, h: i32, flags: u32) -> bool;
-    fn SetWindowLongPtrW(hwnd: HWND, index: i32, value: isize) -> isize;
-    fn GetWindowLongPtrW(hwnd: HWND, index: i32) -> isize;
-    fn GetAncestor(hwnd: HWND, flags: u32) -> HWND;
-    fn GetForegroundWindow() -> HWND;
-    fn GetDlgItem(hwnd: HWND, id: i32) -> HWND;
-    fn GetWindowTextW(hwnd: HWND, text: *mut u16, max: i32) -> i32;
-    fn SetWindowTextW(hwnd: HWND, text: *const u16) -> bool;
-    fn SendMessageW(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
-    fn EnableWindow(hwnd: HWND, enable: bool) -> bool;
-    fn GetFocus() -> HWND;
-    fn SetFocus(hwnd: HWND) -> HWND;
-    fn IsChild(parent: HWND, child: HWND) -> bool;
-    fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> bool;
-    /// 只有测试用来断言「子窗口落在底板里」，正式构建用不到
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> i32;
-    fn GetDoubleClickTime() -> u32;
-    fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
-    fn GetAsyncKeyState(vk: i32) -> i16;
-    // Win32 的 BOOL 是 32 位整型，声明成 Rust 的 bool（1 字节）ABI 不对，
-    // 同一个符号在 win_util.rs 里还得再声明一份——签名不一致会互相打架。
-    fn GetCursorPos(point: *mut POINT) -> i32;
-    fn ScreenToClient(hwnd: HWND, point: *mut POINT) -> bool;
-    fn ClientToScreen(hwnd: HWND, point: *mut POINT) -> bool;
-}
-
-#[link(name = "kernel32")]
-extern "system" {
-    fn GetTickCount() -> u32;
-    fn GetLastError() -> u32;
-}
-
-#[link(name = "gdi32")]
-extern "system" {
-    fn CreateCompatibleDC(hdc: HDC) -> HDC;
-    fn DeleteDC(hdc: HDC) -> bool;
-    fn SelectObject(hdc: HDC, obj: *mut c_void) -> *mut c_void;
-    fn GetTextMetricsW(hdc: HDC, tm: *mut TEXTMETRICW) -> bool;
-    fn GetTextExtentPoint32W(hdc: HDC, s: *const u16, len: i32, size: *mut SIZE) -> bool;
-    fn CreateSolidBrush(color: u32) -> HBRUSH;
-    fn SetBkMode(hdc: HDC, mode: i32) -> i32;
-    fn SetBkColor(hdc: HDC, color: u32) -> u32;
-    fn SetTextColor(hdc: HDC, color: u32) -> u32;
-    fn CreateFontW(
-        height: i32,
-        width: i32,
-        esc: i32,
-        orient: i32,
-        weight: i32,
-        italic: u32,
-        underline: u32,
-        strike: u32,
-        charset: u32,
-        out_precision: u32,
-        clip_precision: u32,
-        quality: u32,
-        pitch: u32,
-        face: *const u16,
-    ) -> HFONT;
-    fn DeleteObject(obj: *mut c_void) -> bool;
-    fn FillRect(hdc: HDC, rect: *const RECT, brush: HBRUSH) -> i32;
-    fn RoundRect(hdc: HDC, l: i32, t: i32, r: i32, b: i32, ew: i32, eh: i32) -> bool;
-    fn CreatePen(style: i32, width: i32, color: u32) -> *mut c_void;
-    fn CreateCompatibleBitmap(hdc: HDC, w: i32, h: i32) -> *mut c_void;
-    fn BitBlt(
-        hdc: HDC,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        src: HDC,
-        sx: i32,
-        sy: i32,
-        rop: u32,
-    ) -> bool;
-    fn BeginPaint(hwnd: HWND, ps: *mut PAINTSTRUCT) -> HDC;
-    fn EndPaint(hwnd: HWND, ps: *const PAINTSTRUCT) -> bool;
-    fn InvalidateRect(hwnd: HWND, rect: *const RECT, erase: bool) -> bool;
-    fn SetCapture(hwnd: HWND) -> HWND;
-    fn ReleaseCapture() -> bool;
-    fn GetCapture() -> HWND;
-    fn TextOutW(hdc: HDC, x: i32, y: i32, s: *const u16, len: i32) -> bool;
-}
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -777,15 +593,15 @@ impl CaptionEditor {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: 0,
                 lpfnWndProc: Some(wndproc),
-                cbClsExtra: 0,
-                cbWndExtra: WND_EXTRA as i32,
-                hInstance: instance,
-                hIcon: null_mut(),
-                hCursor: null_mut(),
-                hbrBackground: null_mut(), // 自己擦，见 WM_ERASEBKGND
-                lpszMenuName: null(),
-                lpszClassName: class.as_ptr(),
-                hIconSm: null_mut(),
+                cb_cls_extra: 0,
+                cb_wnd_extra: WND_EXTRA as i32,
+                h_instance: instance,
+                h_icon: null_mut(),
+                h_cursor: null_mut(),
+                hbr_background: null_mut(), // 自己擦，见 WM_ERASEBKGND
+                menu_name: null(),
+                class_name: class.as_ptr(),
+                h_icon_sm: null_mut(),
             };
             RegisterClassExW(&wc);
             let quiet = Rc::new(Cell::new(false));
@@ -846,15 +662,15 @@ impl CaptionEditor {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: 0,
                 lpfnWndProc: Some(split_proc),
-                cbClsExtra: 0,
-                cbWndExtra: 0,
-                hInstance: instance,
-                hIcon: null_mut(),
-                hCursor: null_mut(),
-                hbrBackground: null_mut(),
-                lpszMenuName: null(),
-                lpszClassName: btn_class.as_ptr(),
-                hIconSm: null_mut(),
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: instance,
+                h_icon: null_mut(),
+                h_cursor: null_mut(),
+                hbr_background: null_mut(),
+                menu_name: null(),
+                class_name: btn_class.as_ptr(),
+                h_icon_sm: null_mut(),
             };
             RegisterClassExW(&btn_wc);
             let split_btn = CreateWindowExW(

@@ -12,171 +12,15 @@
 //! 「重新扫描」「关闭」四种动作，尺寸也就一页。
 
 use std::cell::RefCell;
-use std::ffi::c_void;
 use std::ptr::null;
 use std::ptr::null_mut;
 use std::rc::Rc;
 
 use crate::win_util::{RECT, contains, rect, wide, wide_cstr};
-use crate::win_util::HWND;
-
+use crate::win32::*;
 /// 内部圆角取主框架那一档的一半：Win11 给窗口的半径 8、内部一律 4。GDI 的 `RoundRect` /
 /// `CreateRoundRectRgn` 收的是椭圆宽高，所以这里是 4 * 2。
 const ROUND: i32 = 8;
-type HINSTANCE = *mut c_void;
-type HDC = *mut c_void;
-type HBRUSH = *mut c_void;
-type HFONT = *mut c_void;
-type HRGN = *mut c_void;
-type WPARAM = usize;
-type LPARAM = isize;
-type LRESULT = isize;
-
-#[repr(C)]
-#[derive(Default)]
-struct SIZE {
-    cx: i32,
-    cy: i32,
-}
-
-#[repr(C)]
-#[allow(non_snake_case)] // 照抄 Win32 官方字段名，改名反而和文档对不上
-struct WNDCLASSEXW {
-    cbSize: u32,
-    style: u32,
-    lpfnWndProc: Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>,
-    cb_cls_extra: i32,
-    cb_wnd_extra: i32,
-    h_instance: HINSTANCE,
-    h_icon: HINSTANCE,
-    h_cursor: *mut c_void,
-    hbr_background: HBRUSH,
-    menu_name: *const u16,
-    class_name: *const u16,
-    h_icon_sm: HINSTANCE,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct MONITORINFO {
-    cb_size: u32,
-    rc_monitor: RECT,
-    rc_work: RECT,
-    flags: u32,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct SCROLLINFO {
-    cb_size: u32,
-    f_mask: u32,
-    n_min: i32,
-    n_max: i32,
-    n_page: u32,
-    n_pos: i32,
-    n_track_pos: i32,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct TRACKMOUSEEVENT {
-    cb_size: u32,
-    flags: u32,
-    hwnd: HWND,
-    hover_time: u32,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct PAINTSTRUCT {
-    hdc: HDC,
-    erase: i32,
-    paint: RECT,
-    restore: i32,
-    inc_update: i32,
-    /// Windows 的 PAINTSTRUCT 是 72 字节：指针 8 + 4 + RECT 16 + 4 + 4 + 32
-    reserved: [u8; 32],
-}
-
-#[link(name = "user32")]
-extern "system" {
-    fn DefWindowProcW(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
-    fn RegisterClassExW(wc: *const WNDCLASSEXW) -> u16;
-    fn CreateWindowExW(
-        ex: u32,
-        class: *const u16,
-        name: *const u16,
-        style: u32,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        parent: HWND,
-        menu: *mut c_void,
-        instance: HINSTANCE,
-        param: *const c_void,
-    ) -> HWND;
-    fn DestroyWindow(hwnd: HWND) -> bool;
-    fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
-    fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, w: i32, h: i32, flags: u32) -> bool;
-    fn SetLayeredWindowAttributes(hwnd: HWND, key: u32, alpha: u8, flags: u32) -> bool;
-    fn SetWindowRgn(hwnd: HWND, rgn: HRGN, redraw: bool) -> i32;
-    fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> bool;
-    fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> i32;
-    fn MonitorFromRect(rect: *const RECT, flags: u32) -> *mut c_void;
-    fn GetMonitorInfoW(monitor: *mut c_void, info: *mut MONITORINFO) -> bool;
-    fn SetScrollInfo(hwnd: HWND, bar: i32, info: *const SCROLLINFO, redraw: bool) -> i32;
-    fn GetScrollInfo(hwnd: HWND, bar: i32, info: *mut SCROLLINFO) -> bool;
-    fn ShowScrollBar(hwnd: HWND, bar: i32, show: bool) -> bool;
-    fn GetDC(hwnd: HWND) -> HDC;
-    fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
-    fn BeginPaint(hwnd: HWND, ps: *mut PAINTSTRUCT) -> HDC;
-    fn EndPaint(hwnd: HWND, ps: *const PAINTSTRUCT) -> bool;
-    fn InvalidateRect(hwnd: HWND, rect: *const RECT, erase: bool) -> bool;
-    fn TrackMouseEvent(tme: *mut TRACKMOUSEEVENT) -> bool;
-    fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
-    fn LoadCursorW(instance: HINSTANCE, name: *const u16) -> *mut c_void;
-}
-
-#[link(name = "gdi32")]
-extern "system" {
-    fn CreateCompatibleDC(hdc: HDC) -> HDC;
-    fn CreateCompatibleBitmap(hdc: HDC, w: i32, h: i32) -> *mut c_void;
-    fn DeleteDC(hdc: HDC) -> bool;
-    fn DeleteObject(obj: *mut c_void) -> bool;
-    fn SelectObject(hdc: HDC, obj: *mut c_void) -> *mut c_void;
-    fn CreateSolidBrush(color: u32) -> HBRUSH;
-    fn CreatePen(style: i32, width: i32, color: u32) -> *mut c_void;
-    fn CreateFontW(
-        height: i32,
-        width: i32,
-        esc: i32,
-        orient: i32,
-        weight: i32,
-        italic: u32,
-        underline: u32,
-        strike: u32,
-        charset: u32,
-        out_precision: u32,
-        clip_precision: u32,
-        quality: u32,
-        pitch: u32,
-        face: *const u16,
-    ) -> HFONT;
-    fn SetBkMode(hdc: HDC, mode: i32) -> i32;
-    fn SetTextColor(hdc: HDC, color: u32) -> u32;
-    fn TextOutW(hdc: HDC, x: i32, y: i32, s: *const u16, len: i32) -> bool;
-    fn GetTextExtentPoint32W(hdc: HDC, s: *const u16, len: i32, size: *mut SIZE) -> bool;
-    fn FillRect(hdc: HDC, rect: *const RECT, brush: HBRUSH) -> i32;
-    fn RoundRect(hdc: HDC, l: i32, t: i32, r: i32, b: i32, ew: i32, eh: i32) -> bool;
-    fn Ellipse(hdc: HDC, l: i32, t: i32, r: i32, b: i32) -> bool;
-    fn BitBlt(hdc: HDC, x: i32, y: i32, w: i32, h: i32, src: HDC, sx: i32, sy: i32, rop: u32)
-        -> bool;
-    fn CreateRoundRectRgn(l: i32, t: i32, r: i32, b: i32, ew: i32, eh: i32) -> HRGN;
-    fn GetStockObject(kind: i32) -> *mut c_void;
-}
-/// GDI 的 NULL_BRUSH：`Ellipse` 用它就只描边不填
-const NULL_BRUSH: i32 = 5;
 
 // ---- 窗口消息 / 样式 ----
 const WS_POPUP: u32 = 0x8000_0000;
@@ -221,29 +65,46 @@ const IDC_ARROW: usize = 32512;
 // ---- 配色（与 theme.rs 对齐）----
 const C_PANEL: (u8, u8, u8) = (23, 26, 31);
 const C_SURFACE: (u8, u8, u8) = (33, 38, 48);
+const C_SURFACE_HI: (u8, u8, u8) = (46, 53, 66);
+/// 运行环境卡片的底：比面板亮一档、比控件底暗一档，托起整块信息
+const C_CARD: (u8, u8, u8) = (28, 32, 40);
 const C_TEXT: (u8, u8, u8) = (230, 233, 239);
 const C_DIM: (u8, u8, u8) = (152, 160, 174);
-const C_FAINT: (u8, u8, u8) = (110, 118, 130);
+/// 与 theme::TEXT_FAINT 同值（原 110,118,130 偏暗）
+const C_FAINT: (u8, u8, u8) = (148, 156, 170);
+/// 最弱一档：只给脚注、标签这类不该抢眼的字
+const C_MUTED: (u8, u8, u8) = (116, 124, 138);
+/// 环境行的值：比正文弱、比标签亮
+const C_VALUE: (u8, u8, u8) = (198, 204, 214);
 const C_ACCENT: (u8, u8, u8) = (76, 154, 255);
 const C_ACCENT_DEEP: (u8, u8, u8) = (40, 92, 160);
 const C_RAIL: (u8, u8, u8) = (42, 48, 58);
+const C_BORDER: (u8, u8, u8) = (46, 53, 66);
 const C_WHITE: (u8, u8, u8) = (255, 255, 255);
 /// 回落提醒用的暖色：比正文黄一点，又不至于像报错
 const C_WARN: (u8, u8, u8) = (224, 174, 96);
+const C_OK: (u8, u8, u8) = (95, 208, 138);
+const C_DANGER: (u8, u8, u8) = (228, 116, 112);
+/// 选中行底色（和字幕表的当前行同色）
+const C_ROW_CUR: (u8, u8, u8) = (30, 42, 58);
+const C_ROW_CUR_HI: (u8, u8, u8) = (36, 50, 68);
 
 // ---- 布局（逻辑像素，100% DPI 下等于物理像素）----
 const W: i32 = 560;
 const PAD: i32 = 14;
-const HEAD: i32 = 24;
-const GROUP_H: i32 = 18;
-const ROW_H: i32 = 32;
-const BTN_W: i32 = 84;
-const BTN_H: i32 = 22;
+const HEAD: i32 = 28;
+const GROUP_H: i32 = 26;
+const ROW_H: i32 = 36;
+const BTN_W: i32 = 72;
+const BTN_H: i32 = 24;
 const FOOT_H: i32 = 34;
-/// 运行环境那一块：标题行、每行说明、回落提醒
+/// 运行环境卡片：内边距、标题行、每行说明、回落提醒
+const ENV_PAD: i32 = 12;
 const ENV_HEAD: i32 = 24;
-const ENV_LINE: i32 = 16;
-const ENV_NOTE: i32 = 18;
+const ENV_LINE: i32 = 18;
+const ENV_NOTE: i32 = 20;
+/// 环境行「标签列」宽度（显卡 / 处理器 / 识别 / 翻译 / 档位）
+const ENV_LABEL_W: i32 = 46;
 
 // ---- 命中 id ----
 const HIT_CLOSE: i32 = 10;
@@ -308,18 +169,19 @@ pub struct View {
     pub env: Option<Env>,
 }
 
-/// 运行环境这一块占的高度（画的时候必须按同样的数推进 y，不然点击区错位）
+/// 运行环境卡片占的高度（画的时候必须按同样的数推进 y，不然点击区错位）：
+/// 卡片本身 + 和下面分组之间的 10px 留白。
 fn env_height(env: &Env) -> i32 {
-    let mut h = ENV_HEAD + env.lines.len() as i32 * ENV_LINE;
+    let mut card = ENV_PAD * 2 + ENV_HEAD + env.lines.len() as i32 * ENV_LINE;
     if !env.note.is_empty() {
-        h += ENV_NOTE;
+        card += ENV_NOTE;
     }
-    h + 11 // 留白 4 + 分隔线 1 + 6
+    card + 10
 }
 
 /// 卡片尺寸。主线程摆位时也用它。
 pub fn view_size(view: &View) -> (i32, i32) {
-    let mut h = PAD + HEAD + 6;
+    let mut h = PAD + HEAD + 8;
     if let Some(env) = &view.env {
         h += env_height(env);
     }
@@ -334,7 +196,8 @@ pub fn view_size(view: &View) -> (i32, i32) {
             };
         }
     }
-    h += 8 + FOOT_H + PAD;
+    // 分隔线前的留白 8 + 1px 线 + 8 + 两行脚注
+    h += 8 + 1 + 8 + FOOT_H + PAD;
     (W, h)
 }
 
@@ -402,6 +265,8 @@ struct Inner {
     tracking_leave: bool,
     shown: bool,
     drawn: bool,
+    f_title: HFONT,
+    f_group: HFONT,
     f_main: HFONT,
     f_small: HFONT,
 }
@@ -459,23 +324,19 @@ fn round_fill(hdc: HDC, r: RECT, c: (u8, u8, u8), radius: i32) {
     }
 }
 
-fn circle(hdc: HDC, cx: i32, cy: i32, radius: i32, c: (u8, u8, u8), filled: bool) {
+/// 圆角块 + 1px 描边：卡片、胶囊、描边按钮共用
+fn round_box(hdc: HDC, r: RECT, fill_c: (u8, u8, u8), border_c: (u8, u8, u8), radius: i32) {
     unsafe {
-        let br = if filled {
-            CreateSolidBrush(color(c))
-        } else {
-            GetStockObject(NULL_BRUSH)
-        };
+        let radius = radius.min((r.right - r.left).min(r.bottom - r.top)).max(1);
+        let br = CreateSolidBrush(color(fill_c));
+        let pen = CreatePen(0, 1, color(border_c));
         let old = SelectObject(hdc, br);
-        let pen = CreatePen(0, 1, color(c));
         let old_pen = SelectObject(hdc, pen);
-        Ellipse(hdc, cx - radius, cy - radius, cx + radius, cy + radius);
+        RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius, radius);
         SelectObject(hdc, old_pen);
-        DeleteObject(pen);
         SelectObject(hdc, old);
-        if filled {
-            DeleteObject(br);
-        }
+        DeleteObject(pen);
+        DeleteObject(br);
     }
 }
 
@@ -619,8 +480,8 @@ fn draw_body(hdc: HDC, inner: &mut Inner, card: RECT) {
     let r = card.right - PAD;
     let mut y = card.top + PAD;
 
-    // 标题 + 右上角「×」
-    text(hdc, inner.f_main, "模型设置", l, y, C_TEXT, None);
+    // 标题 + 右上角「重新扫描」「×」
+    text(hdc, inner.f_title, "模型设置", l, y - 3, C_TEXT, None);
     let close = rect(r - 24, y - 2, 24, 24);
     if matches!(inner.hover, Some(h) if h == HIT_CLOSE) {
         round_fill(hdc, close, C_SURFACE, ROUND);
@@ -640,32 +501,48 @@ fn draw_body(hdc: HDC, inner: &mut Inner, card: RECT) {
     );
     inner.hits.push((HIT_CLOSE, close));
 
-    // 「重新扫描」：目录里手动丢了新权重时用
-    let rescan = rect(r - 24 - 6 - 74, y - 2, 74, 24);
-    if matches!(inner.hover, Some(h) if h == HIT_RESCAN) {
-        round_fill(hdc, rescan, C_SURFACE, ROUND);
-    }
+    // 「重新扫描」：目录里手动丢了新权重时用。画成轻描边按钮，看得出能点
+    let rescan = rect(r - 24 - 8 - 76, y, 76, 24);
+    let rescan_hot = matches!(inner.hover, Some(h) if h == HIT_RESCAN);
+    round_box(
+        hdc,
+        rescan,
+        if rescan_hot { C_SURFACE_HI } else { C_PANEL },
+        if rescan_hot { C_BORDER } else { C_RAIL },
+        ROUND,
+    );
     text(
         hdc,
         inner.f_small,
         "重新扫描",
         0,
-        rescan.top + 6,
-        if matches!(inner.hover, Some(h) if h == HIT_RESCAN) {
-            C_TEXT
-        } else {
-            C_DIM
-        },
-        Some(rescan.right - 10),
+        rescan.top + 5,
+        if rescan_hot { C_TEXT } else { C_DIM },
+        Some(rescan.right - 12),
     );
     inner.hits.push((HIT_RESCAN, rescan));
 
-    y += HEAD + 6;
+    y += HEAD + 8;
     if let Some(env) = inner.view.env.clone() {
-        // 运行环境：本机显卡/内存、两个侧车实际用的参数、后端给的档位。
+        // 运行环境收进一块浅色卡片：标签列 + 值列，五行不再糊成一段灰字。
         // 「重新检测」丢后端缓存重探一次（插了显卡、换了驱动、刚腾出显存都能看见）
-        text(hdc, inner.f_small, "运行环境", l, y + 5, C_FAINT, None);
-        let recheck = rect(r - 74, y, 74, 22);
+        let card_h = ENV_PAD * 2
+            + ENV_HEAD
+            + env.lines.len() as i32 * ENV_LINE
+            + if env.note.is_empty() { 0 } else { ENV_NOTE };
+        round_box(hdc, rect(l, y, r - l, card_h), C_CARD, C_BORDER, ROUND);
+        let il = l + ENV_PAD;
+        let ir = r - ENV_PAD;
+        text(
+            hdc,
+            inner.f_group,
+            "运行环境",
+            il,
+            y + ENV_PAD + 2,
+            C_DIM,
+            None,
+        );
+        let recheck = rect(ir - 68, y + ENV_PAD, 68, 20);
         let hot = matches!(inner.hover, Some(h) if h == HIT_RECHECK);
         if hot {
             round_fill(hdc, recheck, C_SURFACE, ROUND);
@@ -675,29 +552,28 @@ fn draw_body(hdc: HDC, inner: &mut Inner, card: RECT) {
             inner.f_small,
             if env.checking { "检测中…" } else { "重新检测" },
             0,
-            recheck.top + 5,
+            recheck.top + 4,
             if hot { C_TEXT } else { C_DIM },
-            Some(recheck.right - 12),
+            Some(recheck.right - 10),
         );
         inner.hits.push((HIT_RECHECK, recheck));
 
-        y += ENV_HEAD;
+        let mut ly = y + ENV_PAD + ENV_HEAD;
         for line in &env.lines {
-            let col = if line.contains('⚠') { C_WARN } else { C_DIM };
-            let shown = clip(hdc, inner.f_small, line, r - l);
-            text(hdc, inner.f_small, &shown, l, y, col, None);
-            y += ENV_LINE;
+            let (lab, val) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+            let lab = if lab == "CPU" { "处理器" } else { lab };
+            text(hdc, inner.f_small, lab, il, ly + 3, C_MUTED, None);
+            let col = if line.contains('⚠') { C_WARN } else { C_VALUE };
+            let vx = il + ENV_LABEL_W;
+            let shown = clip(hdc, inner.f_small, val, ir - vx);
+            text(hdc, inner.f_small, &shown, vx, ly + 3, col, None);
+            ly += ENV_LINE;
         }
         if !env.note.is_empty() {
-            let shown = clip(hdc, inner.f_small, &env.note, r - l);
-            text(hdc, inner.f_small, &shown, l, y, C_WARN, None);
-            y += ENV_NOTE;
+            let shown = clip(hdc, inner.f_small, &env.note, ir - il);
+            text(hdc, inner.f_small, &shown, il, ly + 3, C_WARN, None);
         }
-        y += 4;
-        fill(hdc, rect(l, y, r - l, 1), C_RAIL);
-        y += 6;
-    } else {
-        fill(hdc, rect(l, y - 4, r - l, 1), C_RAIL);
+        y += env_height(&env);
     }
 
     if inner.view.loading {
@@ -718,99 +594,129 @@ fn draw_body(hdc: HDC, inner: &mut Inner, card: RECT) {
         for i in 0..inner.view.rows.len() {
             let m = inner.view.rows[i].clone();
             if !m.group.is_empty() {
-                text(hdc, inner.f_small, &m.group, l, y + 2, C_FAINT, None);
+                // 分组标题：加粗小字 + 右侧一条细线，和模型行拉开层级
+                let gy = y + 8;
+                let gw = text(hdc, inner.f_group, &m.group, l, gy, C_DIM, None);
+                let line_x = l + gw + 10;
+                if line_x < r {
+                    fill(hdc, rect(line_x, gy + 7, r - line_x, 1), C_RAIL);
+                }
                 y += GROUP_H;
             }
 
             let row = rect(l, y, r - l, ROW_H);
             let id = HIT_ROW + i as i32;
-            if matches!(inner.hover, Some(h) if h == id) {
+            let hot = matches!(inner.hover, Some(h) if h == id);
+            if m.selected {
+                // 选中行：底色 + 左侧强调条，和字幕表的当前行同一套语言
+                round_fill(hdc, row, if hot { C_ROW_CUR_HI } else { C_ROW_CUR }, ROUND);
+                round_fill(
+                    hdc,
+                    rect(row.left + 2, row.top + 9, 3, ROW_H - 18),
+                    C_ACCENT,
+                    3,
+                );
+            } else if hot {
                 round_fill(hdc, row, C_SURFACE, ROUND);
             }
-            if m.selected {
-                circle(hdc, row.left + 9, row.top + 16, 3, C_ACCENT, true);
-            } else {
-                circle(hdc, row.left + 9, row.top + 16, 3, C_RAIL, true);
-            }
+            inner.hits.push((id, row));
+
+            // 名字和规格分开：名字亮、规格暗，不再是一整串同色字
+            let (name, specs) = split_label(&m.label);
+            let name_x = row.left + 14;
             let name_w = text(
                 hdc,
                 inner.f_main,
-                &m.label,
-                row.left + 22,
-                row.top + 8,
-                C_TEXT,
+                name,
+                name_x,
+                row.top + 10,
+                if m.selected { C_WHITE } else { C_TEXT },
                 None,
             );
-            inner.hits.push((id, row));
 
-            // 状态字右对齐；右侧有按钮（下载 / 删除）时让到按钮左边
+            // 右侧：按钮（下载 / 删除）→ 状态胶囊
             let has_btn = m.can_download || m.can_delete;
-            let status_right = if has_btn {
-                row.right - BTN_W - 12
-            } else {
-                row.right - 4
-            };
-            if !m.status.is_empty() && row.left + 22 + name_w + 12 < status_right - 10 {
-                let room = status_right - (row.left + 22 + name_w + 12);
-                text(
-                    hdc,
-                    inner.f_small,
-                    &clip(hdc, inner.f_small, &m.status, room),
-                    row.left + 22 + name_w + 12,
-                    row.top + 11,
-                    if m.can_download { C_FAINT } else { C_DIM },
-                    None,
-                );
+            let btn = rect(
+                row.right - 8 - BTN_W,
+                row.top + (ROW_H - BTN_H) / 2,
+                BTN_W,
+                BTN_H,
+            );
+            let chip_right = if has_btn { btn.left - 8 } else { row.right - 10 };
+            let (kind, status_text) = status_of(&m);
+            let mut chip_left = chip_right;
+            if !status_text.is_empty() {
+                let (fg, bg, bd) = match kind {
+                    StatusKind::Active | StatusKind::Busy => {
+                        (C_ACCENT, (28, 42, 62), (47, 84, 132))
+                    }
+                    StatusKind::Ready => (C_OK, (30, 48, 42), (55, 108, 79)),
+                    StatusKind::Idle => (C_DIM, C_PANEL, C_RAIL),
+                    StatusKind::Error => (C_DANGER, (52, 39, 42), (115, 66, 67)),
+                };
+                let shown = clip(hdc, inner.f_small, &status_text, 150);
+                let cw = text_w(hdc, inner.f_small, &shown) + 16;
+                let chip = rect(chip_right - cw, row.top + (ROW_H - 20) / 2, cw, 20);
+                round_box(hdc, chip, bg, bd, 10);
+                text(hdc, inner.f_small, &shown, chip.left + 8, chip.top + 4, fg, None);
+                chip_left = chip.left;
+            }
+            if !specs.is_empty() {
+                let sx = name_x + name_w + 8;
+                let room = chip_left - 8 - sx;
+                if room > 30 {
+                    let shown = clip(hdc, inner.f_small, specs, room);
+                    text(hdc, inner.f_small, &shown, sx, row.top + 12, C_DIM, None);
+                }
             }
 
             if m.can_download {
-                let btn = rect(row.right - BTN_W - 2, row.top + 5, BTN_W, BTN_H);
                 let dl_id = HIT_DL + i as i32;
                 let hot = matches!(inner.hover, Some(h) if h == dl_id);
-                round_fill(hdc, btn, if hot { C_ACCENT_DEEP } else { C_RAIL }, ROUND);
-                text(
-                    hdc,
-                    inner.f_small,
-                    "下载",
-                    0,
-                    btn.top + 5,
-                    if hot { C_WHITE } else { C_TEXT },
-                    Some(btn.right - 16),
-                );
+                let pressed = matches!(inner.pressed, Some(h) if h == dl_id);
+                if hot || pressed {
+                    round_box(hdc, btn, C_ACCENT_DEEP, C_ACCENT, ROUND);
+                    text(hdc, inner.f_small, "下载", 0, btn.top + 6, C_WHITE, Some(btn.right - 14));
+                } else {
+                    // 淡蓝底 + 强调色描边：和灰色的「删除」区分开，又不像实心蓝那么重
+                    round_box(hdc, btn, (28, 42, 62), (47, 84, 132), ROUND);
+                    text(hdc, inner.f_small, "下载", 0, btn.top + 6, C_ACCENT, Some(btn.right - 14));
+                }
                 inner.hits.push((dl_id, btn));
             } else if m.can_delete {
                 // 删除是两段式：第二下才真删，按钮在这 4 秒里变成暖色的「确认删除」
-                let btn = rect(row.right - BTN_W - 2, row.top + 5, BTN_W, BTN_H);
                 let del_id = HIT_DEL + i as i32;
                 let hot = matches!(inner.hover, Some(h) if h == del_id);
                 let label = if m.confirm_delete { "确认删除" } else { "删除" };
-                let fg = if m.confirm_delete {
-                    C_WARN
+                let (bg, bd, fg) = if m.confirm_delete {
+                    ((53, 48, 41), (124, 100, 63), C_WARN)
                 } else if hot {
-                    C_TEXT
+                    (C_SURFACE_HI, C_BORDER, C_TEXT)
                 } else {
-                    C_DIM
+                    (C_PANEL, C_RAIL, C_DIM)
                 };
-                round_fill(hdc, btn, if hot { C_SURFACE } else { C_RAIL }, ROUND);
-                text(hdc, inner.f_small, label, 0, btn.top + 5, fg, Some(btn.right - 14));
+                round_box(hdc, btn, bg, bd, ROUND);
+                text(hdc, inner.f_small, label, 0, btn.top + 6, fg, Some(btn.right - 12));
                 inner.hits.push((del_id, btn));
+            }
+
+            // 下载中：行底一条 2px 进度条，比只看百分比更直观
+            if let Some(pct) = percent_of(&m.status) {
+                let track = rect(row.left + 14, row.bottom - 5, r - l - 28, 2);
+                round_fill(hdc, track, C_RAIL, 2);
+                let w = (track.right - track.left) * pct / 100;
+                if w > 0 {
+                    round_fill(hdc, rect(track.left, track.top, w.max(2), 2), C_ACCENT, 2);
+                }
             }
             y += ROW_H;
         }
     }
 
-    // 底部两行说明
+    // 底部：分隔线 + 当前选择（亮一档）+ 操作说明（最弱）
     y += 8;
-    text(
-        hdc,
-        inner.f_small,
-        "点名字切换，下次转录/翻译生效；标 GPU 的显存放不下会自动退 CPU",
-        l,
-        y,
-        C_FAINT,
-        None,
-    );
-    y += 16;
+    fill(hdc, rect(l, y, r - l, 1), C_RAIL);
+    y += 8;
     let hint = if inner.view.hint.is_empty() {
         "缺失时按 魔搭 → HF 镜像 → HuggingFace 依次探测通路".to_string()
     } else {
@@ -822,9 +728,81 @@ fn draw_body(hdc: HDC, inner: &mut Inner, card: RECT) {
         &clip(hdc, inner.f_small, &hint, r - l),
         l,
         y,
-        C_FAINT,
+        if inner.view.hint.is_empty() {
+            C_MUTED
+        } else {
+            C_DIM
+        },
         None,
     );
+    y += 16;
+    text(
+        hdc,
+        inner.f_small,
+        &clip(
+            hdc,
+            inner.f_small,
+            "点名字切换，下次转录/翻译生效；标 GPU 的显存放不下会自动退 CPU",
+            r - l,
+        ),
+        l,
+        y,
+        C_MUTED,
+        None,
+    );
+}
+
+/// 把「名字 · 2.3 GB · GGUF · GPU」拆成名字和规格两段
+fn split_label(label: &str) -> (&str, &str) {
+    let t = label.trim_start();
+    match t.split_once(" · ") {
+        Some((name, rest)) => (name, rest),
+        None => (t, ""),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum StatusKind {
+    /// 当前在用
+    Active,
+    /// 已下载可用
+    Ready,
+    /// 还没下
+    Idle,
+    /// 下载中 / 探测通路
+    Busy,
+    /// 失败 / 不可用
+    Error,
+}
+
+/// 状态字 → (类别, 要显示的字)。
+/// 选中的识别/翻译模型后端仍报「已就绪」，这里统一说成「使用中」；
+/// 下载中的「· 魔搭」不塞进胶囊，免得胶囊太长把规格挤没。
+fn status_of(m: &Row) -> (StatusKind, String) {
+    let raw = m.status.as_str();
+    if raw.is_empty() {
+        return (StatusKind::Idle, String::new());
+    }
+    if m.selected && (raw == "已就绪" || raw == "使用中") {
+        return (StatusKind::Active, "使用中".to_string());
+    }
+    if raw == "已就绪" {
+        (StatusKind::Ready, raw.to_string())
+    } else if raw.starts_with("下载中") || raw.starts_with("探测") {
+        let short = raw.split(" · ").next().unwrap_or(raw);
+        (StatusKind::Busy, short.to_string())
+    } else if raw.starts_with("失败") || raw == "不可用" {
+        (StatusKind::Error, raw.to_string())
+    } else {
+        (StatusKind::Idle, raw.to_string())
+    }
+}
+
+/// 从「下载中 42%」里取百分比，取不到就不画进度条
+fn percent_of(status: &str) -> Option<i32> {
+    let rest = status.strip_prefix("下载中 ")?;
+    let num = rest.split('%').next()?.trim();
+    num.parse::<i32>().ok().map(|v| v.clamp(0, 100))
 }
 
 // ---- 交互 ----
@@ -990,7 +968,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
-unsafe fn make_font(height: i32) -> HFONT {
+unsafe fn make_font(height: i32, weight: i32) -> HFONT {
     let face: Vec<u16> = "Microsoft YaHei UI"
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -1000,7 +978,7 @@ unsafe fn make_font(height: i32) -> HFONT {
         0,
         0,
         0,
-        400,
+        weight,
         0,
         0,
         0,
@@ -1071,8 +1049,10 @@ impl ModelWin {
                 tracking_leave: false,
                 shown: false,
                 drawn: false,
-                f_main: make_font(-15),
-                f_small: make_font(-11),
+                f_title: make_font(-18, 700),
+                f_group: make_font(-12, 700),
+                f_main: make_font(-15, 400),
+                f_small: make_font(-11, 400),
             }));
             STATE.with(|s| {
                 *s.borrow_mut() = Some(inner.clone());

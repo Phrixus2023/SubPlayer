@@ -82,6 +82,13 @@ pub trait Engine {
     fn osd_overlay(&mut self, _id: i64, _data: Option<&str>, _res: (u32, u32)) -> Result<()> {
         Ok(())
     }
+    /// 窗口从最小化恢复后让画面重新显示一次。
+    ///
+    /// 老路子（独立子窗口）在最小化期间可能丢失 D3D 输出，光重绘 HWND 不会
+    /// 重新出帧；对本地媒体做一次原位精确 seek，让 mpv 重解当前帧并刷新画面。
+    /// 直播/未知时长不能 seek（会重新缓冲），交给子窗口重绘兜底。
+    fn refresh_video(&mut self);
+
     /// 把当前帧画进 FBO（render API 模式用）。
     /// `force` 用于首帧和目标尺寸变化；否则仅在 mpv 有新帧时渲染。
     fn render_into(&mut self, fbo: &mpv::render::MpvOpenGlFbo, force: bool) -> bool;
@@ -480,6 +487,17 @@ impl Engine for MpvEngine {
             }
             // 空 = 把这层撤掉（format=none）
             _ => self.mpv.command(&["osd-overlay", id_s.as_str(), "none", "", "0", "0"]),
+        }
+    }
+
+    fn refresh_video(&mut self) {
+        if let Some(render) = self.render.as_ref() {
+            render.mark_pending();
+            return;
+        }
+        if self.duration > 0.0 && self.position.is_finite() && self.position >= 0.0 {
+            let pos = format!("{:.3}", self.position);
+            let _ = self.mpv.command(&["seek", pos.as_str(), "absolute+exact"]);
         }
     }
 

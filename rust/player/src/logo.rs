@@ -5,7 +5,7 @@
 
 use egui::{ColorImage, Context, TextureHandle, TextureOptions};
 
-const ICON: &[u8] = include_bytes!("../assets/icon-256.png");
+pub(crate) const ICON: &[u8] = include_bytes!("../assets/icon-256.png");
 
 /// 解出 logo 纹理；解不开就返回 None，界面退化成只有提示卡（不会崩）
 pub fn install(ctx: &Context) -> Option<TextureHandle> {
@@ -13,7 +13,9 @@ pub fn install(ctx: &Context) -> Option<TextureHandle> {
     Some(ctx.load_texture("logo", image, TextureOptions::LINEAR))
 }
 
-fn decode(bytes: &[u8]) -> Option<ColorImage> {
+/// 解出未预乘的 RGBA 像素（宽, 高, 数据）。设置浮窗的 GDI 关于页要自己
+/// 做缩放 + 与面板底色合成，直接拿原始像素比从 egui 纹理里取更干净。
+pub(crate) fn decode_rgba(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     let mut decoder = png::Decoder::new(bytes);
     // 调色板 / 灰度统一展开成 8 位彩色，省得下面再分支
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -34,10 +36,12 @@ fn decode(bytes: &[u8]) -> Option<ColorImage> {
             .collect(),
         png::ColorType::Indexed => return None, // EXPAND 之后不该还留调色板
     };
-    Some(ColorImage::from_rgba_unmultiplied(
-        [info.width as usize, info.height as usize],
-        &rgba,
-    ))
+    Some((info.width as usize, info.height as usize, rgba))
+}
+
+fn decode(bytes: &[u8]) -> Option<ColorImage> {
+    let (w, h, rgba) = decode_rgba(bytes)?;
+    Some(ColorImage::from_rgba_unmultiplied([w, h], &rgba))
 }
 
 #[cfg(test)]

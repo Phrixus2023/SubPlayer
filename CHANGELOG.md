@@ -1,8 +1,109 @@
-# Changelog
+﻿# Changelog
 
 All notable changes to SubPlayer are recorded here. Dates use the local build date.
 
 **English** · [中文](CHANGELOG.zh-CN.md)
+
+## 0.9.11 — 2026-12-18
+
+Six-stem BS-RoFormer separation, no console flashes, and deleted videos stay deleted.
+
+### Changed
+
+- **Stem separation is now BS-RoFormer-SW six-stem GGUF.** The 180 MB `bs-roformer-sw-q8_0.gguf` runs through the bundled audio.cpp Vulkan runtime and produces vocals, drums, bass, guitar, piano and other — replacing SCNet-XL. It shares the audio.cpp service with ACE Music; `max_loaded_models=1` unloads the idle model when switching, and separation is refused while music is generating or another song is already separating.
+- **CUDA ONNX Runtime dependency removed.** SCNet-XL code, weights and its `onnxruntime-gpu` package are gone; the plain CPU `onnxruntime` package stays for OCR. The installer returns to roughly 295 MB instead of growing by ~120 MB for CUDA.
+- Packaging self-checks now cover `bs_roformer.json`, the CPU-only onnxruntime build and hidden-console subprocess flags.
+- Version 0.9.11.
+
+### Fixed
+
+- **Console windows flashing during transcription, translation, audio generation and recording.** A few helper subprocesses (`ffprobe` duration probing, `ffmpeg` waveform extraction, `netstat` port checks and live-recording remuxing) were launched without Windows `CREATE_NO_WINDOW`. All backend subprocess launches now hide their console windows.
+- **Deleted playlist videos reappearing and auto-playing on the next launch.** Removing a video now clears its saved playback position and the explicit `last_played.txt` marker; deleting an associated task also clears `last_job.txt`, so startup no longer falls back to an older recording. A video is only auto-restored if it is still the explicitly recorded last-played video.
+
+## 0.9.10 — 2026-12-17
+
+Subtitle timing accuracy, window restore reliability and subtitle table multi-select.
+
+### Fixed
+
+- **Cohere Transcribe 2 subtitles with badly drifted or overlapping timestamps.** When word timestamps were missing, the fallback restarted at 0 seconds and advanced 0.12 seconds per character instead of using the entry's `offsets.from/to`; this produced long cues starting at zero and many overlapping lines. Missing word timestamps now fall back to the entry bounds, punctuation padding no longer crosses long pauses, filler-only segments are dropped, and segments are normalized (short pieces merged, duplicates filtered, overlaps trimmed).
+- **Black video after minimizing and restoring the window.** Windows can report a tiny iconic client size (e.g. 160×28) instead of 0×0 when minimized; the resize handler treated it as a normal resize and scaled the mpv child window off-screen to an oversized rect. Minimized state is now detected with `IsIconic`, scaling is skipped while iconic, and the video host is repositioned, redrawn and asked to repaint the current mpv frame after restore.
+
+### Added
+
+- **Subtitle table multi-select.** `Ctrl+click` toggles rows and `Shift+click` selects a range in the currently visible order (including filtered views); the row number, time and text cells all participate. Selected rows get a clear accent strip.
+- **Batch actions for selected subtitle rows.** `Delete` removes all selected rows; the row context menu adds delete selected, retranslate selected, and shift selected ±0.1 seconds. `Alt+←/→` and the row ± buttons shift the whole selection together and refuse the batch atomically if any row would go negative or collide with an unselected neighbour. Editing, caption and timeline row indices stay in sync after batch deletion.
+
+### Changed
+
+- Version 0.9.10.
+
+## 0.9.9 — 2026-12-17
+
+Music generation fixes for the installed build, plus music/video playback isolation.
+
+### Fixed
+
+- **Music generation failing immediately in the installed build.** The bundled audio.cpp Vulkan runtime was the 2026-12-08 v0.9.8 build, which predates ACE Music support and rejected every request with `unsupported model family hint: ace_music`. It is now the official `v0.9.8-mr3-acemusic` Windows x64 Vulkan portable build, shipped with its `ggml*.dll` modules and `model_specs` folder (the non-portable Vulkan build crashed on non-AVX-512 CPUs such as the i7-9750H). Verified end-to-end with both Q8_0 and Q4_0 weights.
+- **Generic "service returned no audio" error hiding the real cause.** The backend now parses SSE `error` events from the music engine and reports the actual engine message.
+- **Switching from music or multitrack view back to Video kept playing the music.** Returning to the Video tab now stops music and restores the previously open video paused at its last position (with its subtitles); switching to Live clears music; opening a video exits music view. Finished tracks replay from the start, and solo selection in multitrack view supports multiple stems.
+
+### Changed
+
+- Packaging and release manifests now require the split audio.cpp runtime files (`ggml-vulkan.dll`, `ggml.dll`, `model_specs/ace_music.json`, `model_specs/htdemucs_6stems.json`).
+- Version 0.9.9.
+
+## 0.9.8 — 2026-12-16
+
+Fixes since 0.9.7 plus a hardened packaging self-check.
+
+### Fixed
+
+- **Cohere Transcribe 2 reporting "missing crispasr.exe" in the installed build.** The installer now ships the `tools/crispasr/vulkan` runtime (`crispasr.exe` and all its DLLs), and the packaging manifest requires it.
+- **Sidecars failing to start on clean machines without the VC runtime / Vulkan loader.** Packaging now places the VC runtime DLLs and `vulkan-1.dll` next to each sidecar (llama, FunASR, crispasr, libmpv, audiocpp) and next to `subplayer.exe`, so a fresh Windows install no longer depends on an installed VC++ redistributable or a GPU driver's loader.
+- **Transcription status and subtitles not refreshing live.** The workbench status, subtitle, playback-report and waveform URLs went back to origin-form paths (`/api/jobs/...`) the backend understands; they had been built as absolute URLs, so every poll 404'd.
+- **Clicking the same timecode after playback moved on didn't seek back.** Seek de-duplication now only applies while the playback position is still near the target.
+
+### Changed
+
+- **New release self-check `scripts/check_dist.py`.** Runs after staging `dist` and before compiling the installer: required-file manifest, forbidden files, version consistency, PE import dependencies, isolated bundled-Python imports, sidecar launches, libmpv load and the Cohere model entry; it runs again after the clean-machine silent install and after the in-place upgrade.
+- Version 0.9.8.
+
+## 0.9.7 — 2026-12-16
+
+A visual-polish release on top of 0.9.6, plus a rebuilt About dialog.
+
+### Added
+
+- **Redesigned About dialog.** The native panel now opens with a brand header (app icon, bold name, accent version pill, tagline) followed by three grouped sections — App / Tech stack / Services — with a label column measured from the current language. Version, build time, email and QQ group rows are click-to-copy with a "Copied" toast in the top bar; Network relay is a real pill switch; the footer carries an "Open help" button and a copyright line. Hover highlights and a hand cursor now cover the whole panel.
+- **Live / TV / Radio polish.** The sidebar "+" moved ahead of the 直播 / 电视 / 广播 tabs. The radio spectrum was rebuilt as 46 bottom-aligned rounded bars with reflection, falling peak caps and a soft glow, smoothed across frames with separate attack/release timing; the signal lamp pulses with the audio level.
+- **Interface typography and layout pass.** HarmonyOS Sans SC is now preferred when installed (falling back to Microsoft YaHei UI / Deng / SimHei). The subtitle toolbar is grouped into two rows, the default subtitle panel is wider with wider text columns, the bottom bar and music panel were cleaned up, and the Model settings and Add-live dialogs were restyled to match the theme.
+
+### Fixed
+
+- **Radio spectrum stuck at zero / TV streams failing to start.** Hardened the live level helper: after a child exits it backs off briefly instead of hammering CreateProcess, reaps only idle workers, keeps the age counter non-negative and guards its worker threads against transient OS errors.
+
+### Changed
+
+- The About page version now follows `Cargo.toml`; the build timestamp is shown on its own row to the minute.
+
+## 0.9.6 — 2026-12-15
+
+A small follow-up to 0.9.5: window resizing, live URL resolution and model download verification.
+
+### Fixed
+
+- **Black bands while resizing the window.** Edge dragging used to go through the OS modal sizing loop, which stalled the whole event loop until the mouse was released — the GL surface and the mpv child window stayed at the old size. The main loop now repositions the window itself every frame from the cursor position, so layout and painting follow the new size in the same frame and the window really tracks the mouse.
+- **The middle of the left/right edges could not be dragged.** The mpv video is a separate child HWND that swallows mouse presses, so the side bands got nothing when the video spanned the full width. Presses are now picked up by a global hit test, so all eight edges work (disabled while maximized or fullscreen).
+- **Some Douyin live rooms would not play.** When the resolver returned both FLV and HLS the room was always routed to the HLS rewrite, so the "FLV failed, fall back to HLS" branch never ran; routing now looks only at whether the direct URL itself is an m3u8.
+- **Hardened live URL resolution.** Direct URLs only accept http/https (no more `file://` treated as a playable source); cached resolutions are returned as copies so concurrent lookups cannot overwrite `room_id`; an https URL is no longer tried twice under the same address; stale entries are pruned once the cache exceeds 32.
+- **Model downloads verify integrity.** Every weight carries its official sha256, checked chunk by chunk while merging; a mismatch deletes the merged file and reports an error.
+
+### Changed
+
+- **API query parameters are coerced by type**: query strings become bool / int / float according to the annotation, invalid values return 422.
+- **Pinned dependency versions**: numpy / soundfile / psutil are pinned so the bundled Python runtime matches the dev environment.
+- Internally, duplicate Win32 declarations across nine floating-window modules were consolidated into `win32.rs` (no behaviour change), Rust build warnings are back to zero, and a set of backend unit tests was added.
 
 ## 0.9.5 — 2026-12-15
 

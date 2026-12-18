@@ -29,9 +29,38 @@ pub struct Song {
     pub params: String,
     /// 这首歌有模型写的 ABC 谱（生成时勾了「先写谱」），界面才给「乐谱」入口
     pub has_score: bool,
+    /// 分离出来的分轨（人声 / 鼓 / 贝斯 / 吉他 / 钢琴 / 其他）；空 = 还没分过
+    pub stems: Vec<Stem>,
+    /// 分轨分离状态：""（没分过）/ running / complete / failed
+    pub stem_status: String,
+    /// 分离失败的原因
+    pub stem_error: String,
+}
+
+/// 一条分轨：id 是引擎的轨名，file 是落盘的 mp3
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stem {
+    pub id: String,
+    pub file: String,
+}
+
+impl Stem {
+    /// 界面上显示的中文名
+    pub fn label(&self) -> &str {
+        match self.id.as_str() {
+            "vocals" => "人声",
+            "drums" => "鼓",
+            "bass" => "贝斯",
+            "guitar" => "吉他",
+            "piano" => "钢琴",
+            "other" => "其他",
+            other => other,
+        }
+    }
 }
 
 impl Song {
+    #[cfg(test)]
     pub fn done(&self) -> bool {
         self.status == "complete"
     }
@@ -197,6 +226,7 @@ impl State {
     }
 
     /// 引擎能不能接活
+    #[cfg(test)]
     pub fn usable(&self) -> bool {
         self.running && self.readiness == "ready"
     }
@@ -207,7 +237,7 @@ impl State {
             return "未安装官方引擎".to_string();
         }
         if !self.weights {
-            return "权重没下载：到「模型设置 · 音乐生成」下 Q8_0 或 Q4_0".to_string();
+            return "权重没下载（约 6.3 GB）".to_string();
         }
         if !self.running {
             if self.job == "starting" {
@@ -243,18 +273,6 @@ impl State {
         }
     }
 
-    /// 当前这份的量级标签（`Q8_0` / `Q4_0` / `F16`）
-    pub fn active_tag(&self) -> String {
-        if self.active.is_empty() {
-            String::new()
-        } else {
-            Variant {
-                file: self.active.clone(),
-                mb: 0,
-            }
-            .tag()
-        }
-    }
 }
 
 fn song_from_json(v: &Value) -> Option<Song> {
@@ -293,6 +311,33 @@ fn song_from_json(v: &Value) -> Option<Song> {
         file: v.get("file").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
         params: bits.join(" · "),
         has_score: v.get("has_score").and_then(|x| x.as_bool()).unwrap_or(false),
+        stems: v
+            .get("stems")
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|o| {
+                        let id = o.get("id").and_then(|x| x.as_str())?.to_string();
+                        let file = o.get("file").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+                        if id.is_empty() || file.is_empty() {
+                            None
+                        } else {
+                            Some(Stem { id, file })
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        stem_status: v
+            .get("stem_status")
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        stem_error: v
+            .get("stem_error")
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .to_string(),
     })
 }
 
@@ -438,6 +483,34 @@ pub fn export(ep: &Endpoint, id: &str, format: &str) -> Result<String, String> {
         .and_then(|v| v.get("file").and_then(|x| x.as_str()).map(|s| s.to_string()))
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "后端没返回导出路径".to_string())
+}
+
+/// 把一首歌拆成 6 条分轨（BS-RoFormer-SW，后台跑，立刻返回；进度看 State 里那首歌的 stem_status）
+pub fn separate(ep: &Endpoint, id: &str) -> Result<(), String> {
+    let mut body = Value::object();
+    body.set("id", Value::from(id));
+    let resp = http::post_json(ep, "/api/music/separate", &body.to_json(), TIMEOUT)?;
+    if !resp.is_ok() {
+        return Err(format!("HTTP {}：{}", resp.status, brief(&resp.text())));
+    }
+    Ok(())
+}
+
+/// 把选中的几条分轨叠成一条混音（多选独奏时播放用），返回本地文件路径。
+/// 一条分轨时后端直接返回原文件；两条以上 amix 后缓存，第二次秒回。
+pub fn mix(ep: &Endpoint, id: &str, stems: &[String]) -> Result<String, String> {
+    let mut body = Value::object();
+    body.set("id", Value::from(id));
+    let arr: Vec<Value> = stems.iter().map(|s| Value::from(s.as_str())).collect();
+    body.set("stems", Value::Arr(arr));
+    let resp = http::post_json(ep, "/api/music/mix", &body.to_json(), Duration::from_secs(120))?;
+    if !resp.is_ok() {
+        return Err(format!("HTTP {}：{}", resp.status, brief(&resp.text())));
+    }
+    Value::parse(&resp.text())
+        .and_then(|v| v.get("file").and_then(|x| x.as_str()).map(|s| s.to_string()))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "后端没返回混音路径".to_string())
 }
 
 /// 改曲库里的显示名
@@ -617,7 +690,7 @@ mod tests {
         let mut s = State::default();
         assert_eq!(s.line(), "未安装官方引擎");
         s.installed = true;
-        assert!(s.line().contains("权重未下载"));
+        assert!(s.line().contains("权重没下载"));
         s.weights = true;
         s.job = "starting".to_string();
         assert!(s.line().contains("启动中"));
@@ -639,6 +712,9 @@ mod tests {
             file: String::new(),
             params: String::new(),
             has_score: false,
+            stems: Vec::new(),
+            stem_status: String::new(),
+            stem_error: String::new(),
         };
         assert_eq!(s.meta(), "已完成 · 1:35");
         assert!(s.done());

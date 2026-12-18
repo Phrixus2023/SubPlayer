@@ -185,6 +185,10 @@ pub struct UiState {
     pub live_level: f32,
     /// 最新一段真实波形（64 列包络，来自后端解码的 PCM），空 = 还没量到
     pub live_wave: Vec<f32>,
+    /// 频谱柱的跨帧平滑值（46 根，主线程按起音/落音逐帧逼近 live_wave）
+    pub radio_bars: Vec<f32>,
+    /// 每根柱子的峰值帽（慢落，像电平表的 peak hold）
+    pub radio_peaks: Vec<f32>,
     /// 画面识图正在跑（按钮显示「识别中…」，防止连点）
     pub ocr_busy: bool,
     /// 全片识图进度：(已扫格数, 总格数)。None 就是没在扫
@@ -229,8 +233,22 @@ pub struct UiState {
     pub music_score_tab: bool,
     /// 谱面用白纸（true）还是跟深色主题（false）
     pub music_score_paper: bool,
-    /// 播放器当前加载的媒体就是选中那首歌（音乐栏据此决定时间码和按钮状态）
+    /// 播放器当前加载的媒体就是选中那首歌（或它的某条分轨）（音乐栏据此决定时间码和按钮状态）
     pub music_playing: bool,
+    /// 正在播的是选中那首歌的哪条分轨（中文名，如「人声」）；播的是整首歌时为空
+    pub music_stem: String,
+    /// 选中这首歌正在播的是哪一条：""（没在播这首歌）/ "master"（整曲）/ 分轨 id
+    pub music_active_track: String,
+    /// 多选独奏：选中的分轨 id（可多条叠加播放）；空 = 整曲
+    pub music_solo: Vec<String>,
+    /// 这首歌的音频已经播到结尾（没在播了）：底栏显示 ▶，再按播放从头开始
+    pub music_ended: bool,
+    /// 选中这首歌有多轨（分过轨）：标题栏才显示「生成 / 多轨」切换
+    pub music_tracks_ready: bool,
+    /// 中央视图现在是选中这首歌的多轨视图（否则是生成表单 / 乐谱）
+    pub music_tracks: bool,
+    /// 多轨视图里的波形：按文件路径对齐（整曲 + 各分轨），没算好是 None
+    pub music_track_waves: Vec<(String, Option<std::sync::Arc<crate::waveform::Waveform>>)>,
     /// 一首放完怎么接（音乐栏右侧那个小按钮）
     pub music_repeat: MusicRepeat,
 }
@@ -357,6 +375,8 @@ pub enum UiAction {
     SplitCue(usize),
     /// 删掉第 i 块
     DeleteCue(usize),
+    /// 字幕表多选后一次删掉这几句（行号按升序/任意顺序均可，表内会去重）
+    DeleteCues(Vec<usize>),
     /// 时间轴缩放/平移后的可见窗口（起点秒, 时长秒）。
     /// UI 只管算「用户想看到哪一段」，夹紧和持久化由 main 做。
     TimelineView { start: f64, span: f64 },
@@ -382,6 +402,8 @@ pub enum UiAction {
     ReloadGlossary,
     /// 字幕行右键：只重译这一句（写回译文列）
     TranslateCue(usize),
+    /// 字幕行多选后右键：把选中的这几句一起重新翻译
+    TranslateCues(Vec<usize>),
     /// 样式被拖过了（整份带回来，main 负责防抖推给后端）
     SetSubStyle(Box<crate::style::SubStyle>),
     /// 把第 i 句的时间轴挪 delta 秒（±0.1）
@@ -435,6 +457,16 @@ pub enum UiAction {
     MusicService(bool),
     /// 用播放器本体播第 i 首（mp3 走音频舞台）
     MusicPlay(usize),
+    /// 一定切回整曲播：正在试听分轨时点「整曲」/「播放整曲」/双击卡片走这条
+    MusicPlayMaster(usize),
+    /// 多选独奏：切换第 i 首的某条轨（"master" = 清空独奏回整曲；分轨 id = 勾选/取消勾选）
+    MusicSoloToggle(usize, String),
+    /// 把第 i 首拆成 6 条分轨（BS-RoFormer-SW，后台跑）
+    MusicSeparate(usize),
+    /// 打开第 i 首的多轨视图（把整首歌当成一个项目：整曲 + 6 条分轨）
+    MusicTracksOpen(usize),
+    /// 关掉多轨视图，回到生成表单
+    MusicTracksClose,
     /// 切换循环方式：顺序 → 单曲 → 列表
     MusicRepeatCycle,
     /// 从本地曲库删第 i 首
